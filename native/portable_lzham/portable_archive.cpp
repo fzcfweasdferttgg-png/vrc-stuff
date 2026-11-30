@@ -1114,6 +1114,7 @@ void usage(const char *exe)
         << "  " << exe << " unpack <artifact> <new-output-directory> [source-root-for-byte-comparison]\n"
         << "  " << exe << " pack02 <source-root> <git-ls-files-z-list> <packs-directory>\n"
         << "  " << exe << " update02 <source-root> <git-ls-files-z-list> <packs-directory> [--dry-run|--status] [--full] [--cleanup] [--json]\n"
+        << "  " << exe << " migrate02 <packs-directory> [--apply]\n"
         << "  " << exe << " verify02 <packs-directory>\n"
         << "  " << exe << " check-volume02 <packs-directory> <python|disk|sources> <index>\n"
         << "  " << exe << " unpack02 <packs-directory> <new-output-directory> [source-root-for-byte-comparison]\n"
@@ -1164,6 +1165,20 @@ int app_main(int argc, char **argv)
             }
             return pack02(argv[2], argv[3], argv[4], dry_run, full_rebuild, cleanup_old,
                 status_only, json, "update02");
+        }
+        if (argc >= 3 && std::string(argv[1]) == "migrate02")
+        {
+            bool apply = false;
+            for (int i = 3; i != argc; ++i)
+            {
+                if (std::string(argv[i]) == "--apply") apply = true;
+                else
+                {
+                    usage(argv[0]);
+                    return 1;
+                }
+            }
+            return migrate02(argv[2], apply);
         }
         if (argc >= 2 && std::string(argv[1]) == "verify02" && argc == 3)
             return verify02(argv[2]);

@@ -82,16 +82,8 @@ RecoveryJournal02 read_recovery_journal02(const std::wstring &root)
 
 std::string recovery_current_generation02(const std::wstring &root)
 {
-    try
-    {
-        const Bytes current = read_bytes02(state_path02(root, "packs/current"), 65);
-        if (current.size() == 65 && current[64] == '\n')
-            return std::string(current.begin(), current.begin() + 64);
-    }
-    catch (const std::exception &)
-    {
-    }
-    return "";
+    try { return load_generation02(state_path02(root, "packs"), false).id; }
+    catch (const std::exception &) { return ""; }
 }
 
 std::string recovery_public_mode02(const std::wstring &root)

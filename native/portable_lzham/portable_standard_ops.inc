@@ -140,10 +140,7 @@ std::vector<bool> preflight_standard02(const std::wstring &root, const Manifest0
             continue;
         if (!protected_standard02(file.entry.path) && !development_payload)
             throw std::runtime_error("PAYLOAD_ALREADY_EXISTS");
-        Entry actual;
-        actual.path = file.entry.path;
-        hash_source_file(root, actual);
-        if (actual.sha256 != file.entry.sha256)
+        if (!standard_hash_matches02(root, file.entry))
             throw std::runtime_error("PAYLOAD_ALREADY_EXISTS");
         skip[i] = true;
     }

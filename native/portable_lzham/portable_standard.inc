@@ -26,6 +26,90 @@ bool protected_standard02(const std::string &path)
     return standard_prefix02(path, "docs/");
 }
 
+bool standard_suffix02(const std::string &path, const char *suffix)
+{
+    const size_t length = std::strlen(suffix);
+    return path.size() >= length && path.compare(path.size() - length, length, suffix) == 0;
+}
+
+bool canonical_text_standard02(const std::string &path)
+{
+    // Git may translate these known source/document formats on checkout. Never
+    // infer text from content: executable and archive bytes remain strict.
+    const char *suffixes[] = { ".md", ".txt", ".py", "._pth", ".ps1", ".cs", ".cpp", ".h", ".inc" };
+    for (size_t i = 0; i != sizeof(suffixes) / sizeof(suffixes[0]); ++i)
+        if (standard_suffix02(path, suffixes[i]))
+            return true;
+    return path == "LICENSE" || standard_suffix02(path, "/LICENSE");
+}
+
+bool standard_size_matches02(uint64_t actual, uint64_t expected, bool canonical_text)
+{
+    if (!canonical_text)
+        return actual == expected;
+    // CRLF conversion can add at most one byte per canonical LF byte.
+    return actual >= expected && actual - expected <= expected;
+}
+
+bool standard_hash_matches02(const std::wstring &root, const Entry &expected)
+{
+    Entry actual;
+    actual.path = expected.path;
+    hash_source_file(root, actual);
+    if (actual.size == expected.size && actual.sha256 == expected.sha256)
+        return true;
+    if (!canonical_text_standard02(expected.path))
+        return false;
+
+    FileReader reader;
+    reader.open(source_file_path(root, expected.path));
+    Sha256 hash;
+    Bytes buffer(64 * 1024);
+    Bytes normalized;
+    normalized.reserve(buffer.size() + 1);
+    uint64_t canonical_size = 0;
+    bool pending_cr = false;
+    for (;;)
+    {
+        const size_t got = reader.read(&buffer[0], buffer.size());
+        if (!got)
+            break;
+        normalized.clear();
+        for (size_t i = 0; i != got; ++i)
+        {
+            const unsigned char byte = buffer[i];
+            if (pending_cr)
+            {
+                if (byte == '\n')
+                {
+                    normalized.push_back('\n');
+                    pending_cr = false;
+                    continue;
+                }
+                normalized.push_back('\r');
+                pending_cr = false;
+            }
+            if (byte == '\r')
+                pending_cr = true;
+            else
+                normalized.push_back(byte);
+        }
+        if (!normalized.empty())
+        {
+            hash.update(&normalized[0], normalized.size());
+            canonical_size += normalized.size();
+        }
+    }
+    reader.close();
+    if (pending_cr)
+    {
+        const unsigned char cr = '\r';
+        hash.update(&cr, 1);
+        ++canonical_size;
+    }
+    return canonical_size == expected.size && hash.finish() == expected.sha256;
+}
+
 bool standard_payload_present02(const std::wstring &root, const Manifest02 &manifest)
 {
     for (size_t i = 0; i != manifest.files.size(); ++i)
@@ -62,7 +146,7 @@ bool check_standard_protected02(const std::wstring &root, const Manifest02 &mani
             continue;
         }
         const uint64_t actual_size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-        if (actual_size != file.entry.size)
+        if (!standard_size_matches02(actual_size, file.entry.size, canonical_text_standard02(file.entry.path)))
         {
             group_ok[group] = false;
             all_ok = false;
@@ -70,11 +154,9 @@ bool check_standard_protected02(const std::wstring &root, const Manifest02 &mani
         }
         if (deep)
         {
-            const Bytes expected_hash = file.entry.sha256;
             try
             {
-                hash_source_file(root, file.entry);
-                if (file.entry.sha256 != expected_hash)
+                if (!standard_hash_matches02(root, file.entry))
                 {
                     group_ok[group] = false;
                     all_ok = false;
@@ -120,18 +202,13 @@ bool check_standard_tree02(const std::wstring &root, const Manifest02 &manifest,
                 continue;
             }
             const uint64_t actual_size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-            if (actual_size != file.entry.size)
+            if (!standard_size_matches02(actual_size, file.entry.size, canonical_text_standard02(file.entry.path)))
             {
                 group_ok = false;
                 continue;
             }
-            if (deep)
-            {
-                const Bytes expected_hash = file.entry.sha256;
-                hash_source_file(root, file.entry);
-                if (file.entry.sha256 != expected_hash)
-                    group_ok = false;
-            }
+            if (deep && !standard_hash_matches02(root, file.entry))
+                group_ok = false;
         }
         health[g] = group_ok ? (deep ? "verified" : "structurally-ok") : "dirty";
         if (!group_ok)
@@ -215,7 +292,7 @@ bool check_lazy_base02(const std::wstring &root, const Manifest02 &manifest, boo
             continue;
         }
         const uint64_t size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-        if (size != file.entry.size)
+        if (!standard_size_matches02(size, file.entry.size, canonical_text_standard02(file.entry.path)))
         {
             group_ok[group] = false;
             ok = false;
@@ -223,11 +300,9 @@ bool check_lazy_base02(const std::wstring &root, const Manifest02 &manifest, boo
         }
         if (deep)
         {
-            const Bytes expected = file.entry.sha256;
             try
             {
-                hash_source_file(root, file.entry);
-                if (file.entry.sha256 != expected)
+                if (!standard_hash_matches02(root, file.entry))
                 {
                     group_ok[group] = false;
                     ok = false;
@@ -279,15 +354,13 @@ bool check_lazy_feature02(const std::wstring &root, const Manifest02 &manifest, 
             (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
             return false;
         const uint64_t size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-        if (size != file.entry.size)
+        if (!standard_size_matches02(size, file.entry.size, canonical_text_standard02(file.entry.path)))
             return false;
         if (deep)
         {
-            const Bytes expected = file.entry.sha256;
             try
             {
-                hash_source_file(root, file.entry);
-                if (file.entry.sha256 != expected)
+                if (!standard_hash_matches02(root, file.entry))
                     return false;
             }
             catch (const std::exception &)

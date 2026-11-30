@@ -6,16 +6,16 @@ PPLPAK02 is additive. PPLPAK01 commands, bytes, and tests remain supported. PPLP
 
 ```text
 <packs>/
-  current                         # generation ID in lowercase hex plus LF
+  current                         # legacy full generation SHA-256 or short vNNNNNNNN; LF, CRLF, or no final newline
   generations/
-    <generation-id>/
+    <generation-id-or-short-name>/
       generation.pplm
       python/v000000.pplv ...
       disk/v000000.pplv ...
       sources/v000000.pplv ...
 ```
 
-The three groups are always present in the manifest in `python`, `disk`, `sources` order. Empty groups have no volumes and may have no directory.
+The three groups are always present in the manifest in `python`, `disk`, `sources` order. Empty groups have no volumes and may have no directory. `current` accepts exactly one valid lowercase generation ID or short directory name with LF, CRLF, or no trailing newline; extra lines, mixed/malformed terminators, uppercase IDs, and other content are rejected.
 
 Grouping is path-based:
 
@@ -54,7 +54,7 @@ The body then contains, in order:
 
 File raw ranges are contiguous in sorted path order within each group. Volume raw ranges are contiguous and cover the complete group. A file is assembled from the overlaps between its raw range and volume raw ranges; no per-file segment table is needed.
 
-The generation ID is SHA-256 of the exact complete `generation.pplm` bytes. No timestamp, random value, machine path, Git revision, or parent ID is included. `current` and the generation directory name must match that ID.
+The generation ID is SHA-256 of the exact complete `generation.pplm` bytes. No timestamp, random value, machine path, Git revision, or parent ID is included. The directory name may be the legacy 64-character generation ID or a deterministic short name `v` plus eight decimal digits. `current` contains the directory name, while readers always derive the full generation ID from `generation.pplm`. Legacy full-hash pointers and directories remain valid; new publications use the next unused short name, and a pack with byte-identical content reuses an existing directory rather than allocating a duplicate.
 
 ## Volumes
 
@@ -97,6 +97,14 @@ The default update uses the unchanged-group reuse described above. Source files 
 A mutating update deep-verifies the staged generation and then deep-verifies the published current generation. If the post-publication readback fails, the tool restores the previous `current` pointer (or removes a first-publication pointer) before returning the error when the filesystem permits it. `--cleanup` runs only after those steps succeed. It removes recognized, manifest-valid, non-current generation directories, never the active generation. Unrecognized, damaged, reparse-point, staging, and unrelated directories are left alone. A failed update leaves the previous `current` and old generations in place and performs no cleanup. The tool never runs Git commit/push, contacts GitHub, or changes the selected runtime state; repeated GitHub publication remains an explicit external step.
 
 The PowerShell wrapper exposes the same operation as `scripts/portable_lzham.ps1 update02 [-DryRun|-Status] [-Full] [-Cleanup] [-Json]` and selects files with `git ls-files -z`.
+
+## Legacy directory migration
+
+```text
+portable_archive.exe migrate02 <packs-directory> [--apply]
+```
+
+Without `--apply`, `migrate02` is a dry run. It loads the current generation through either pointer format, deep-verifies every volume/file, and reports `result:"planned"`, the full generation ID, the legacy directory name, and the next short name without writing anything. With `--apply`, it atomically renames the verified legacy directory to the next unused short name, publishes the new `current` pointer, and deep-verifies the migrated generation again. The full generation ID and all file bytes are unchanged. A failure restores the previous pointer and directory when possible; already-short installations return `result:"already-short"` without mutation. No other generation, cache, journal, or user data is deleted or changed.
 
 ## Experimental limitations
 

@@ -172,18 +172,8 @@ private:
         }
         try
         {
-            const Bytes current = read_bytes02(root_ + L"\\packs\\current", 65);
-            if (current.size() == 65 && current[64] == '\n')
-            {
-                const std::string candidate(current.begin(), current.begin() + 64);
-                bool valid = true;
-                for (size_t i = 0; i != candidate.size(); ++i)
-                    if (!((candidate[i] >= '0' && candidate[i] <= '9') ||
-                          (candidate[i] >= 'a' && candidate[i] <= 'f')))
-                        valid = false;
-                if (valid)
-                    generation_ = candidate;
-            }
+            const Loaded02 loaded = load_generation02(root_ + L"\\packs", false);
+            generation_ = loaded.id;
         }
         catch (const std::exception &)
         {

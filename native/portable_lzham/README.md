@@ -62,11 +62,13 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/port
 powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 update02 -Output var/cache/portable_lzham/packs02 -DryRun -Json
 powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 update02 -Output var/cache/portable_lzham/packs02 -Cleanup -Json
 powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 verify02 -Input var/cache/portable_lzham/packs02
+var/cache/portable_lzham/build/portable_archive.exe migrate02 var/cache/portable_lzham/packs02
 powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 unpack02 -Input var/cache/portable_lzham/packs02 -Output var/cache/portable_lzham/extracted02 -VerifyAgainst .
 runtime/python/python.exe -I tests/scripts/test_portable_lzham02.py
 runtime/python/python.exe -I tests/scripts/test_portable_lzham_update.py
 runtime/python/python.exe -I tests/scripts/test_portable_lzham_recovery.py
 runtime/python/python.exe -I tests/scripts/test_portable_lzham_lazy.py
+runtime/python/python.exe -I native/portable_lzham/test_line_endings.py
 ```
 
 See `PORTABLE_FORMAT_02.md` for exact fields, grouping, integrity, publication, incremental update, and current experimental limits. See `NATIVE_STATE.md` for the legacy isolated fixture-v1 contract. See `STANDARD_STATE.md` for the standard-layout three-state adapter, legacy Hybrid mapping, fast-path flags, explicit fixture/production mutation modes, prepared Compact caches, and integrated Unpacked pack deletion.

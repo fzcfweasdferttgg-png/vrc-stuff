@@ -59,6 +59,7 @@ struct Manifest02
 struct Loaded02
 {
     std::string id;
+    std::string directory_name;
     std::wstring generation_dir;
     Manifest02 manifest;
 };
@@ -414,20 +415,55 @@ void validate_inventory02(const Loaded02 &loaded)
     }
 }
 
+bool generation_hash_name02(const std::string &name)
+{
+    if (name.size() != 64)
+        return false;
+    for (size_t i = 0; i != 64; ++i)
+        if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'f')))
+            return false;
+    return true;
+}
+
+bool generation_short_name02(const std::string &name)
+{
+    if (name.size() != 9 || name[0] != 'v')
+        return false;
+    for (size_t i = 1; i != name.size(); ++i)
+        if (name[i] < '0' || name[i] > '9')
+            return false;
+    return true;
+}
+
+bool generation_pointer02(const Bytes &current, std::string &pointer)
+{
+    size_t content_size = current.size();
+    if (content_size && current[content_size - 1] == '\n')
+    {
+        --content_size;
+        if (content_size && current[content_size - 1] == '\r')
+            --content_size;
+    }
+    if (content_size != 64 && content_size != 9)
+        return false;
+    pointer.assign(reinterpret_cast<const char *>(&current[0]), content_size);
+    return generation_hash_name02(pointer) || generation_short_name02(pointer);
+}
+
 Loaded02 load_generation02(const std::wstring &packs_root, bool validate_volumes = true)
 {
     const std::wstring current_path = packs_root + L"\\current";
     const Bytes current = read_bytes02(current_path, 128);
-    if (current.size() != 65 || current[64] != '\n')
-        throw std::runtime_error("Invalid PPLPAK02 current pointer");
+    std::string pointer;
+    if (!generation_pointer02(current, pointer))
+        throw std::runtime_error("Invalid PPLPAK02 current pointer or generation ID");
     Loaded02 loaded;
-    loaded.id.assign(reinterpret_cast<const char *>(&current[0]), 64);
-    for (size_t i = 0; i != 64; ++i)
-        if (!((loaded.id[i] >= '0' && loaded.id[i] <= '9') || (loaded.id[i] >= 'a' && loaded.id[i] <= 'f')))
-            throw std::runtime_error("Invalid PPLPAK02 generation ID");
-    loaded.generation_dir = packs_root + L"\\generations\\" + utf8_to_wide(loaded.id);
+    loaded.directory_name = pointer;
+    const bool legacy_hash = generation_hash_name02(pointer);
+    loaded.generation_dir = packs_root + L"\\generations\\" + utf8_to_wide(pointer);
     const Bytes manifest = read_bytes02(loaded.generation_dir + L"\\generation.pplm", MAX_MANIFEST_BYTES);
-    if (generation_id02(manifest) != loaded.id)
+    loaded.id = generation_id02(manifest);
+    if (!generation_hash_name02(loaded.id) || (legacy_hash && loaded.id != pointer))
         throw std::runtime_error("PPLPAK02 generation ID mismatch");
     loaded.manifest = parse_manifest02(manifest);
     if (validate_volumes)

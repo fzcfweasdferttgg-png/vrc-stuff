@@ -258,8 +258,10 @@ void verify_loaded02(const Loaded02 &loaded)
     }
 }
 
-void publish_current02(const std::wstring &packs_root, const std::string &id)
+void publish_current02(const std::wstring &packs_root, const std::string &directory_name)
 {
+    if (!generation_hash_name02(directory_name) && !generation_short_name02(directory_name))
+        throw std::runtime_error("Invalid PPLPAK02 generation directory name");
     char suffix[64];
     sprintf_s(suffix, sizeof(suffix), ".current.tmp-%lu-%lu", static_cast<unsigned long>(GetCurrentProcessId()),
         static_cast<unsigned long>(GetTickCount()));
@@ -267,7 +269,7 @@ void publish_current02(const std::wstring &packs_root, const std::string &id)
     const std::wstring current = packs_root + L"\\current";
     try
     {
-        Bytes content(id.begin(), id.end());
+        Bytes content(directory_name.begin(), directory_name.end());
         content.push_back('\n');
         write_bytes02(temporary, content, true);
         if (!MoveFileExW(long_path(temporary).c_str(), long_path(current).c_str(),
@@ -279,6 +281,87 @@ void publish_current02(const std::wstring &packs_root, const std::string &id)
         DeleteFileW(long_path(temporary).c_str());
         throw;
     }
+}
+
+std::string next_generation_directory02(const std::wstring &packs_root)
+{
+    const std::wstring generations = packs_root + L"\\generations";
+    unsigned long long next = 1;
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW(long_path(generations + L"\\*").c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                continue;
+            const std::string name = wide_to_utf8(data.cFileName);
+            if (generation_short_name02(name))
+            {
+                const unsigned long long value = std::strtoull(name.substr(1).c_str(), NULL, 10);
+                if (value >= next)
+                    next = value + 1;
+            }
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    char name[16];
+    sprintf_s(name, sizeof(name), "v%08llu", next);
+    return name;
+}
+
+bool find_existing_generation02(const std::wstring &packs_root, const Bytes &manifest_data, Loaded02 &existing)
+{
+    const std::wstring generations = packs_root + L"\\generations";
+    if (exists(packs_root + L"\\current"))
+    {
+        try
+        {
+            Loaded02 loaded = load_generation02(packs_root, false);
+            const Bytes manifest = read_bytes02(loaded.generation_dir + L"\\generation.pplm", MAX_MANIFEST_BYTES);
+            if (manifest == manifest_data)
+            {
+                existing = loaded;
+                return true;
+            }
+        }
+        catch (const std::exception &)
+        {
+        }
+    }
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW(long_path(generations + L"\\*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE)
+        return false;
+    bool found = false;
+    do
+    {
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            continue;
+        const std::string name = wide_to_utf8(data.cFileName);
+        if (!generation_hash_name02(name) && !generation_short_name02(name))
+            continue;
+        try
+        {
+            const std::wstring directory = generations + L"\\" + data.cFileName;
+            const Bytes manifest = read_bytes02(directory + L"\\generation.pplm", MAX_MANIFEST_BYTES);
+            if (manifest != manifest_data)
+                continue;
+            existing.id = generation_id02(manifest);
+            existing.directory_name = name;
+            existing.generation_dir = directory;
+            existing.manifest = parse_manifest02(manifest);
+            found = true;
+            break;
+        }
+        catch (const std::exception &)
+        {
+        }
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    return found;
 }
 
 bool group_content_equal02(const Manifest02 &previous, uint32_t group_index, const Manifest02 &current)
@@ -353,15 +436,11 @@ void reuse_group02(const Loaded02 &previous, Manifest02 &manifest, uint32_t grou
 
 bool update_generation_name02(const std::wstring &name)
 {
-    if (name.size() != 64)
-        return false;
-    for (size_t i = 0; i != name.size(); ++i)
-        if (!((name[i] >= L'0' && name[i] <= L'9') || (name[i] >= L'a' && name[i] <= L'f')))
-            return false;
-    return true;
+    const std::string text = wide_to_utf8(name);
+    return generation_hash_name02(text) || generation_short_name02(text);
 }
 
-size_t cleanup_old_generations02(const std::wstring &packs_root, const std::string &current_id)
+size_t cleanup_old_generations02(const std::wstring &packs_root, const std::string &current_directory)
 {
     const std::wstring generations = packs_root + L"\\generations";
     WIN32_FIND_DATAW data;
@@ -376,17 +455,19 @@ size_t cleanup_old_generations02(const std::wstring &packs_root, const std::stri
             if (!std::wcscmp(data.cFileName, L".") || !std::wcscmp(data.cFileName, L"..") ||
                 !(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
                 (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-                !update_generation_name02(data.cFileName) || wide_to_utf8(data.cFileName) == current_id)
+                !update_generation_name02(data.cFileName) || wide_to_utf8(data.cFileName) == current_directory)
                 continue;
             const std::wstring candidate = generations + L"\\" + data.cFileName;
             try
             {
                 const Bytes manifest = read_bytes02(candidate + L"\\generation.pplm", MAX_MANIFEST_BYTES);
-                const std::string id = wide_to_utf8(data.cFileName);
-                if (generation_id02(manifest) != id)
+                const std::string directory_name = wide_to_utf8(data.cFileName);
+                const std::string id = generation_id02(manifest);
+                if (!generation_hash_name02(id))
                     continue;
                 Loaded02 old;
                 old.id = id;
+                old.directory_name = directory_name;
                 old.generation_dir = candidate;
                 old.manifest = parse_manifest02(manifest);
                 validate_inventory02(old);
@@ -410,6 +491,96 @@ size_t cleanup_old_generations02(const std::wstring &packs_root, const std::stri
     }
     FindClose(find);
     return removed;
+}
+
+bool migration_pack_volumes_absent02(const Loaded02 &loaded)
+{
+    for (size_t i = 0; i != loaded.manifest.volumes.size(); ++i)
+    {
+        const Volume02 &volume = loaded.manifest.volumes[i];
+        if (exists(volume_path02(loaded.generation_dir, PPL02_GROUP_NAMES[volume.group], volume.index)))
+            return false;
+    }
+    return true;
+}
+
+std::string migration_verification02(const std::wstring &packs_root, const Loaded02 &loaded)
+{
+    try
+    {
+        verify_loaded02(loaded);
+        return "deep-volumes";
+    }
+    catch (const std::exception &)
+    {
+    }
+    const size_t separator = packs_root.find_last_of(L'\\');
+    if (separator == std::wstring::npos)
+        throw std::runtime_error("PACK_INVALID");
+    const std::wstring root = packs_root.substr(0, separator);
+    Bytes finalized;
+    try { finalized = read_bytes02(root + L"\\var\\state\\packs-finalized", 65); }
+    catch (const std::exception &) { throw std::runtime_error("PACK_INVALID"); }
+    const std::string expected = loaded.id + "\n";
+    if (std::string(finalized.begin(), finalized.end()) != expected || !migration_pack_volumes_absent02(loaded))
+        throw std::runtime_error("PACK_INVALID");
+    return "finalized-manifest-only";
+}
+
+int migrate02(const std::string &packs_text, bool apply)
+{
+    const std::wstring packs_root = absolute_path(packs_text);
+    const Loaded02 current = load_generation02(packs_root, false);
+    const std::string verification = migration_verification02(packs_root, current);
+    std::ostringstream out;
+    out << "{\"schema\":\"pplpak-migration-v1\",\"command\":\"migrate02\",\"generation_id\":\"" << current.id
+        << "\",\"from\":\"" << current.directory_name << "\",\"verification\":\"" << verification << "\"";
+    if (generation_short_name02(current.directory_name))
+    {
+        out << ",\"to\":\"" << current.directory_name << "\",\"result\":\"already-short\",\"applied\":false"
+            << ",\"content_verified\":true,\"issue_codes\":[]}\n";
+        std::cout << out.str();
+        return apply ? 2 : 0;
+    }
+    const std::string directory_name = next_generation_directory02(packs_root);
+    const std::wstring source = packs_root + L"\\generations\\" + utf8_to_wide(current.directory_name);
+    const std::wstring destination = packs_root + L"\\generations\\" + utf8_to_wide(directory_name);
+    if (exists(destination))
+        throw std::runtime_error("MIGRATION_DIRECTORY_COLLISION");
+    if (!apply)
+    {
+        out << ",\"to\":\"" << directory_name << "\",\"result\":\"planned\",\"applied\":false"
+            << ",\"content_verified\":true,\"issue_codes\":[]}\n";
+        std::cout << out.str();
+        return 0;
+    }
+    bool renamed = false;
+    bool published = false;
+    try
+    {
+        if (!MoveFileW(long_path(source).c_str(), long_path(destination).c_str()))
+            throw std::runtime_error("MIGRATION_RENAME_FAILED");
+        renamed = true;
+        publish_current02(packs_root, directory_name);
+        published = true;
+        const Loaded02 migrated = load_generation02(packs_root, false);
+        if (migration_verification02(packs_root, migrated) != verification)
+            throw std::runtime_error("MIGRATION_CONTENT_MISMATCH");
+        if (migrated.id != current.id || migrated.directory_name != directory_name)
+            throw std::runtime_error("MIGRATION_CONTENT_MISMATCH");
+        out << ",\"to\":\"" << directory_name << "\",\"result\":\"migrated\",\"applied\":true"
+            << ",\"content_verified\":true,\"issue_codes\":[]}\n";
+        std::cout << out.str();
+        return 0;
+    }
+    catch (...)
+    {
+        if (published)
+            publish_current02(packs_root, current.directory_name);
+        if (renamed && !MoveFileW(long_path(destination).c_str(), long_path(source).c_str()))
+            throw std::runtime_error("MIGRATION_ROLLBACK_FAILED");
+        throw;
+    }
 }
 
 void update_group_list02(std::string &groups, uint32_t group)
@@ -559,6 +730,7 @@ int pack02(const std::string &source_text, const std::string &list_path, const s
     if (exists(staging) || !CreateDirectoryW(long_path(staging).c_str(), NULL))
         throw std::runtime_error("Cannot create unique PPLPAK02 staging directory");
     std::string id;
+    std::string directory_name;
     try
     {
         for (uint32_t g = 0; g != 3; ++g)
@@ -575,29 +747,29 @@ int pack02(const std::string &source_text, const std::string &list_path, const s
         const Bytes manifest_data = manifest_bytes02(manifest);
         write_bytes02(staging + L"\\generation.pplm", manifest_data, true);
         id = generation_id02(manifest_data);
-        Loaded02 staged;
-        staged.id = id;
-        staged.generation_dir = staging;
-        staged.manifest = parse_manifest02(manifest_data);
-        verify_loaded02(staged);
-
-        const std::wstring final_dir = packs_root + L"\\generations\\" + utf8_to_wide(id);
-        if (exists(final_dir))
+        Loaded02 existing_generation;
+        const bool have_existing = find_existing_generation02(packs_root, manifest_data, existing_generation);
+        if (have_existing)
         {
-            const Bytes existing = read_bytes02(final_dir + L"\\generation.pplm", MAX_MANIFEST_BYTES);
-            if (existing != manifest_data)
-                throw std::runtime_error("Existing PPLPAK02 generation ID has different content");
-            Loaded02 existing_generation;
-            existing_generation.id = id;
-            existing_generation.generation_dir = final_dir;
-            existing_generation.manifest = parse_manifest02(existing);
+            directory_name = existing_generation.directory_name;
             validate_inventory02(existing_generation);
             verify_loaded02(existing_generation);
             remove_tree(staging);
         }
-        else if (!MoveFileW(long_path(staging).c_str(), long_path(final_dir).c_str()))
-            throw std::runtime_error("Cannot atomically publish PPLPAK02 generation");
-        publish_current02(packs_root, id);
+        else
+        {
+            directory_name = next_generation_directory02(packs_root);
+            Loaded02 staged;
+            staged.id = id;
+            staged.directory_name = directory_name;
+            staged.generation_dir = staging;
+            staged.manifest = parse_manifest02(manifest_data);
+            verify_loaded02(staged);
+            const std::wstring final_dir = packs_root + L"\\generations\\" + utf8_to_wide(directory_name);
+            if (!MoveFileW(long_path(staging).c_str(), long_path(final_dir).c_str()))
+                throw std::runtime_error("Cannot atomically publish PPLPAK02 generation");
+        }
+        publish_current02(packs_root, directory_name);
         try
         {
             const Loaded02 published = load_generation02(packs_root);
@@ -606,7 +778,7 @@ int pack02(const std::string &source_text, const std::string &list_path, const s
         catch (...)
         {
             if (have_previous)
-                publish_current02(packs_root, previous.id);
+                publish_current02(packs_root, previous.directory_name);
             else if (!DeleteFileW(long_path(packs_root + L"\\current").c_str()))
                 throw std::runtime_error("PACK_CURRENT_ROLLBACK_FAILED");
             throw;
@@ -619,14 +791,15 @@ int pack02(const std::string &source_text, const std::string &list_path, const s
         throw;
     }
 
-    const size_t old_generations_removed = cleanup_old ? cleanup_old_generations02(packs_root, id) : 0;
+    const size_t old_generations_removed = cleanup_old ? cleanup_old_generations02(packs_root, directory_name) : 0;
     if (json)
     {
         std::ostringstream out;
         out << std::fixed << std::setprecision(6)
             << "{\"schema\":\"pplpak-update-v1\",\"command\":\"" << command
             << "\",\"dry_run\":false,\"status\":false,\"generation_id\":\"" << id
-            << "\",\"selected_files\":" << manifest.files.size()
+            << "\",\"generation_dir_name\":\"" << directory_name << "\""
+            << ",\"selected_files\":" << manifest.files.size()
             << ",\"raw_file_bytes\":" << manifest.total_raw_size
             << ",\"volume_count\":" << manifest.volumes.size()
             << ",\"volume_bytes\":" << manifest.total_volume_bytes
@@ -644,6 +817,7 @@ int pack02(const std::string &source_text, const std::string &list_path, const s
     {
         std::cout << std::fixed << std::setprecision(6)
             << "mode=" << command << "\nformat=PPLGEN02\ngeneration_id=" << id
+            << "\ngeneration_dir_name=" << directory_name
             << "\nselected_files=" << manifest.files.size()
             << "\nraw_file_bytes=" << manifest.total_raw_size
             << "\nvolume_count=" << manifest.volumes.size()
