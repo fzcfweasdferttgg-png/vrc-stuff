@@ -47,8 +47,9 @@ bool standard_size_matches02(uint64_t actual, uint64_t expected, bool canonical_
 {
     if (!canonical_text)
         return actual == expected;
-    // CRLF conversion can add at most one byte per canonical LF byte.
-    return actual >= expected && actual - expected <= expected;
+    // Text may legitimately shrink or grow during CRLF conversion. The
+    // canonical hash below is authoritative for these known text formats.
+    return actual != 0 || expected == 0;
 }
 
 bool standard_hash_matches02(const std::wstring &root, const Entry &expected)

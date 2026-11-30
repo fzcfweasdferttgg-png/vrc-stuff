@@ -35,6 +35,7 @@ class LineEndingAdaptationTests(unittest.TestCase):
             "runtime/python/python314.zip": b"fixture-python314-zip",
             "runtime/python/python314._pth": b"python314.zip\n",
             "src/puripuly_heart/__init__.py": b"# fixture application package\n",
+            "src/empty.py": b"",
             "native/build/native.bin": b"native\x00payload\n",
             "docs/prompts/prompt.txt": b"prompt\n",
             "start.cs": b"// fixture bootstrap\n",
@@ -42,6 +43,7 @@ class LineEndingAdaptationTests(unittest.TestCase):
             "LICENSE": b"fixture license\n",
             "scripts/portable_lzham.ps1": b"# fixture build script\n",
             "native/portable_lzham/tool.cpp": b"// fixture native source\n",
+            "native/portable_lzham/empty.txt": b"",
             "tools/portable_runtime.exe": EXECUTABLE.read_bytes(),
         }
         for name, data in self.files.items():
@@ -59,7 +61,7 @@ class LineEndingAdaptationTests(unittest.TestCase):
         state = self.fixture / "var/state"
         state.mkdir(parents=True, exist_ok=True)
         (state / "mode").write_bytes(b"ready")
-        for name in ("src/puripuly_heart/__init__.py", "native/build/native.bin", "docs/prompts/prompt.txt"):
+        for name in ("src/puripuly_heart/__init__.py", "src/empty.py", "native/build/native.bin", "docs/prompts/prompt.txt"):
             (self.fixture / name).unlink()
         self.pointer = (self.fixture / "packs/current").read_bytes().removesuffix(b"\n")
 
