@@ -76,6 +76,42 @@ Everything stays inside the folder: package code and metadata in
 download cache in `var/cache/pip`. The interpreter never touches system Python
 locations. `runtime/python/INSTALLED_PACKAGES.txt` lists the packaged set.
 
+## Portable LZHAM packaging
+
+`PPLPAK01` is the existing sequential development/proof tool for a deterministic,
+self-contained copy of the tracked portable folder. It embeds the real Git LFS
+payloads, including the CUDA DLLs, so the unpacked copy does not require a
+separate fetch from the LFS assets repository. The current tool only packs and
+unpacks files. For the intended three-state model — Development
+environment, Compact installation, and Full installation — see
+[Portable runtime states](portable-states.md). That system is a design
+proposal, not an implemented feature.
+
+Packing selects only Git-tracked files and rejects LFS pointer stubs. `.git`,
+`var/data_user`, `var/cache`, `runtime/.venv`, and all untracked files are
+excluded. The tool build, caches, package, and extraction outputs stay under
+`var/cache/portable_lzham/`.
+
+From the repository root, with Zig and Git installed:
+
+```powershell
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 build -Clean
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 pack -Output var/cache/portable_lzham/puripuly-portable.pplpak
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 unpack -Input var/cache/portable_lzham/puripuly-portable.pplpak -Output var/cache/portable_lzham/extracted
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 unpack -Input var/cache/portable_lzham/puripuly-portable.pplpak -Output var/cache/portable_lzham/extracted-verified -VerifyAgainst .
+```
+
+The package output and extraction destination must not already exist. Extraction
+validates manifest, compressed-payload, and per-file SHA-256 hashes, codec status,
+and sizes, and rejects unsafe, non-canonical, or colliding paths. Files are
+extracted into a temporary sibling directory and atomically renamed to the
+destination only after all integrity checks pass. The final command additionally
+compares every extracted file with the source tree chunk by chunk before
+publication.
+
+Current limitations: extraction is sequential; there is no delta support,
+member-level runtime loading, SFX, or application-launcher integration.
+
 ## Launcher rebuild
 
 Run from the portable root:
