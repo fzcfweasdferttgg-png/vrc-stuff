@@ -26,11 +26,41 @@ from puripuly_heart.release_evidence.native_distribution import (
     stage_sounddevice_portaudio_runtime,
     validate_compliance,
     validate_dependencies,
+    validate_dependency_artifacts,
     validate_target,
     verify_installed_soxr_record,
     verify_sounddevice_portaudio_runtime,
     verify_wheel_record,
 )
+
+def _pin_synthetic_dependency_fixture(target_root: Path) -> Path:
+    """Give the CLI fixture the same explicit ownership as a clean wheel root."""
+    site_packages = target_root / "site-packages"
+    requirements = target_root / "synthetic-requirements.txt"
+    distributions = [Distribution.at(path) for path in site_packages.glob("*.dist-info")]
+    lines = []
+    for distribution in distributions:
+        name = distribution.metadata["Name"]
+        if name.lower().replace("_", "-") != "puripuly-heart":
+            lines.append(f"{name}=={distribution.version}\n")
+    requirements.write_text("".join(sorted(lines)), encoding="utf-8")
+    owned = set()
+    for record in site_packages.glob("*.dist-info/RECORD"):
+        for row in csv.reader(record.read_text(encoding="utf-8").splitlines()):
+            if row:
+                owned.add(row[0].casefold())
+    product_record = next(site_packages.glob("puripuly_heart-*.dist-info/RECORD"))
+    with product_record.open("a", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        for path in site_packages.rglob("*"):
+            if not path.is_file() or "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
+                continue
+            relative = path.relative_to(site_packages).as_posix()
+            if relative.casefold() not in owned:
+                writer.writerow([relative, "", ""])
+                owned.add(relative.casefold())
+    return requirements
+
 
 NOTO_CJK_CHECKSUM_RECORD = (
     b"197d5e1e019faca33a4d55931c7d68b8056f3b97cb862049f5cb8de9efdfb8ce  NotoSansCJK-Medium.ttc"
@@ -314,6 +344,47 @@ def test_native_dependencies_validate_windows_closure_and_custom_soxr(tmp_path: 
     assert report["versions"] == installed
 
 
+def test_native_dependency_artifact_membership_rejects_unowned_files(tmp_path: Path) -> None:
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("numpy==2.5.1\n", encoding="utf-8")
+    site_packages = tmp_path / "site-packages"
+    metadata = site_packages / "numpy-2.5.1.dist-info"
+    metadata.mkdir(parents=True)
+    (metadata / "METADATA").write_text("Name: numpy\nVersion: 2.5.1\n", encoding="utf-8")
+    members = {
+        "numpy/__init__.py": b"# pinned numpy\n",
+        "numpy/_core/native.pyd": b"native",
+        "numpy-2.5.1.dist-info/METADATA": b"Name: numpy\nVersion: 2.5.1\n",
+        "numpy-2.5.1.dist-info/RECORD": b"",
+    }
+    for name, data in members.items():
+        if name.endswith("/RECORD"):
+            continue
+        path = site_packages / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    with (metadata / "RECORD").open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        for name, data in members.items():
+            writer.writerow([name, _record_digest(data), len(data)])
+
+    (site_packages / "sitecustomize.py").write_text("# explicit native staging artifact\n", encoding="utf-8")
+    transient = site_packages / "numpy/__pycache__/transient.pyc"
+    transient.parent.mkdir(parents=True)
+    transient.write_bytes(b"transient")
+    report = validate_dependency_artifacts(site_packages, requirements)
+    assert report["versions"] == {"numpy": "2.5.1"}
+    assert report["record_count"] == 1
+
+    for unexpected in ("openai/__init__.py", "numpy/data/unlisted.bin"):
+        path = site_packages / unexpected
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"not in the pinned artifact set")
+        with pytest.raises(ValueError, match="unexpected files"):
+            validate_dependency_artifacts(site_packages, requirements)
+        path.unlink()
+
+
 def test_finalized_soxr_wheel_owns_both_native_runtime_files(tmp_path: Path) -> None:
     source = tmp_path / "source.whl"
     destination = tmp_path / "soxr-1.1.0-cp312-abi3-win_amd64.whl"
@@ -528,6 +599,7 @@ def test_bundle_cli_and_manifest_preserve_deployed_archive_and_member_evidence(
     tmp_path: Path, request: pytest.FixtureRequest, runtime_fixture: str
 ) -> None:
     layout, bytecode, compiled = request.getfixturevalue(runtime_fixture)
+    requirements = _pin_synthetic_dependency_fixture(tmp_path)
     assert (
         main(
             [
@@ -538,6 +610,8 @@ def test_bundle_cli_and_manifest_preserve_deployed_archive_and_member_evidence(
                 str(layout),
                 "--bytecode",
                 str(bytecode),
+                "--requirements",
+                str(requirements),
                 "--output",
                 str(bytecode),
             ]
@@ -603,6 +677,52 @@ def test_bundling_identical_inputs_produces_identical_archives(
     assert (tmp_path / "app/python.zip").read_bytes() == (second / "app/python.zip").read_bytes()
     assert first["stdlib_archive"] == other["stdlib_archive"]
     assert (tmp_path / "python314.zip").read_bytes() == (second / "python314.zip").read_bytes()
+
+
+def test_bundled_runtime_is_source_free_and_imports_archived_diagnostics(
+    tmp_path: Path,
+    staged_compact_bundled_runtime: tuple[Path, Path, dict[str, object]],
+) -> None:
+    layout_path, bytecode, _ = staged_compact_bundled_runtime
+    dependencies = tmp_path / "site-packages"
+    assert not list(dependencies.rglob("*.py"))
+    with zipfile.ZipFile(tmp_path / "app/python.zip") as archive:
+        diagnostic_source = archive.read("_native_dependencies/mixed/code.py").decode("utf-8")
+        assert diagnostic_source.splitlines() == [
+            "VALUE = 23",
+            "def fail():",
+            "    raise RuntimeError('physical source traceback')",
+        ]
+        assert "_native_dependencies/mixed/code.pyc" in archive.namelist()
+    script = (
+        "import importlib.resources, json, sys\n"
+        f"sys.path[:0] = [{str(tmp_path / 'app/python.zip')!r}, "
+        f"{str(tmp_path / 'app')!r}, {str(dependencies)!r}]\n"
+        "from _puripuly_native_runtime import install\n"
+        f"install({str(tmp_path)!r}, archive_path={str(tmp_path / 'app/python.zip')!r}, "
+        f"dependency_root={str(dependencies)!r})\n"
+        "import mixed\n"
+        "from puripuly_heart.ui import consumer\n"
+        "from importlib.metadata import version\n"
+        "resource = importlib.resources.files(mixed).joinpath('payload.txt').read_text()\n"
+        "source = mixed.code.__loader__.get_source(mixed.code.__name__)\n"
+        "print(json.dumps([consumer.RESULT, mixed.VALUE, resource, source, version('mixed')]))\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    payload = json.loads(result.stdout)
+    assert payload[:3] == [42, 23, "mixed resource"]
+    assert payload[3].splitlines() == diagnostic_source.splitlines()
+    assert payload[4] == "1.0"
+    provenance = tmp_path / "provenance.json"
+    provenance.write_text("{}", encoding="utf-8")
+    create_manifest(tmp_path, layout_path, provenance, bytecode, tmp_path / "manifest.json")
 
 
 @pytest.mark.parametrize(
@@ -783,6 +903,7 @@ def test_validate_target_requires_the_deployed_python_archive(
         "native-shadow",
         "package-shadow",
         "missing-code",
+        "missing-source",
         "malformed-code",
         "stdlib-native",
         "stdlib-malformed",
@@ -833,6 +954,8 @@ def test_manifest_rejects_corrupt_or_ambiguous_archives(
         changes["_native_dependencies.index"] = marshal.dumps(payload)
     elif damage == "missing-code":
         omit.add("_native_dependencies/dependency.pyc")
+    elif damage == "missing-source":
+        omit.add("_native_dependencies/dependency.py")
     else:
         name = "sdk_probe.pyc" if stdlib else "_native_dependencies/dependency.pyc"
         original = next(data for info, data in members if info.filename == name)
@@ -860,7 +983,8 @@ def test_manifest_rejects_corrupt_or_ambiguous_archives(
         "index-module-alias": "invalid dependency index source",
         "native-shadow": "differs from filesystem import precedence",
         "package-shadow": "differs from filesystem import precedence",
-        "missing-code": "dependency index lacks archived bytecode",
+        "missing-code": "dependency archive source lacks bytecode",
+        "missing-source": "dependency archive lacks diagnostic source",
         "malformed-code": "malformed bytecode",
         "stdlib-native": "cannot contain native modules",
         "stdlib-malformed": "malformed bytecode",

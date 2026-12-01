@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.resources
 import importlib.util
 import inspect
+import json
 import marshal
 import os
 import pkgutil
@@ -44,6 +45,7 @@ def _stage_runtime(tmp_path: Path, modules: dict[str, str], *, payloads=None, in
             if name.endswith(".__init__"):
                 name = name.removesuffix(".__init__")
             entries[name] = relative
+            archive.writestr("_native_dependencies/" + relative, source.encode("utf-8"))
             payload = _bytecode(source, "site-packages/" + relative)
             if payloads is not None and relative in payloads:
                 payload = payloads[relative]
@@ -54,6 +56,34 @@ def _stage_runtime(tmp_path: Path, modules: dict[str, str], *, payloads=None, in
             marshal.dumps({"version": 1, "modules": entries} if index is None else index),
         )
     return runtime_root, dependency_root, archive_path
+
+
+class _MemoryDependencyReader:
+    def __init__(self, members):
+        self._members = members
+        self.requests = []
+
+    def get_data(self, name):
+        self.requests.append(name)
+        try:
+            return self._members[name]
+        except KeyError as exc:
+            raise OSError(f"missing in-memory dependency member: {name}") from exc
+
+
+def _use_memory_dependency_reader(runtime_loader, monkeypatch, archive_path):
+    with zipfile.ZipFile(archive_path) as archive:
+        members = {name: archive.read(name) for name in archive.namelist()}
+    reader = _MemoryDependencyReader(members)
+    opened = []
+
+    def open_reader(path):
+        opened.append(path)
+        return reader
+
+    monkeypatch.setattr(runtime_loader, "_open_dependency_archive", open_reader)
+    archive_path.unlink()
+    return reader, opened, members
 
 
 @pytest.fixture
@@ -161,6 +191,55 @@ def test_package_resources_discovery_source_and_tracebacks_remain_physical(mixed
     assert frames[-1].line == "raise RuntimeError('archived failure')"
 
 
+def test_source_free_package_uses_archived_sources_with_physical_native_and_resources(
+    mixed_runtime,
+):
+    package_root, extension, logic_source = mixed_runtime
+    for source in package_root.rglob("*.py"):
+        source.unlink()
+
+    package = importlib.import_module("_native_test_mixed")
+    logic = package.logic
+
+    assert package.payload == "physical resource 한글"
+    assert Path(package._socket.__file__) == extension
+    assert not (package_root / "__init__.py").exists()
+    assert not (package_root / "logic.py").exists()
+    assert logic.__loader__.get_source(logic.__name__) == logic_source
+    assert inspect.getsource(logic.explode) == (
+        "def explode():\n    raise RuntimeError('archived failure')\n"
+    )
+    with pytest.raises(RuntimeError, match="archived failure") as caught:
+        logic.explode()
+    frame = traceback.extract_tb(caught.value.__traceback__)[-1]
+    assert frame.filename == str(package_root / "logic.py")
+    assert frame.line == "raise RuntimeError('archived failure')"
+
+
+def test_missing_archived_source_never_falls_back_to_physical_source(
+    tmp_path, monkeypatch, runtime_loader
+):
+    runtime_root, dependency_root, archive_path = _stage_runtime(
+        tmp_path,
+        {"_native_test_missing_source.py": "VALUE = 'archive'\n"},
+    )
+    _, _, members = _use_memory_dependency_reader(
+        runtime_loader, monkeypatch, archive_path
+    )
+    del members["_native_dependencies/_native_test_missing_source.py"]
+    physical_source = dependency_root / "_native_test_missing_source.py"
+    physical_source.write_text("VALUE = 'loose fallback'\n", encoding="utf-8")
+    _activate(runtime_loader, monkeypatch, runtime_root, dependency_root)
+
+    module = importlib.import_module("_native_test_missing_source")
+
+    assert module.VALUE == "archive"
+    with pytest.raises(ImportError, match="missing native dependency source") as caught:
+        module.__loader__.get_source(module.__name__)
+    assert caught.value.name == module.__name__
+    assert caught.value.path == str(physical_source)
+
+
 def test_indexed_import_uses_archived_code_without_source_checks_or_cache_writes(
     tmp_path, monkeypatch, runtime_loader
 ):
@@ -183,6 +262,58 @@ def test_indexed_import_uses_archived_code_without_source_checks_or_cache_writes
     assert package.VALUE == "archive"
     assert changed.VALUE == "archive"
     assert not list(dependency_root.rglob("*.pyc"))
+
+
+def test_indexed_import_uses_in_memory_reader_without_zipimport(
+    tmp_path, monkeypatch, runtime_loader
+):
+    runtime_root, dependency_root, archive_path = _stage_runtime(
+        tmp_path,
+        {"_native_test_memory.py": "VALUE = 'memory archive'\n"},
+    )
+    reader, opened, _ = _use_memory_dependency_reader(
+        runtime_loader, monkeypatch, archive_path
+    )
+    _activate(runtime_loader, monkeypatch, runtime_root, dependency_root)
+    runtime_loader.install(runtime_root)
+    (dependency_root / "_native_test_memory.py").write_text(
+        "VALUE = 'loose source'\n", encoding="utf-8"
+    )
+
+    module = importlib.import_module("_native_test_memory")
+
+    assert module.VALUE == "memory archive"
+    assert module.__file__ == str(dependency_root / "_native_test_memory.py")
+    assert opened == [str(archive_path)]
+    assert reader.requests == [
+        "_native_dependencies.index",
+        "_native_dependencies/_native_test_memory.pyc",
+    ]
+    assert not archive_path.exists()
+
+
+def test_in_memory_reader_failure_never_executes_loose_source(
+    tmp_path, monkeypatch, runtime_loader
+):
+    marker = tmp_path / "source-executed"
+    source = f"from pathlib import Path\nPath({str(marker)!r}).write_text('fallback')\n"
+    runtime_root, dependency_root, archive_path = _stage_runtime(
+        tmp_path,
+        {"_native_test_memory_broken.py": source},
+    )
+    _, _, members = _use_memory_dependency_reader(
+        runtime_loader, monkeypatch, archive_path
+    )
+    del members["_native_dependencies/_native_test_memory_broken.pyc"]
+    _activate(runtime_loader, monkeypatch, runtime_root, dependency_root)
+
+    with pytest.raises(ImportError, match="missing native dependency bytecode") as caught:
+        importlib.import_module("_native_test_memory_broken")
+
+    assert caught.value.name == "_native_test_memory_broken"
+    assert caught.value.path == str(dependency_root / "_native_test_memory_broken.py")
+    assert not marker.exists()
+    assert "_native_test_memory_broken" not in sys.modules
 
 
 @pytest.mark.parametrize(
@@ -341,6 +472,68 @@ def test_install_is_idempotent_and_honors_distinct_resource_root(
     assert module.__file__ == str(dependency_root / "_native_test_repeat.py")
 
 
+def test_install_supports_relocated_generation_cache(tmp_path, monkeypatch, runtime_loader):
+    runtime_root, dependency_root, archive_path = _stage_runtime(
+        tmp_path,
+        {
+            "_native_test_cache/__init__.py": (
+                "from pathlib import Path\n"
+                "VALUE = (Path(__file__).parent / 'payload.txt').read_text(encoding='utf-8')\n"
+            )
+        },
+    )
+    (dependency_root / "_native_test_cache" / "payload.txt").write_text(
+        "cached physical resource", encoding="utf-8"
+    )
+    cache_root = tmp_path / "cache" / "generation-one"
+    cache_root.mkdir(parents=True)
+    cached_archive = cache_root / "python.zip"
+    cached_dependencies = cache_root / "site-packages"
+    archive_path.rename(cached_archive)
+    shutil.move(str(dependency_root), cached_dependencies)
+    monkeypatch.setenv("PURIPULY_HEART_NATIVE_RESOURCE_ROOT", str(tmp_path / "unused"))
+    monkeypatch.syspath_prepend(str(cached_dependencies))
+
+    runtime_loader.install(
+        runtime_root, archive_path=cached_archive, dependency_root=cached_dependencies
+    )
+    runtime_loader.install(
+        str(runtime_root / "."),
+        archive_path=cached_archive,
+        dependency_root=cached_dependencies,
+    )
+    package = importlib.import_module("_native_test_cache")
+
+    assert package.VALUE == "cached physical resource"
+    assert package.__file__ == str(cached_dependencies / "_native_test_cache" / "__init__.py")
+    assert not archive_path.exists()
+    assert not dependency_root.exists()
+    assert sum(
+        isinstance(finder, runtime_loader._DependencyFinder) for finder in sys.meta_path
+    ) == 1
+
+
+def test_repeated_install_rejects_every_identity_mismatch(tmp_path, monkeypatch, runtime_loader):
+    runtime_root, dependency_root, archive_path = _stage_runtime(
+        tmp_path, {"_native_test_identity.py": "VALUE = 'archive'\n"}
+    )
+    monkeypatch.syspath_prepend(str(dependency_root))
+    runtime_loader.install(runtime_root)
+
+    mismatches = (
+        (tmp_path / "other-runtime", {}),
+        (runtime_root, {"archive_path": archive_path.with_name("other.zip")}),
+        (runtime_root, {"dependency_root": tmp_path / "other-site-packages"}),
+    )
+    for root, overrides in mismatches:
+        with pytest.raises(RuntimeError, match="configured for another runtime"):
+            runtime_loader.install(root, **overrides)
+
+    assert sum(
+        isinstance(finder, runtime_loader._DependencyFinder) for finder in sys.meta_path
+    ) == 1
+
+
 def _child_environment(runtime_root, dependency_root, archive_path, *, configured):
     environment = os.environ.copy()
     environment.pop("PURIPULY_HEART_NATIVE_RESOURCE_ROOT", None)
@@ -358,6 +551,55 @@ def _add_bootstrap(archive_path):
     with zipfile.ZipFile(archive_path, "a") as archive:
         for name in ("_puripuly_native_runtime.py", "sitecustomize.py"):
             archive.write(_HOST_ROOT / name, name)
+
+
+def test_raw_sitecustomize_child_anchors_zip_paths_to_portable_root(tmp_path):
+    runtime_root, dependency_root, archive_path = _stage_runtime(tmp_path, {})
+    _add_bootstrap(archive_path)
+    paths_source = (REPO_ROOT / "src/puripuly_heart/config/paths.py").read_text(
+        encoding="utf-8"
+    )
+    with zipfile.ZipFile(archive_path, "a") as archive:
+        for name, source in (
+            ("puripuly_heart/__init__.py", ""),
+            ("puripuly_heart/config/__init__.py", ""),
+            ("puripuly_heart/config/paths.py", paths_source),
+        ):
+            archive.writestr(
+                name[:-3] + ".pyc",
+                _bytecode(source, name),
+            )
+    portable_root = tmp_path / "portable root"
+    environment = _child_environment(
+        runtime_root, dependency_root, archive_path, configured=True
+    )
+    environment["PURIPULY_HEART_PORTABLE_ROOT"] = str(portable_root)
+    script = (
+        "import json, sys\n"
+        "assert 'portable_bootstrap' not in sys.modules\n"
+        "from puripuly_heart.config import paths\n"
+        "print(json.dumps([paths.__file__, str(paths.app_root()), "
+        "str(paths.default_settings_path())]))\n"
+    )
+
+    child = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+
+    assert child.returncode == 0, child.stderr
+    module_file, app_root, settings_path = json.loads(child.stdout)
+    assert archive_path in Path(module_file).parents
+    assert app_root == str(portable_root.resolve())
+    assert settings_path == str(
+        portable_root.resolve() / "var" / "data_user" / "settings.json"
+    )
+    assert archive_path not in Path(settings_path).parents
 
 
 @pytest.mark.parametrize("mode", ["command", "module", "worker"])

@@ -520,6 +520,54 @@ def validate_dependencies(site_packages: Path, requirements_path: Path) -> dict[
     }
 
 
+def validate_dependency_artifacts(site_packages: Path, requirements_path: Path) -> dict[str, Any]:
+    """Require a clean pinned dependency root before anything is archived.
+
+    Distribution/version validation alone cannot detect stray modules copied into
+    site-packages. Wheel RECORD ownership supplies the exact expected file set;
+    only explicit native staging additions and transient bytecode are exempt.
+    """
+    report = validate_dependencies(site_packages, requirements_path)
+    owned: set[str] = set()
+    record_count = 0
+    for record in site_packages.glob("*.dist-info/RECORD"):
+        record_count += 1
+        for row in csv.reader(record.read_text(encoding="utf-8").splitlines()):
+            if not row:
+                continue
+            name = PurePosixPath(row[0])
+            if name.is_absolute() or not name.parts or ".." in name.parts or "\\" in row[0]:
+                continue
+            owned.add(str(name).casefold())
+    allowed_staged = {"sitecustomize.py"}
+    if "flet-desktop" in report["versions"]:
+        allowed_staged |= {
+            "flet_desktop/app/flet-windows.zip",
+            "flet_desktop/app/flet-windows.zip.sha256",
+        }
+    unexpected = []
+    actual_count = 0
+    for path in _runtime_files(site_packages):
+        relative = path.relative_to(site_packages).as_posix()
+        if "__pycache__" in path.parts or path.suffix.lower() in {".pyc", ".pyo"}:
+            continue
+        actual_count += 1
+        folded = relative.casefold()
+        if folded not in owned and folded not in allowed_staged:
+            unexpected.append(relative)
+    if unexpected:
+        raise ValueError(
+            "native dependency artifact set contains unexpected files: "
+            + ", ".join(sorted(unexpected)[:20])
+        )
+    return {
+        **report,
+        "artifact_file_count": actual_count,
+        "record_count": record_count,
+        "staged_files": sorted(allowed_staged),
+    }
+
+
 def validate_target(
     target_root: Path, layout_path: Path, requirements_path: Path, vc_runtime_path: Path
 ) -> dict[str, Any]:
@@ -546,7 +594,7 @@ def validate_target(
     asr_worker_runtime = validate_asr_worker_runtime(required_paths["asr_worker_executable"].parent)
     python_archive = _validate_python_archive(target_root, layout)
     site_packages = required_paths["dependency_root"]
-    dependencies = validate_dependencies(site_packages, requirements_path)
+    dependencies = validate_dependency_artifacts(site_packages, requirements_path)
     product_metadata = list(site_packages.glob("puripuly_heart-*.dist-info"))
     if len(product_metadata) != 1 or (product_metadata[0] / "direct_url.json").exists():
         raise ValueError(
@@ -704,9 +752,16 @@ def compile_runtime(target_root: Path, layout_path: Path) -> dict[str, Any]:
     }
 
 
-def _dependency_modules(root: Path) -> dict[str, str]:
+def _dependency_modules(
+    root: Path, *, archived_sources: set[str] | None = None
+) -> dict[str, str]:
     files = [path for path in _runtime_files(root) if path.relative_to(root).parts[0] != "flet"]
     paths = {path.relative_to(root).as_posix() for path in files}
+    if archived_sources is None:
+        sources = [path.relative_to(root).as_posix() for path in files]
+    else:
+        sources = sorted(archived_sources)
+        paths.update(sources)
 
     def native_module(parent: PurePosixPath, stem: str) -> bool:
         return any(
@@ -722,10 +777,10 @@ def _dependency_modules(root: Path) -> dict[str, str]:
 
     modules = {}
     folded_names = set()
-    for path in files:
-        if path.suffix != ".py" or "__pycache__" in path.parts:
+    for source in sources:
+        relative = PurePosixPath(source)
+        if relative.suffix != ".py" or "__pycache__" in relative.parts:
             continue
-        relative = PurePosixPath(path.relative_to(root).as_posix())
         parts = relative.with_suffix("").parts
         is_package = parts[-1] == "__init__" and len(parts) > 1
         module_parts = parts[:-1] if is_package else parts
@@ -833,12 +888,18 @@ def _archive_members(
             ):
                 raise ValueError(f"Python archive contains filesystem-only content: {name}")
             if name.startswith("_native_dependencies/"):
-                if stdlib or path.suffix != ".pyc" or dependency_root is None:
+                if stdlib or path.suffix not in {".py", ".pyc"} or dependency_root is None:
                     raise ValueError(f"invalid dependency archive member: {name}")
-                source = dependency_root.joinpath(*path.parts[1:]).with_suffix(".py")
-                if not source.is_file():
-                    raise ValueError(f"dependency archive lacks retained source: {name}")
-                _validate_compiled_member(archive.read(info), source.read_bytes(), name)
+                source_name = path.with_suffix(".py").as_posix()
+                bytecode_name = path.with_suffix(".pyc").as_posix()
+                if source_name not in members:
+                    raise ValueError(f"dependency archive lacks diagnostic source: {name}")
+                if bytecode_name not in members:
+                    raise ValueError(f"dependency archive source lacks bytecode: {name}")
+                if path.suffix == ".pyc":
+                    _validate_compiled_member(
+                        archive.read(info), archive.read(source_name), name
+                    )
             elif path.suffix == ".py":
                 if path.with_suffix(".pyc").as_posix() not in members:
                     raise ValueError(f"Python archive source lacks bytecode: {name}")
@@ -865,12 +926,22 @@ def _archive_members(
             raise ValueError(f"Python archive lacks required members: {sorted(required - members)}")
         if not stdlib:
             modules = _dependency_index(archive.read("_native_dependencies.index"))
-            if dependency_root is None or modules != _dependency_modules(dependency_root):
+            archived_sources = {
+                str(PurePosixPath(name).relative_to("_native_dependencies"))
+                for name in members
+                if name.startswith("_native_dependencies/") and name.endswith(".py")
+            }
+            if dependency_root is None or modules != _dependency_modules(
+                dependency_root, archived_sources=archived_sources
+            ):
                 raise ValueError("dependency index differs from filesystem import precedence")
             for source in modules.values():
-                member = "_native_dependencies/" + str(PurePosixPath(source).with_suffix(".pyc"))
-                if member not in members:
-                    raise ValueError(f"dependency index lacks archived bytecode: {member}")
+                source_member = "_native_dependencies/" + source
+                bytecode_member = str(PurePosixPath(source_member).with_suffix(".pyc"))
+                if source_member not in members:
+                    raise ValueError(f"dependency index lacks archived source: {source_member}")
+                if bytecode_member not in members:
+                    raise ValueError(f"dependency index lacks archived bytecode: {bytecode_member}")
     return members
 
 
@@ -926,11 +997,15 @@ def _write_archive(
     }
 
 
-def bundle_runtime(target_root: Path, layout_path: Path, bytecode_path: Path) -> dict[str, Any]:
+def bundle_runtime(
+    target_root: Path, layout_path: Path, bytecode_path: Path, requirements_path: Path | None = None
+) -> dict[str, Any]:
     target_root = target_root.resolve()
     layout = NativeArtifactLayout.load(layout_path)
     application_root = layout.resolve(target_root, "application_root")
     dependency_root = layout.resolve(target_root, "dependency_root")
+    if requirements_path is not None:
+        validate_dependency_artifacts(dependency_root, requirements_path)
     stdlib_root = layout.resolve(target_root, "stdlib_root")
     flet_root = dependency_root / "flet"
     destination = layout.resolve(target_root, "python_archive")
@@ -1088,8 +1163,25 @@ def bundle_runtime(target_root: Path, layout_path: Path, bytecode_path: Path) ->
                     continue
                 member = str(PurePosixPath(name).with_suffix(".pyc"))
                 if root == dependency_root and not flet:
-                    add("_native_dependencies/" + member, expected, entry)
+                    source_member = "_native_dependencies/" + name
+                    bytecode_member = str(PurePosixPath(source_member).with_suffix(".pyc"))
+                    add(
+                        bytecode_member,
+                        expected,
+                        {**entry, "source_member": source_member},
+                    )
+                    add(
+                        source_member,
+                        path,
+                        {
+                            "source": source,
+                            "sha256": entry["source_sha256"],
+                            "source_sha256": entry["source_sha256"],
+                            "provenance": "build-derived-source",
+                        },
+                    )
                     archived_sources.add(source)
+                    cleanup.append(path)
                     continue
                 add(member, expected, {**entry, "source_member": name}, stdlib=stdlib)
                 archived_sources.add(source)
@@ -1169,7 +1261,7 @@ def _validate_python_archive(target_root: Path, layout: NativeArtifactLayout) ->
         if path.is_file()
         and (
             (path.suffix.lower() == ".pyc" and path != application_root / "product_bootstrap.pyc")
-            or (path.suffix.lower() == ".py" and root != dependency_root)
+            or path.suffix.lower() == ".py"
             or root == stdlib_root
         )
     ]
@@ -1230,6 +1322,22 @@ def _validate_bundle_evidence(
                     if entry.get("provenance") != "build-derived-index":
                         raise ValueError("dependency index provenance evidence mismatch")
                     continue
+                if key == "archive" and name.startswith("_native_dependencies/") and name.endswith(
+                    ".py"
+                ):
+                    relative = PurePosixPath(name).relative_to("_native_dependencies")
+                    expected_input = (
+                        (layout.resolve(target_root, "dependency_root") / relative)
+                        .relative_to(target_root)
+                        .as_posix()
+                    )
+                    if (
+                        entry.get("provenance") != "build-derived-source"
+                        or entry.get("source") != expected_input
+                        or entry.get("source_sha256") != entry.get("sha256")
+                    ):
+                        raise ValueError(f"dependency source evidence mismatch: {name}")
+                    continue
                 if not name.endswith(".pyc"):
                     expected_input = (root / name).relative_to(target_root).as_posix()
                     if key == "archive" and name.startswith("flet/"):
@@ -1248,15 +1356,12 @@ def _validate_bundle_evidence(
                 source_name = str(PurePosixPath(name).with_suffix(".py"))
                 if dependency:
                     relative = PurePosixPath(source_name).relative_to("_native_dependencies")
-                    source = layout.resolve(target_root, "dependency_root").joinpath(
-                        *relative.parts
+                    expected_source = (
+                        (layout.resolve(target_root, "dependency_root") / relative)
+                        .relative_to(target_root)
+                        .as_posix()
                     )
-                    source_data = source.read_bytes()
-                    expected_source = source.relative_to(target_root).as_posix()
-                    if "source_member" in entry:
-                        raise ValueError(
-                            f"dependency source evidence must own retained source: {name}"
-                        )
+                    source_data = archive.read(source_name) if source_name in members else None
                 else:
                     source_data = archive.read(source_name) if source_name in members else None
                     expected_source = (root / source_name).relative_to(target_root).as_posix()
@@ -1282,7 +1387,7 @@ def _validate_bundle_evidence(
                 else:
                     if (
                         entry.get("source") != expected_source
-                        or (not dependency and entry.get("source_member") != source_name)
+                        or entry.get("source_member") != source_name
                         or entry.get("source_sha256") != hashlib.sha256(source_data).hexdigest()
                         or entry.get("optimization") != "0"
                         or entry.get("invalidation_mode") != "unchecked-hash"
@@ -1693,6 +1798,7 @@ def _parser() -> argparse.ArgumentParser:
     bundle.add_argument("--target-root", type=Path, required=True)
     bundle.add_argument("--layout", type=Path, required=True)
     bundle.add_argument("--bytecode", type=Path, required=True)
+    bundle.add_argument("--requirements", type=Path, required=True)
     bundle.add_argument("--output", type=Path, required=True)
     validate = commands.add_parser("validate-target")
     validate.add_argument("--target-root", type=Path, required=True)
@@ -1746,7 +1852,10 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "compile-runtime":
         _write_json(args.output, compile_runtime(args.target_root, args.layout))
     elif args.command == "bundle-runtime":
-        _write_json(args.output, bundle_runtime(args.target_root, args.layout, args.bytecode))
+        _write_json(
+            args.output,
+            bundle_runtime(args.target_root, args.layout, args.bytecode, args.requirements),
+        )
     elif args.command == "validate-target":
         _write_json(
             args.output,

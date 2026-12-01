@@ -24,6 +24,7 @@ from filelock import FileLock
 
 from puripuly_heart.config.paths import user_config_dir
 from puripuly_heart.config.provider_values import normalize_local_llm_base_url
+from puripuly_heart.runtime_layout import current_runtime_layout
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +75,8 @@ def _providers_filename(protocol: str) -> str:
 
 
 def _bundled_providers_path(protocol: str = "openai") -> Path:
-    return (
-        Path(__file__).resolve().parent.parent
-        / "data"
-        / "providers"
-        / _providers_filename(protocol)
+    return current_runtime_layout().package_resource(
+        "data", "providers", _providers_filename(protocol)
     )
 
 

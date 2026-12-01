@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 STABLE_APP_DIR_NAME = "puripuly-heart"
@@ -11,6 +12,11 @@ USER_DATA_DIRNAME = "var/data_user"
 
 
 def app_root() -> Path:
+    portable_root = os.environ.get("PURIPULY_HEART_PORTABLE_ROOT")
+    if portable_root is not None:
+        if not portable_root:
+            raise ValueError("PURIPULY_HEART_PORTABLE_ROOT must not be empty")
+        return Path(portable_root).resolve()
     here = Path(__file__).resolve()
     parent = here.parents[2]
     if parent.name == "src":

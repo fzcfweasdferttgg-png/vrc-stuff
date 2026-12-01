@@ -374,7 +374,7 @@ def test_bundled_runtime_imports_code_and_flet_resources_without_recompilation(
     assert list(app.rglob("*.py")) == []
     assert list(app.rglob("*.pyc")) == [app / "product_bootstrap.pyc"]
     assert not (dependencies / "flet").exists()
-    assert (dependencies / "dependency.py").is_file()
+    assert not list(dependencies.rglob("*.py"))
     assert list(dependencies.glob("flet-*.dist-info"))
     assert list(dependencies.rglob("*.pyc")) == []
     assert list((tmp_path / "Lib").rglob("*.py")) == []
@@ -387,6 +387,8 @@ def test_bundled_runtime_imports_code_and_flet_resources_without_recompilation(
         assert "puripuly_heart/ui/consumer.pyc" in names
         assert "puripuly_heart/ui/consumer.py" in names
         assert "puripuly_heart/data/payload.txt" not in names
+        assert "_native_dependencies/dependency.py" in names
+        assert "_native_dependencies/dependency.pyc" in names
         assert not any(name.startswith("product_bootstrap.") for name in names)
         index = marshal.loads(packed.read("_native_dependencies.index"))["modules"]
         assert index["mixed"] == "mixed/__init__.py"
@@ -433,7 +435,7 @@ def test_bundled_runtime_imports_code_and_flet_resources_without_recompilation(
         f"assert mixed.__file__ == {str(dependencies / 'mixed/__init__.py')!r}\n"
         f"assert list(mixed.__path__) == [{str(dependencies / 'mixed')!r}]\n"
         f"assert mixed._socket.__file__ == {str(dependencies / 'mixed' / Path(socket_spec.origin).name)!r}\n"
-        "assert {'code', '_socket'} <= {entry.name for entry in pkgutil.iter_modules(mixed.__path__)}\n"
+        "assert '_socket' in {entry.name for entry in pkgutil.iter_modules(mixed.__path__)}\n"
         "importlib.machinery.SourceFileLoader.get_data = original_get_data\n"
         "assert \"raise RuntimeError('physical source traceback')\" in inspect.getsource(mixed.code.fail)\n"
         "try:\n"

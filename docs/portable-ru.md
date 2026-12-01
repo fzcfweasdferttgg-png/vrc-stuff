@@ -77,6 +77,47 @@ runtime\python\python.exe -m pip uninstall <пакет>
 установки Python. `runtime/python/INSTALLED_PACKAGES.txt` содержит список
 поставляемых пакетов.
 
+## Портативный пакет LZHAM
+
+`PPLPAK01` — существующий последовательный инструмент разработки и проверки
+концепции для создания детерминированной самодостаточной копии отслеживаемой
+портативной папки. Он включает реальные данные Git LFS, включая DLL CUDA, поэтому
+после распаковки не требуется отдельная загрузка из репозитория LFS-ресурсов.
+Сейчас инструмент только упаковывает и распаковывает файлы. Предлагаемая
+двухрежимная модель — «Среда разработки» и «Полная установка», а также
+техническое упакованное состояние публикации (Ready) между ними —
+описана в разделе
+[«Состояния портативной версии»](portable-states.md). Эта система является
+проектным предложением, а не реализованной функцией; компактный режим
+зарезервирован для будущей модульной разработки и не является текущим
+третьим режимом.
+
+В пакет попадают только отслеживаемые Git файлы; файлы-указатели LFS вместо
+реальных данных не допускаются. `.git`, `var/data_user`, `var/cache`,
+`runtime/.venv` и все неотслеживаемые файлы исключаются. Сборка инструмента,
+кэши, пакет и результаты распаковки находятся в `var/cache/portable_lzham/`.
+
+Из корня репозитория, с установленными Zig и Git:
+
+```powershell
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 build -Clean
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 pack -Output var/cache/portable_lzham/puripuly-portable.pplpak
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 unpack -Input var/cache/portable_lzham/puripuly-portable.pplpak -Output var/cache/portable_lzham/extracted
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 unpack -Input var/cache/portable_lzham/puripuly-portable.pplpak -Output var/cache/portable_lzham/extracted-verified -VerifyAgainst .
+```
+
+Выходной файл пакета и конечная папка не должны существовать до запуска.
+Распаковщик проверяет SHA-256 манифеста, сжатых данных и каждого файла, состояние
+кодека и размеры, а также отклоняет небезопасные, неканонические и конфликтующие
+пути. Файлы распаковываются во временную соседнюю папку и атомарно
+переименовываются в конечную только после всех проверок целостности. Последняя
+команда дополнительно сравнивает каждый распакованный файл с исходным деревом
+по частям перед публикацией.
+
+Текущие ограничения: распаковка только последовательная; нет дельта-обновлений,
+загрузки отдельных элементов средой выполнения, SFX и интеграции с лаунчером
+приложения.
+
 ## Пересборка лаунчера
 
 Команда выполняется из корня портативной папки:

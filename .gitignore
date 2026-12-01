@@ -6,3 +6,5 @@ __pycache__/
 runtime/.venv/
 var/data_user/
 var/cache/
+var/state/*
+!var/state/mode

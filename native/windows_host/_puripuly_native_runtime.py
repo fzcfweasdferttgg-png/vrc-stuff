@@ -12,11 +12,28 @@ def _path_key(path):
     return os.path.normcase(os.path.abspath(path))
 
 
+def _open_dependency_archive(archive_path):
+    return zipimport.zipimporter(archive_path)
+
+
 class _DependencyLoader(importlib.machinery.SourceFileLoader):
     def __init__(self, fullname, source, archive, member):
         super().__init__(fullname, source)
         self._archive = archive
         self._member = member
+        self._source_member = member[:-4] + ".py"
+
+    def get_source(self, fullname):
+        source = self.get_filename(fullname)
+        try:
+            data = self._archive.get_data(self._source_member)
+        except OSError as exc:
+            raise ImportError(
+                f"missing native dependency source: {self._source_member}",
+                name=fullname,
+                path=source,
+            ) from exc
+        return importlib.util.decode_source(data)
 
     def get_code(self, fullname):
         source = self.get_filename(fullname)
@@ -57,10 +74,11 @@ class _DependencyLoader(importlib.machinery.SourceFileLoader):
 
 
 class _DependencyFinder:
-    def __init__(self, runtime_root, archive_path):
+    def __init__(self, runtime_root, archive_path, dependency_root):
         self.runtime_root = runtime_root
         self.archive_path = archive_path
-        self._archive = zipimport.zipimporter(archive_path)
+        self.dependency_root = dependency_root
+        self._archive = _open_dependency_archive(archive_path)
         index = marshal.loads(self._archive.get_data("_native_dependencies.index"))
         if (
             not isinstance(index, dict)
@@ -69,7 +87,6 @@ class _DependencyFinder:
         ):
             raise ValueError("invalid native dependency index")
         self._modules = index["modules"]
-        dependency_root = os.path.join(runtime_root, "site-packages")
         for fullname, relative_source in self._modules.items():
             if not isinstance(fullname, str) or not isinstance(relative_source, str):
                 raise ValueError("invalid native dependency index entry")
@@ -105,26 +122,41 @@ class _DependencyFinder:
         return None
 
 
-def install(runtime_root):
+def install(runtime_root, *, archive_path=None, dependency_root=None):
     runtime_root = os.fspath(runtime_root)
     if not runtime_root:
         raise ValueError("native runtime root is empty")
     runtime_root = os.path.abspath(runtime_root)
-    resource_root = os.environ.get("PURIPULY_HEART_NATIVE_RESOURCE_ROOT")
-    if resource_root is None:
-        resource_root = os.path.join(runtime_root, "app")
-    elif not resource_root:
-        raise ValueError("native resource root is empty")
-    archive_path = os.path.abspath(os.path.join(resource_root, "python.zip"))
+    if archive_path is None:
+        resource_root = os.environ.get("PURIPULY_HEART_NATIVE_RESOURCE_ROOT")
+        if resource_root is None:
+            resource_root = os.path.join(runtime_root, "app")
+        elif not resource_root:
+            raise ValueError("native resource root is empty")
+        archive_path = os.path.join(resource_root, "python.zip")
+    else:
+        archive_path = os.fspath(archive_path)
+        if not archive_path:
+            raise ValueError("native dependency archive path is empty")
+    archive_path = os.path.abspath(archive_path)
+    if dependency_root is None:
+        dependency_root = os.path.join(runtime_root, "site-packages")
+    else:
+        dependency_root = os.fspath(dependency_root)
+        if not dependency_root:
+            raise ValueError("native dependency root is empty")
+    dependency_root = os.path.abspath(dependency_root)
     for finder in sys.meta_path:
         if isinstance(finder, _DependencyFinder):
-            if _path_key(finder.runtime_root) != _path_key(runtime_root) or _path_key(
-                finder.archive_path
-            ) != _path_key(archive_path):
+            if (
+                _path_key(finder.runtime_root) != _path_key(runtime_root)
+                or _path_key(finder.archive_path) != _path_key(archive_path)
+                or _path_key(finder.dependency_root) != _path_key(dependency_root)
+            ):
                 raise RuntimeError(
                     "native dependency loader is already configured for another runtime"
                 )
             return
     position = sys.meta_path.index(importlib.machinery.PathFinder)
-    finder = _DependencyFinder(runtime_root, archive_path)
+    finder = _DependencyFinder(runtime_root, archive_path, dependency_root)
     sys.meta_path.insert(position, finder)

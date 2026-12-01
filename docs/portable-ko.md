@@ -75,6 +75,41 @@ runtime\python\python.exe -m pip uninstall <패키지>
 영향을 주지 않습니다. `runtime/python/INSTALLED_PACKAGES.txt`에 제공 패키지
 목록이 있습니다.
 
+## LZHAM 패키지 만들기
+
+`PPLPAK01`은 Git이 추적하는 portable 디렉터리의 결정론적 자체완결형 복사본을 만드는
+기존 순차 개발/개념 증명 도구입니다. CUDA DLL을 포함한 실제 Git LFS
+페이로드를 포함하므로, 압축을 푼 복사본은 별도 LFS 자산 저장소 가져오기가
+필요 없습니다. 현재 도구는 패킹과 언패킹만 수행합니다. 의도한 두 가지 모드 모델 — 개발
+환경(Development environment)과 전체 설치(Full installation), 그리고 그 사이의
+기술적 패킹 게시 상태(Ready) — 는 [Portable runtime states](portable-states.md)를
+참조하세요. 이 시스템은 설계 제안이며 구현된 기능이 아닙니다. 컴팩트 모드는 현재의
+세 번째 모드가 아니라 향후 모듈형 개발을 위해 예약되어 있습니다.
+
+패킹은 Git이 추적하는 파일만 선택하며 LFS 포인터 스텁은 허용하지 않습니다.
+`.git`, `var/data_user`, `var/cache`, `runtime/.venv` 및 모든 추적되지 않는
+파일은 제외됩니다. 도구 빌드, 캐시, 패키지, 압축 해제 결과는 모두
+`var/cache/portable_lzham/` 아래에 생성됩니다.
+
+Zig와 Git이 설치된 상태에서 리포지토리 루트에서 실행합니다:
+
+```powershell
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 build -Clean
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 pack -Output var/cache/portable_lzham/puripuly-portable.pplpak
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 unpack -Input var/cache/portable_lzham/puripuly-portable.pplpak -Output var/cache/portable_lzham/extracted
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/portable_lzham.ps1 unpack -Input var/cache/portable_lzham/puripuly-portable.pplpak -Output var/cache/portable_lzham/extracted-verified -VerifyAgainst .
+```
+
+출력 패키지와 압축 해제 대상은 미리 존재하면 안 됩니다. 압축 해제 시
+매니페스트, 압축 페이로드, 각 파일의 SHA-256, 코덱 상태와 크기를 검증하고
+안전하지 않거나 비정규화된 또는 충돌하는 경로를 거부합니다. 임시 인접
+디렉터리에 추출한 후 모든 무결성 검사가 통과해야 대상 위치로 원자적으로
+이름을 바꿉니다. 마지막 명령은 게시 전에 각 추출 파일을 소스 트리와 청크 단위로
+추가 비교합니다.
+
+현재 제한 사항: 순차 압축 해제만 지원하며 델타 업데이트, 런타임의 개별 멤버
+로딩, SFX, 애플리케이션 런처 통합은 없습니다.
+
 ## 런처 다시 빌드
 
 휴대용 루트에서 명령을 실행합니다:

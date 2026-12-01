@@ -79,6 +79,16 @@ Clone with Git LFS installed and run `git lfs pull`. The CUDA worker libraries
 are stored in Git LFS; a clone without those objects contains only pointer files.
 The LFS endpoint is configured in `.lfsconfig`.
 
+For the existing sequential development/proof tool that packs tracked files with
+real CUDA/LFS payloads, see [Portable LZHAM packaging](docs/portable.md#portable-lzham-packaging).
+It writes outputs under `var/cache/portable_lzham/` and is not integrated with the
+application launcher. The intended two-mode model — Development
+environment and Full installation, with Ready as the technical packed
+publication state between them — is described in
+[Portable runtime states](docs/portable-states.md); that system is a design
+proposal, not an implemented feature. A Compact mode is reserved for future
+modular development, not a current third mode.
+
 The project requires Python 3.14 and uses `pyproject.toml` and `uv.lock` for
 dependency management. The development environment is intentionally excluded
 from Git. To create it inside the portable folder with `uv`, use PowerShell:
@@ -97,6 +107,14 @@ runtime\.venv\Scripts\python.exe -m pytest
 runtime\.venv\Scripts\python.exe -m ruff check src tests
 runtime\.venv\Scripts\python.exe -m black --check src tests
 ```
+
+Use this standard CPython environment (or another normal test runner) for
+`tests/release_evidence`, especially its environment-based child-process tests.
+Do not substitute the packaged `runtime/python/python.exe`: its
+`python314._pth` intentionally enables isolated mode and ignores `PYTHONPATH`, so
+those children cannot activate the test `sitecustomize` configuration. This is a
+test-runner limitation, not a production activation failure; see
+[Portability and isolation](docs/portable.md#portability-and-isolation).
 
 See `scripts/` and `native/` for native build tooling. Launcher rebuild
 instructions are included in the [portable guide](docs/portable.md#launcher-rebuild).

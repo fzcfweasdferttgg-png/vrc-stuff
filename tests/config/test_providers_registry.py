@@ -124,6 +124,25 @@ def test_bundled_provider_list_contains_eight_defaults() -> None:
     }
 
 
+def test_bundled_provider_path_uses_physical_native_resources_from_archive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    resource_root = tmp_path / "resources"
+    provider_path = resource_root / "puripuly_heart" / "data" / "providers" / "providers.json"
+    provider_path.parent.mkdir(parents=True)
+    provider_path.write_text('{"providers": {}}', encoding="utf-8")
+    monkeypatch.setenv("PURIPULY_HEART_NATIVE_RESOURCE_ROOT", str(resource_root))
+    monkeypatch.setenv("PURIPULY_HEART_NATIVE_RUNTIME_ROOT", str(tmp_path / "runtime"))
+    monkeypatch.setattr(
+        providers_registry,
+        "__file__",
+        str(resource_root / "python.zip" / "puripuly_heart" / "config" / "providers_registry.py"),
+    )
+
+    assert providers_registry._bundled_providers_path() == provider_path
+    assert json.loads(providers_registry._bundled_providers_path().read_text()) == {"providers": {}}
+
+
 def test_anthropic_provider_presets_have_six_defaults() -> None:
     path = providers_registry._bundled_providers_path("anthropic")
     data = json.loads(path.read_text(encoding="utf-8"))
