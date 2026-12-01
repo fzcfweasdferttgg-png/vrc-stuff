@@ -1,3 +1,7 @@
 native/build/asr_worker/cublas64_13.dll filter=lfs diff=lfs merge=lfs -text
 native/build/asr_worker/cublasLt64_13.dll filter=lfs diff=lfs merge=lfs -text
 native/build/asr_worker/ggml-cuda.dll filter=lfs diff=lfs merge=lfs -text
+
+# Packed manifests and volumes are opaque bytes, never Git text/EOL content.
+*.pplm binary
+*.pplv binary
