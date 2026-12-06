@@ -6,8 +6,9 @@
 //! self-translation sink:
 //!
 //! - pages carry at most [`MAX_PAGE_CHARS`] characters;
-//! - consecutive pages of one message wait [`PAGE_INTERVAL`] (VRChat rate
-//!   limit); the first page is sent immediately on publish;
+//! - consecutive pages of one message wait [`PAGE_INTERVAL`] so each page
+//!   remains readable instead of being overwritten immediately; the first page
+//!   is sent immediately on publish;
 //! - a typing indicator is active while translation is in flight
 //!   ([`TYPING_REASON_TRANSLATION`]);
 //! - peer output is never Chatbox-eligible: [`ChatboxPaginator::publish`]
@@ -29,7 +30,11 @@ use rosc::{OscMessage, OscPacket, OscType};
 /// Maximum characters on one Chatbox page (VRChat limit), counted as Unicode
 /// scalar values like PuriPuly's Python `len`.
 pub const MAX_PAGE_CHARS: usize = 144;
-/// Interval between consecutive pages of one message (VRChat rate limit).
+/// Default display delay between Chatbox pages. This is product pacing for
+/// readability, not a VRChat protocol limit: VRChat 2026.2.1 exempts automatic
+/// messages from its 5-manual-messages-per-5-seconds rate limiter. Without
+/// display pacing, each new page immediately overwrites the previous one.
+/// Official change: https://docs.vrchat.com/docs/vrchat-202621
 pub const PAGE_INTERVAL: Duration = Duration::from_secs(3);
 /// Default OSC destination of a local VRChat client.
 pub const DEFAULT_DESTINATION: SocketAddr =
