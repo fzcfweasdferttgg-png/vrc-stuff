@@ -15,6 +15,7 @@ pub mod secret;
 pub mod self_pipeline;
 pub mod settings;
 pub mod transcribe;
+pub mod translate;
 pub mod vad;
 pub mod vad_runtime;
 pub mod wav;
