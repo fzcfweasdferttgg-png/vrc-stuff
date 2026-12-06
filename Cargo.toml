@@ -1,0 +1,24 @@
+[package]
+name = "hex-vrc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT AND AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+flexi_logger = { version = "0.32", default-features = false, features = ["json"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sys-locale = "0.3"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
