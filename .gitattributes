@@ -1,0 +1,16 @@
+# Deterministic source and resource line endings on every checkout.
+* text=auto eol=lf
+
+# Never normalize binary payloads.
+*.gguf binary
+*.exe binary
+*.dll binary
+*.pdb binary
+*.lib binary
+*.bin binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.zip binary
+*.7z binary
