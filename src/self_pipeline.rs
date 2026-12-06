@@ -1,11 +1,14 @@
-//! Self-channel composition: VAD events -> complete utterances -> ASR.
+//! Self-channel composition: VAD events -> complete utterances -> ASR,
+//! with an optional translation stage after ASR.
 
 use transcribe_cpp::CancelToken;
 
+use crate::prompt::{InputChannel, PeerRequestKind, PromptSet};
 use crate::transcribe::{BackendSelection, GgufModel, TranscriptionReport};
+use crate::translate::{ProviderSlot, TranslationError, TranslationRequest, Translator};
 use crate::vad::installed_puripuly_path;
 use crate::vad_runtime::{
-    FrameEngine, VadEvent, VadGating, VadGatingConfig, VadModel, VadSessionEngine,
+    FrameEngine, VadEvent, VadFailure, VadGating, VadGatingConfig, VadModel, VadSessionEngine,
 };
 use std::path::Path;
 
@@ -29,10 +32,102 @@ impl SpeechTranscriber for GgufModel {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UtteranceTranslation {
+    pub text: String,
+    pub provider: ProviderSlot,
+    pub target_language: String,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct UtteranceTranscript {
     pub utterance_id: u64,
     pub report: TranscriptionReport,
+    /// `None` when translation is disabled; `Some(Err)` when every provider
+    /// failed. A translation error is error-only presentation: the source
+    /// text and report stay available for overlay/JSON output, but sinks must
+    /// never route the untranslated text to OSC Chatbox.
+    pub translation: Option<Result<UtteranceTranslation, TranslationError>>,
+}
+
+impl UtteranceTranscript {
+    /// Text eligible for the self OSC Chatbox sink.
+    ///
+    /// Returns `None` when translation was requested but failed (that outcome
+    /// is error-only presentation) or when there is no text worth publishing
+    /// (blank ASR output or blank translation), so a sink never sends empty
+    /// or untranslated fallback text to OSC. Peer-channel output is never
+    /// Chatbox-eligible and must not use this.
+    pub fn chatbox_text(&self) -> Option<&str> {
+        let text = match &self.translation {
+            None => self.report.text.as_str(),
+            Some(Ok(translation)) => translation.text.as_str(),
+            Some(Err(_)) => return None,
+        };
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+}
+
+/// Optional translation stage applied to every completed utterance.
+///
+/// The stage owns the primary/backup [`Translator`] and the existing
+/// [`PromptSet`]; each utterance becomes one [`TranslationRequest`] with the
+/// configured source/target names and channel.
+pub struct TranslationStage {
+    translator: Translator,
+    prompts: PromptSet,
+    source_name: String,
+    target_name: String,
+    channel: InputChannel,
+    source_specified: bool,
+}
+
+impl TranslationStage {
+    pub fn new(
+        translator: Translator,
+        prompts: PromptSet,
+        source_name: impl Into<String>,
+        target_name: impl Into<String>,
+        channel: InputChannel,
+        source_specified: bool,
+    ) -> Self {
+        Self {
+            translator,
+            prompts,
+            source_name: source_name.into(),
+            target_name: target_name.into(),
+            channel,
+            source_specified,
+        }
+    }
+
+    pub fn target_language(&self) -> &str {
+        &self.target_name
+    }
+
+    fn translate(&self, text: &str) -> Result<UtteranceTranslation, TranslationError> {
+        let request = TranslationRequest {
+            source_name: self.source_name.clone(),
+            target_name: self.target_name.clone(),
+            channel: self.channel,
+            source_specified: self.source_specified,
+            peer_kind: PeerRequestKind::Normal,
+            text: text.to_owned(),
+            context: String::new(),
+            participants: None,
+        };
+        self.translator
+            .translate(&self.prompts, &request)
+            .map(|output| UtteranceTranslation {
+                text: output.text,
+                provider: output.provider,
+                target_language: self.target_name.clone(),
+            })
+    }
 }
 
 #[derive(Default)]
@@ -41,10 +136,36 @@ struct UtteranceBuilder {
     samples: Vec<f32>,
 }
 
+/// A failed push or flush. `completed` carries every utterance that finished
+/// before the failure (including utterances the VAD sealed into the failed
+/// batch), so a VAD/ASR error never discards finished audio or transcripts.
+#[derive(Debug, PartialEq)]
+pub struct PipelineError {
+    pub error: String,
+    pub completed: Vec<UtteranceTranscript>,
+}
+
+impl std::fmt::Display for PipelineError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.error)?;
+        if !self.completed.is_empty() {
+            write!(
+                formatter,
+                " ({} completed utterance(s) preserved)",
+                self.completed.len()
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PipelineError {}
+
 pub struct SelfPipeline<E: FrameEngine, T: SpeechTranscriber> {
     gating: VadGating<E>,
     transcriber: T,
     language: String,
+    translation: Option<TranslationStage>,
     current: UtteranceBuilder,
 }
 
@@ -54,30 +175,50 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
             gating,
             transcriber,
             language: language.into(),
+            translation: None,
             current: UtteranceBuilder::default(),
         }
     }
 
-    pub fn push_samples(&mut self, samples: &[f32]) -> Result<Vec<UtteranceTranscript>, String> {
-        let events = self.gating.push_samples(samples).map_err(|failure| {
-            format!(
-                "VAD failed: {}; completed events: {}",
-                failure.error,
-                failure.events.len()
-            )
-        })?;
-        self.consume(events)
+    /// Enable the translation stage for every completed utterance.
+    pub fn with_translation(mut self, stage: TranslationStage) -> Self {
+        self.translation = Some(stage);
+        self
     }
 
-    pub fn flush(&mut self) -> Result<Vec<UtteranceTranscript>, String> {
-        let events = self.gating.flush().map_err(|failure| {
-            format!(
-                "VAD flush failed: {}; completed events: {}",
-                failure.error,
-                failure.events.len()
-            )
-        })?;
-        self.consume(events)
+    pub fn push_samples(
+        &mut self,
+        samples: &[f32],
+    ) -> Result<Vec<UtteranceTranscript>, PipelineError> {
+        match self.gating.push_samples(samples) {
+            Ok(events) => self.consume(events),
+            Err(failure) => Err(self.salvage(failure)),
+        }
+    }
+
+    pub fn flush(&mut self) -> Result<Vec<UtteranceTranscript>, PipelineError> {
+        match self.gating.flush() {
+            Ok(events) => self.consume(events),
+            Err(failure) => Err(self.salvage(failure)),
+        }
+    }
+
+    /// Consume whatever the failed VAD batch emitted before the failure (the
+    /// gating seals any active utterance into `VadFailure::events`), then
+    /// surface the VAD error with those completions attached instead of
+    /// dropping them.
+    fn salvage(&mut self, failure: VadFailure) -> PipelineError {
+        let vad_error = failure.error.to_string();
+        match self.consume(failure.events) {
+            Ok(completed) => PipelineError {
+                error: format!("VAD failed: {vad_error}"),
+                completed,
+            },
+            Err(mut error) => {
+                error.error = format!("VAD failed: {vad_error}; {}", error.error);
+                error
+            }
+        }
     }
 
     pub fn reset(&mut self) {
@@ -89,7 +230,10 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
         &self.gating
     }
 
-    fn consume(&mut self, events: Vec<VadEvent>) -> Result<Vec<UtteranceTranscript>, String> {
+    fn consume(
+        &mut self,
+        events: Vec<VadEvent>,
+    ) -> Result<Vec<UtteranceTranscript>, PipelineError> {
         let mut completed = Vec::new();
         for event in events {
             match event {
@@ -98,6 +242,17 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
                     pre_roll,
                     chunk,
                 } => {
+                    if let Some(in_flight) = self.current.id {
+                        // Never overwrite an unfinished utterance: its audio
+                        // would be lost. Fail explicitly and leave the
+                        // in-flight samples untouched.
+                        return Err(PipelineError {
+                            error: format!(
+                                "VAD started utterance {utterance_id} while utterance {in_flight} was still open"
+                            ),
+                            completed,
+                        });
+                    }
                     self.current.id = Some(utterance_id);
                     self.current.samples = pre_roll;
                     self.current.samples.extend(chunk);
@@ -105,17 +260,36 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
                 VadEvent::SpeechChunk { chunk, .. } => self.current.samples.extend(chunk),
                 VadEvent::SpeechEnd { utterance_id, .. } => {
                     if self.current.id != Some(utterance_id) {
-                        return Err("VAD closed an utterance with the wrong id".into());
+                        return Err(PipelineError {
+                            error: "VAD closed an utterance with the wrong id".into(),
+                            completed,
+                        });
                     }
                     let utterance = std::mem::take(&mut self.current);
-                    let report = self.transcriber.transcribe(
+                    let report = match self.transcriber.transcribe(
                         &utterance.samples,
                         &self.language,
                         &CancelToken::new(),
-                    )?;
+                    ) {
+                        Ok(report) => report,
+                        Err(error) => {
+                            return Err(PipelineError { error, completed });
+                        }
+                    };
+                    let translation = if report.text.trim().is_empty() {
+                        // Blank ASR output is never sent to a translation
+                        // provider (it could fabricate an answer) and never
+                        // becomes Chatbox-eligible.
+                        None
+                    } else {
+                        self.translation
+                            .as_ref()
+                            .map(|stage| stage.translate(&report.text))
+                    };
                     completed.push(UtteranceTranscript {
                         utterance_id,
                         report,
+                        translation,
                     });
                 }
             }
@@ -130,12 +304,17 @@ pub fn load(
     backend: BackendSelection,
     low_latency: bool,
     language: impl Into<String>,
+    translation: Option<TranslationStage>,
 ) -> Result<SelfPipeline<VadSessionEngine, GgufModel>, String> {
     let vad = VadModel::load_verified(vad_path)?;
     let hangover = if low_latency { 500 } else { 1_000 };
     let gating = vad.open_gating(VadGatingConfig::self_capture(hangover))?;
     let asr = GgufModel::load(asr_path, backend)?;
-    Ok(SelfPipeline::new(gating, asr, language))
+    let pipeline = SelfPipeline::new(gating, asr, language);
+    Ok(match translation {
+        Some(stage) => pipeline.with_translation(stage),
+        None => pipeline,
+    })
 }
 
 pub fn default_vad_path(models_dir: &Path) -> std::path::PathBuf {
@@ -148,7 +327,15 @@ mod tests {
 
     use super::*;
     use crate::resample::TARGET_SAMPLE_RATE;
-    use crate::vad_runtime::VadError;
+    use crate::secret::SecretString;
+    use crate::translate::ProviderConfig;
+    use crate::vad_runtime::{SpeechEndReason, VadError};
+    use serde_json::Value;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
 
     struct FakeEngine {
         probability: f32,
@@ -187,27 +374,388 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vad_events_are_assembled_into_one_complete_transcript() {
-        let gating = VadGating::new(
+    /// ASR stub that returns whitespace-only text, as real models do for
+    /// silence or non-speech noise.
+    struct BlankTranscriber;
+
+    impl SpeechTranscriber for BlankTranscriber {
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: &str,
+            _cancelled: &CancelToken,
+        ) -> Result<TranscriptionReport, String> {
+            Ok(TranscriptionReport {
+                text: "  ".into(),
+                detected_language: Some(language.into()),
+                audio_seconds: samples.len() as f64 / f64::from(TARGET_SAMPLE_RATE),
+                decode_seconds: 0.0,
+                real_time_factor: 0.0,
+            })
+        }
+    }
+
+    fn prompts() -> PromptSet {
+        PromptSet::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join("prompts"),
+        )
+        .unwrap()
+    }
+
+    fn test_gating() -> VadGating<FakeEngine> {
+        VadGating::new(
             FakeEngine {
                 probability: 0.99,
                 calls: 0,
             },
             VadGatingConfig::self_capture(1),
         )
-        .unwrap();
-        let mut pipeline = SelfPipeline::new(gating, StubTranscriber, "en");
-        let mut completed = Vec::new();
-        for _ in 0..1 {
-            pipeline.gating.engine_mut().probability = 0.99;
-            completed.extend(pipeline.push_samples(&[0.5; 512]).unwrap());
-            pipeline.gating.engine_mut().probability = 0.0;
-            completed.extend(pipeline.push_samples(&[0.0; 512]).unwrap());
+        .unwrap()
+    }
+
+    fn pipeline(
+        translation: Option<TranslationStage>,
+    ) -> SelfPipeline<FakeEngine, StubTranscriber> {
+        let pipeline = SelfPipeline::new(test_gating(), StubTranscriber, "en");
+        match translation {
+            Some(stage) => pipeline.with_translation(stage),
+            None => pipeline,
         }
+    }
+
+    fn blank_pipeline(
+        translation: Option<TranslationStage>,
+    ) -> SelfPipeline<FakeEngine, BlankTranscriber> {
+        let pipeline = SelfPipeline::new(test_gating(), BlankTranscriber, "en");
+        match translation {
+            Some(stage) => pipeline.with_translation(stage),
+            None => pipeline,
+        }
+    }
+
+    fn complete_one_utterance<T: SpeechTranscriber>(
+        pipeline: &mut SelfPipeline<FakeEngine, T>,
+    ) -> UtteranceTranscript {
+        let mut completed = Vec::new();
+        pipeline.gating.engine_mut().probability = 0.99;
+        completed.extend(pipeline.push_samples(&[0.5; 512]).unwrap());
+        pipeline.gating.engine_mut().probability = 0.0;
+        completed.extend(pipeline.push_samples(&[0.0; 512]).unwrap());
         completed.extend(pipeline.flush().unwrap());
         assert_eq!(completed.len(), 1);
+        completed.remove(0)
+    }
+
+    /// Frame engine driven by a per-frame script of probabilities or failures.
+    struct ScriptedEngine {
+        script: std::collections::VecDeque<Result<f32, VadError>>,
+    }
+
+    impl FrameEngine for ScriptedEngine {
+        fn frame_samples(&self) -> usize {
+            512
+        }
+
+        fn score_frame(&mut self, _frame: &[f32]) -> Result<f32, VadError> {
+            self.script.pop_front().unwrap_or(Ok(0.0))
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    fn scripted_pipeline(
+        script: Vec<Result<f32, VadError>>,
+    ) -> SelfPipeline<ScriptedEngine, StubTranscriber> {
+        let gating = VadGating::new(
+            ScriptedEngine {
+                script: script.into(),
+            },
+            VadGatingConfig::self_capture(1),
+        )
+        .unwrap();
+        SelfPipeline::new(gating, StubTranscriber, "en")
+    }
+
+    #[test]
+    fn a_vad_abort_preserves_completed_utterances_from_the_failed_batch() {
+        let mut pipeline = scripted_pipeline(vec![
+            Ok(0.99),               // utterance 1 onset
+            Ok(0.0),                // utterance 1 sealed by the hangover
+            Ok(0.99),               // utterance 2 onset
+            Err(VadError::Aborted), // engine abort seals utterance 2
+        ]);
+        let error = pipeline.push_samples(&[0.5; 512 * 4]).unwrap_err();
+        assert!(error.error.contains("VAD failed"));
+        // The completed utterance and the abort-sealed one are both preserved.
+        assert_eq!(error.completed.len(), 2);
+        assert_eq!(error.completed[0].utterance_id, 1);
+        assert_eq!(error.completed[0].report.text, "en:1024");
+        assert_eq!(error.completed[1].utterance_id, 2);
+        // 512 onset samples plus the 1024-sample pre-roll ring (by design).
+        assert_eq!(error.completed[1].report.text, "en:1536");
+        assert!(error.to_string().contains("2 completed utterance(s)"));
+    }
+
+    #[test]
+    fn a_new_speech_start_never_overwrites_an_in_flight_utterance() {
+        let mut pipeline = pipeline(None);
+        let started = pipeline
+            .consume(vec![VadEvent::SpeechStart {
+                utterance_id: 1,
+                pre_roll: Vec::new(),
+                chunk: vec![0.5; 512],
+            }])
+            .unwrap();
+        assert!(started.is_empty());
+        let error = pipeline
+            .consume(vec![VadEvent::SpeechStart {
+                utterance_id: 2,
+                pre_roll: Vec::new(),
+                chunk: vec![0.25; 256],
+            }])
+            .unwrap_err();
+        assert!(error.completed.is_empty());
+        assert!(error.error.contains("utterance 2"));
+        assert!(error.error.contains("utterance 1"));
+        // The in-flight utterance kept its original 512 samples.
+        let completed = pipeline
+            .consume(vec![VadEvent::SpeechEnd {
+                utterance_id: 1,
+                trailing_silence_ms: 0,
+                reason: SpeechEndReason::Silence,
+            }])
+            .unwrap();
+        assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].utterance_id, 1);
-        assert_eq!(completed[0].report.text, "en:1024");
+        assert_eq!(completed[0].report.text, "en:512");
+    }
+
+    struct RecordedRequest {
+        path: String,
+        body: Value,
+    }
+
+    /// Deterministic loopback fake for one translation provider. It never
+    /// leaves the machine and scripts one canned response per connection.
+    struct FakeProvider {
+        url: String,
+        records: Arc<Mutex<Vec<RecordedRequest>>>,
+        handle: thread::JoinHandle<()>,
+    }
+
+    impl FakeProvider {
+        fn start(responses: Vec<(u16, String)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let server_records = Arc::clone(&records);
+            let handle = thread::spawn(move || {
+                for (status, body) in responses {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let request = read_request(&mut stream);
+                    server_records.lock().unwrap().push(request);
+                    let reason = if status == 200 { "OK" } else { "ERROR" };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                url: format!("http://{address}"),
+                records,
+                handle,
+            }
+        }
+
+        fn config(&self, key: &str) -> ProviderConfig {
+            ProviderConfig::new(
+                crate::translate::TranslationProtocol::OpenAiChatCompletions,
+                &self.url,
+                "translation-model",
+                SecretString::new(key),
+                64,
+                Duration::from_secs(2),
+            )
+        }
+
+        fn finish(self) -> Vec<RecordedRequest> {
+            self.handle.join().unwrap();
+            std::mem::take(&mut *self.records.lock().unwrap())
+        }
+    }
+
+    fn read_request(stream: &mut TcpStream) -> RecordedRequest {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "connection closed before request headers");
+            bytes.extend_from_slice(&buffer[..read]);
+            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let headers = std::str::from_utf8(&bytes[..header_end]).unwrap();
+        let path = headers
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        let content_length = headers
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while bytes.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "connection closed before request body");
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        let body = serde_json::from_slice(&bytes[header_end..header_end + content_length]).unwrap();
+        RecordedRequest { path, body }
+    }
+
+    fn translation_success(text: &str) -> (u16, String) {
+        (
+            200,
+            format!(
+                "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":{}}}}}]}}",
+                serde_json::to_string(text).unwrap(),
+            ),
+        )
+    }
+
+    fn translation_failure() -> (u16, String) {
+        (503, "{\"error\":{\"message\":\"unavailable\"}}".into())
+    }
+
+    fn stage(primary: ProviderConfig, backup: Option<ProviderConfig>) -> TranslationStage {
+        TranslationStage::new(
+            Translator::new(Some(primary), backup),
+            prompts(),
+            "Korean",
+            "English",
+            InputChannel::SelfUser,
+            true,
+        )
+    }
+
+    #[test]
+    fn vad_events_are_assembled_into_one_complete_transcript() {
+        let mut pipeline = pipeline(None);
+        let completed = complete_one_utterance(&mut pipeline);
+        assert_eq!(completed.utterance_id, 1);
+        assert_eq!(completed.report.text, "en:1024");
+        assert_eq!(completed.translation, None);
+        assert_eq!(completed.chatbox_text(), Some("en:1024"));
+    }
+
+    #[test]
+    fn successful_translation_preserves_the_source_and_identifies_the_provider() {
+        let primary = FakeProvider::start(vec![translation_success("translated text")]);
+        let mut pipeline = pipeline(Some(stage(primary.config("primary-test-key"), None)));
+        let completed = complete_one_utterance(&mut pipeline);
+        assert_eq!(completed.report.text, "en:1024");
+        assert_eq!(
+            completed.translation,
+            Some(Ok(UtteranceTranslation {
+                text: "translated text".into(),
+                provider: ProviderSlot::Primary,
+                target_language: "English".into(),
+            }))
+        );
+        assert_eq!(completed.chatbox_text(), Some("translated text"));
+
+        let requests = primary.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/v1/chat/completions");
+        let system = requests[0].body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("Source: Korean"));
+        assert!(system.contains("Target: English"));
+        assert!(system.contains("Channel: self"));
+        let user = requests[0].body["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(user, "<input>\nen:1024\n</input>");
+    }
+
+    #[test]
+    fn primary_failure_falls_back_to_the_backup_provider() {
+        let primary = FakeProvider::start(vec![translation_failure()]);
+        let backup = FakeProvider::start(vec![translation_success("backup translation")]);
+        let mut pipeline = pipeline(Some(stage(
+            primary.config("primary-test-key"),
+            Some(backup.config("backup-test-key")),
+        )));
+        let completed = complete_one_utterance(&mut pipeline);
+        assert_eq!(completed.report.text, "en:1024");
+        assert_eq!(
+            completed.translation,
+            Some(Ok(UtteranceTranslation {
+                text: "backup translation".into(),
+                provider: ProviderSlot::Backup,
+                target_language: "English".into(),
+            }))
+        );
+        assert_eq!(completed.chatbox_text(), Some("backup translation"));
+        assert_eq!(primary.finish().len(), 1);
+        assert_eq!(backup.finish().len(), 1);
+    }
+
+    #[test]
+    fn total_provider_failure_is_error_only_and_never_chatbox_eligible() {
+        let primary = FakeProvider::start(vec![translation_failure()]);
+        let backup = FakeProvider::start(vec![translation_failure()]);
+        let mut pipeline = pipeline(Some(stage(
+            primary.config("primary-test-key"),
+            Some(backup.config("backup-test-key")),
+        )));
+        let completed = complete_one_utterance(&mut pipeline);
+        assert_eq!(completed.report.text, "en:1024");
+        let error = match &completed.translation {
+            Some(Err(error)) => error,
+            other => panic!("expected a translation error, got {other:?}"),
+        };
+        match error {
+            TranslationError::AllProvidersFailed { failures } => assert_eq!(failures.len(), 2),
+            other => panic!("expected total provider failure, got {other:?}"),
+        }
+        assert_eq!(completed.chatbox_text(), None);
+        let rendered = format!("{error}\n{error:?}");
+        for forbidden in ["en:1024", "primary-test-key", "backup-test-key"] {
+            assert!(
+                !rendered.contains(forbidden),
+                "translation error disclosed {forbidden}"
+            );
+        }
+        primary.finish();
+        backup.finish();
+    }
+
+    #[test]
+    fn blank_transcripts_skip_translation_and_are_not_chatbox_eligible() {
+        // The fake serves no responses, so any request would surface as a
+        // translation error; the empty record list proves none was made.
+        let primary = FakeProvider::start(vec![]);
+        let mut pipeline = blank_pipeline(Some(stage(primary.config("primary-test-key"), None)));
+        let completed = complete_one_utterance(&mut pipeline);
+        assert_eq!(completed.report.text, "  ");
+        assert_eq!(completed.translation, None);
+        assert_eq!(completed.chatbox_text(), None);
+        assert!(primary.finish().is_empty());
+    }
+
+    #[test]
+    fn blank_transcripts_without_translation_are_not_chatbox_eligible() {
+        let mut pipeline = blank_pipeline(None);
+        let completed = complete_one_utterance(&mut pipeline);
+        assert_eq!(completed.translation, None);
+        assert_eq!(completed.chatbox_text(), None);
     }
 }

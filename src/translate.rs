@@ -152,6 +152,7 @@ pub enum ProviderErrorKind {
     Transport,
     InvalidResponse,
     EmptyResponse,
+    Truncated,
     Refused,
 }
 
@@ -167,6 +168,7 @@ impl fmt::Display for ProviderErrorKind {
             Self::Transport => formatter.write_str("transport failure"),
             Self::InvalidResponse => formatter.write_str("invalid response"),
             Self::EmptyResponse => formatter.write_str("empty translation"),
+            Self::Truncated => formatter.write_str("translation reached the provider token limit"),
             Self::Refused => formatter.write_str("provider refused the request"),
         }
     }
@@ -284,6 +286,7 @@ impl Translator {
             (ProviderSlot::Backup, providers.backup.clone()),
         ];
         drop(providers);
+        self.ensure_current(generation)?;
 
         if configured.iter().all(|(_, config)| config.is_none()) {
             return Err(TranslationError::NoProviders);
@@ -366,11 +369,11 @@ fn execute(
     system: &str,
     user: &str,
 ) -> Result<String, ProviderError> {
-    let endpoint = endpoint(config).ok_or_else(|| {
+    let endpoint = endpoint(config).map_err(|reason| {
         ProviderError::new(
             slot,
             config,
-            ProviderErrorKind::InvalidConfiguration("base URL must use HTTP or HTTPS"),
+            ProviderErrorKind::InvalidConfiguration(reason),
         )
     })?;
     let body = match config.protocol {
@@ -424,6 +427,14 @@ fn execute(
     let mut response = request
         .send(body)
         .map_err(|error| ProviderError::new(slot, config, transport_error(error)))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(ProviderError::new(
+            slot,
+            config,
+            ProviderErrorKind::HttpStatus(status),
+        ));
+    }
     let bytes = response
         .body_mut()
         .with_config()
@@ -435,22 +446,55 @@ fn execute(
     parse_response(config.protocol, &value).map_err(|kind| ProviderError::new(slot, config, kind))
 }
 
-fn endpoint(config: &ProviderConfig) -> Option<String> {
-    let base = config.base_url.trim().trim_end_matches('/');
-    if !(base.starts_with("http://") || base.starts_with("https://")) {
-        return None;
+fn endpoint(config: &ProviderConfig) -> Result<String, &'static str> {
+    let base = config.base_url.trim();
+    if base.contains('#') {
+        return Err("base URL fragments are not allowed");
     }
+    let uri: ureq::http::Uri = base.parse().map_err(|_| "base URL is invalid")?;
+    let scheme = uri.scheme_str().ok_or("base URL must include a scheme")?;
+    let authority = uri.authority().ok_or("base URL must include a host")?;
+    if authority.as_str().contains('@') {
+        return Err("base URL user information is not allowed");
+    }
+    match scheme {
+        "https" => {}
+        "http" if is_loopback_host(authority.host()) => {}
+        "http" => return Err("plaintext HTTP is allowed only for loopback endpoints"),
+        _ => return Err("base URL must use HTTP or HTTPS"),
+    }
+
+    let path = uri.path().trim_end_matches('/');
     let (versioned, full) = match config.protocol {
         TranslationProtocol::OpenAiChatCompletions => ("/v1/chat/completions", "/chat/completions"),
         TranslationProtocol::AnthropicMessages => ("/v1/messages", "/messages"),
     };
-    if base.ends_with(full) {
-        Some(base.to_owned())
-    } else if base.ends_with("/v1") {
-        Some(format!("{base}{}", &versioned[3..]))
+    let path = if path.ends_with(full) {
+        path.to_owned()
+    } else if path.ends_with("/v1") {
+        format!("{path}{}", &versioned[3..])
     } else {
-        Some(format!("{base}{versioned}"))
+        format!("{path}{versioned}")
+    };
+    let mut endpoint = format!("{scheme}://{authority}{path}");
+    if let Some(query) = uri.query() {
+        endpoint.push('?');
+        endpoint.push_str(query);
     }
+    Ok(endpoint)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let address = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    address
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
 }
 
 fn transport_error(error: ureq::Error) -> ProviderErrorKind {
@@ -478,11 +522,16 @@ fn parse_response(
 }
 
 fn parse_openai_response(value: &Value) -> Result<String, ProviderErrorKind> {
-    let message = value
+    let choice = value
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|choices| choices.first())
-        .and_then(|choice| choice.get("message"))
+        .ok_or(ProviderErrorKind::InvalidResponse)?;
+    if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
+        return Err(ProviderErrorKind::Truncated);
+    }
+    let message = choice
+        .get("message")
         .ok_or(ProviderErrorKind::InvalidResponse)?;
     if message
         .get("refusal")
@@ -509,8 +558,10 @@ fn parse_openai_response(value: &Value) -> Result<String, ProviderErrorKind> {
 }
 
 fn parse_anthropic_response(value: &Value) -> Result<String, ProviderErrorKind> {
-    if value.get("stop_reason").and_then(Value::as_str) == Some("refusal") {
-        return Err(ProviderErrorKind::Refused);
+    match value.get("stop_reason").and_then(Value::as_str) {
+        Some("refusal") => return Err(ProviderErrorKind::Refused),
+        Some("max_tokens") => return Err(ProviderErrorKind::Truncated),
+        _ => {}
     }
     let content = value
         .get("content")
@@ -826,6 +877,70 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_paths_preserve_queries_without_appending_after_them() {
+        let server = TestServer::start(vec![openai_success("query preserved")]);
+        let config = config(
+            TranslationProtocol::OpenAiChatCompletions,
+            &format!(
+                "{}/proxy/v1/?api-version=2026-01-01&tenant=a%2Fb",
+                server.url()
+            ),
+            "query-key",
+        );
+        let translator = Translator::new(Some(config), None);
+        let output = translator.translate(&prompts(), &request()).unwrap();
+        assert_eq!(output.text, "query preserved");
+        let requests = server.finish();
+        assert_eq!(
+            requests[0].path,
+            "/proxy/v1/chat/completions?api-version=2026-01-01&tenant=a%2Fb"
+        );
+    }
+
+    #[test]
+    fn remote_plaintext_and_fragments_are_rejected_before_network_use() {
+        let remote = config(
+            TranslationProtocol::OpenAiChatCompletions,
+            "http://192.0.2.1:8080/v1?key=private",
+            "remote-key",
+        );
+        assert_eq!(
+            endpoint(&remote),
+            Err("plaintext HTTP is allowed only for loopback endpoints")
+        );
+        let fragment = config(
+            TranslationProtocol::OpenAiChatCompletions,
+            "https://example.com/v1?key=private#fragment",
+            "fragment-key",
+        );
+        assert_eq!(
+            endpoint(&fragment),
+            Err("base URL fragments are not allowed")
+        );
+
+        let secure = config(
+            TranslationProtocol::OpenAiChatCompletions,
+            "https://example.com/proxy?api-version=1",
+            "secure-key",
+        );
+        assert_eq!(
+            endpoint(&secure).as_deref(),
+            Ok("https://example.com/proxy/v1/chat/completions?api-version=1")
+        );
+        for loopback in ["http://localhost:8080/v1", "http://[::1]:8080/v1"] {
+            let local = config(
+                TranslationProtocol::OpenAiChatCompletions,
+                loopback,
+                "local-key",
+            );
+            assert!(
+                endpoint(&local).is_ok(),
+                "loopback URL was rejected: {loopback}"
+            );
+        }
+    }
+
+    #[test]
     fn anthropic_request_uses_api_key_version_top_level_system_and_max_tokens() {
         let server = TestServer::start(vec![anthropic_success("translated")]);
         let config = config(
@@ -856,6 +971,56 @@ mod tests {
             "<context>\n[self] earlier\n</context>\n\n<scene>\nPeople: 3\n</scene>\n\n<input>\nprivate speech\n</input>"
         );
         assert!(body["messages"][0].get("system").is_none());
+    }
+
+    #[test]
+    fn openai_length_finish_falls_back_instead_of_publishing_partial_text() {
+        let primary = TestServer::start(vec![TestResponse::json(
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"incomplete\"},\"finish_reason\":\"length\"}]}",
+        )]);
+        let backup = TestServer::start(vec![openai_success("complete backup")]);
+        let translator = Translator::new(
+            Some(config(
+                TranslationProtocol::OpenAiChatCompletions,
+                primary.url(),
+                "truncated-primary",
+            )),
+            Some(config(
+                TranslationProtocol::OpenAiChatCompletions,
+                backup.url(),
+                "complete-backup",
+            )),
+        );
+        let output = translator.translate(&prompts(), &request()).unwrap();
+        assert_eq!(output.provider, ProviderSlot::Backup);
+        assert_eq!(output.text, "complete backup");
+        assert_eq!(primary.finish().len(), 1);
+        assert_eq!(backup.finish().len(), 1);
+    }
+
+    #[test]
+    fn anthropic_max_tokens_falls_back_instead_of_publishing_partial_text() {
+        let primary = TestServer::start(vec![TestResponse::json(
+            "{\"content\":[{\"type\":\"text\",\"text\":\"incomplete\"}],\"stop_reason\":\"max_tokens\"}",
+        )]);
+        let backup = TestServer::start(vec![anthropic_success("complete backup")]);
+        let translator = Translator::new(
+            Some(config(
+                TranslationProtocol::AnthropicMessages,
+                primary.url(),
+                "truncated-primary",
+            )),
+            Some(config(
+                TranslationProtocol::AnthropicMessages,
+                backup.url(),
+                "complete-backup",
+            )),
+        );
+        let output = translator.translate(&prompts(), &request()).unwrap();
+        assert_eq!(output.provider, ProviderSlot::Backup);
+        assert_eq!(output.text, "complete backup");
+        assert_eq!(primary.finish().len(), 1);
+        assert_eq!(backup.finish().len(), 1);
     }
 
     #[test]
@@ -962,8 +1127,31 @@ mod tests {
     }
 
     #[test]
-    fn redirects_are_not_followed_with_provider_credentials() {
-        let server = TestServer::start(vec![TestResponse::status(302, "redirect refused")]);
+    fn invalidation_before_the_no_provider_return_wins_with_stale() {
+        let translator = Arc::new(Translator::new(None, None));
+        let prompts = Arc::new(prompts());
+        let providers = translator.write_providers();
+        let running = {
+            let translator = Arc::clone(&translator);
+            let prompts = Arc::clone(&prompts);
+            thread::spawn(move || translator.translate(&prompts, &request()))
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while translator.generation.load(Ordering::Acquire) == 0 {
+            assert!(Instant::now() < deadline, "translation did not start");
+            thread::yield_now();
+        }
+        translator.invalidate();
+        drop(providers);
+        assert_eq!(running.join().unwrap(), Err(TranslationError::Stale));
+    }
+
+    #[test]
+    fn redirects_are_not_followed_or_parsed_as_success() {
+        let server = TestServer::start(vec![TestResponse::status(
+            302,
+            "{\"content\":[{\"type\":\"text\",\"text\":\"must not be published\"}],\"stop_reason\":\"end_turn\"}",
+        )]);
         let translator = Translator::new(
             Some(config(
                 TranslationProtocol::AnthropicMessages,
@@ -975,7 +1163,7 @@ mod tests {
         let error = translator.translate(&prompts(), &request()).unwrap_err();
         match error {
             TranslationError::AllProvidersFailed { failures } => {
-                assert_eq!(failures[0].kind, ProviderErrorKind::InvalidResponse);
+                assert_eq!(failures[0].kind, ProviderErrorKind::HttpStatus(302));
             }
             other => panic!("unexpected error: {other:?}"),
         }

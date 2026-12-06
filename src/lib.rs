@@ -7,6 +7,7 @@ pub mod locale;
 pub mod logging;
 pub mod model_catalog;
 pub mod model_download;
+pub mod osc_chatbox;
 pub mod paths;
 pub mod prompt;
 pub mod resample;
