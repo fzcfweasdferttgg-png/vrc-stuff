@@ -25,6 +25,14 @@ included.
 The safe Rust binding and native library provide GGUF ASR/VAD with CPU and
 Vulkan only. CUDA features and payloads are not enabled.
 
+## rosc
+
+- Project: https://github.com/klingtnet/rosc
+- Version: 0.11.4
+- License: MIT OR Apache-2.0
+
+Used for OSC Chatbox and typing packet encoding.
+
 ## PuriPuly Heart translation prompts
 
 - Source: https://github.com/kapitalismho/PuriPuly-heart `dev@e28ac7f55f00e225064ef6dd51937b24a4079a7d`

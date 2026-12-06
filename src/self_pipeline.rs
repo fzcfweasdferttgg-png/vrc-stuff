@@ -230,11 +230,17 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
         &self.gating
     }
 
+    /// Assemble and transcribe every utterance in `events`. Failures (ASR
+    /// errors, VAD desync) are aggregated instead of aborting the batch, so
+    /// later utterances are never dropped and the builder never desyncs;
+    /// they are reported in [`PipelineError`] together with every utterance
+    /// that did complete.
     fn consume(
         &mut self,
         events: Vec<VadEvent>,
     ) -> Result<Vec<UtteranceTranscript>, PipelineError> {
         let mut completed = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
         for event in events {
             match event {
                 VadEvent::SpeechStart {
@@ -244,57 +250,81 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
                 } => {
                     if let Some(in_flight) = self.current.id {
                         // Never overwrite an unfinished utterance: its audio
-                        // would be lost. Fail explicitly and leave the
-                        // in-flight samples untouched.
-                        return Err(PipelineError {
-                            error: format!(
-                                "VAD started utterance {utterance_id} while utterance {in_flight} was still open"
-                            ),
-                            completed,
-                        });
+                        // would be lost. Record the desync and keep the
+                        // in-flight samples; the foreign utterance's chunks
+                        // and end are rejected by id below.
+                        failures.push(format!(
+                            "VAD started utterance {utterance_id} while utterance {in_flight} was still open"
+                        ));
+                        continue;
                     }
                     self.current.id = Some(utterance_id);
                     self.current.samples = pre_roll;
                     self.current.samples.extend(chunk);
                 }
-                VadEvent::SpeechChunk { chunk, .. } => self.current.samples.extend(chunk),
+                VadEvent::SpeechChunk {
+                    utterance_id,
+                    chunk,
+                } => {
+                    if self.current.id == Some(utterance_id) {
+                        self.current.samples.extend(chunk);
+                    } else {
+                        failures.push(format!(
+                            "VAD sent a chunk for utterance {utterance_id} while utterance {:?} was open",
+                            self.current.id
+                        ));
+                    }
+                }
                 VadEvent::SpeechEnd { utterance_id, .. } => {
                     if self.current.id != Some(utterance_id) {
-                        return Err(PipelineError {
-                            error: "VAD closed an utterance with the wrong id".into(),
-                            completed,
-                        });
+                        failures.push(format!(
+                            "VAD closed utterance {utterance_id} while utterance {:?} was open",
+                            self.current.id
+                        ));
+                        continue;
                     }
                     let utterance = std::mem::take(&mut self.current);
-                    let report = match self.transcriber.transcribe(
+                    match self.transcriber.transcribe(
                         &utterance.samples,
                         &self.language,
                         &CancelToken::new(),
                     ) {
-                        Ok(report) => report,
-                        Err(error) => {
-                            return Err(PipelineError { error, completed });
+                        Ok(report) => {
+                            let translation = if report.text.trim().is_empty() {
+                                // Blank ASR output is never sent to a
+                                // translation provider (it could fabricate an
+                                // answer) and never becomes Chatbox-eligible.
+                                None
+                            } else {
+                                self.translation
+                                    .as_ref()
+                                    .map(|stage| stage.translate(&report.text))
+                            };
+                            completed.push(UtteranceTranscript {
+                                utterance_id,
+                                report,
+                                translation,
+                            });
                         }
-                    };
-                    let translation = if report.text.trim().is_empty() {
-                        // Blank ASR output is never sent to a translation
-                        // provider (it could fabricate an answer) and never
-                        // becomes Chatbox-eligible.
-                        None
-                    } else {
-                        self.translation
-                            .as_ref()
-                            .map(|stage| stage.translate(&report.text))
-                    };
-                    completed.push(UtteranceTranscript {
-                        utterance_id,
-                        report,
-                        translation,
-                    });
+                        Err(error) => {
+                            // Keep processing the batch: later utterances are
+                            // still assembled and transcribed. The builder was
+                            // already reset by the take above.
+                            failures
+                                .push(format!("ASR failed for utterance {utterance_id}: {error}"));
+                        }
+                    }
                 }
             }
         }
-        Ok(completed)
+        if failures.is_empty() {
+            Ok(completed)
+        } else {
+            Err(PipelineError {
+                error: failures.join("; "),
+                completed,
+            })
+        }
     }
 }
 
@@ -496,6 +526,75 @@ mod tests {
         // 512 onset samples plus the 1024-sample pre-roll ring (by design).
         assert_eq!(error.completed[1].report.text, "en:1536");
         assert!(error.to_string().contains("2 completed utterance(s)"));
+    }
+
+    /// ASR stub that fails the first transcription and then recovers.
+    struct FailFirstTranscriber {
+        calls: usize,
+    }
+
+    impl SpeechTranscriber for FailFirstTranscriber {
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: &str,
+            _cancelled: &CancelToken,
+        ) -> Result<TranscriptionReport, String> {
+            self.calls += 1;
+            if self.calls == 1 {
+                return Err("asr boom".into());
+            }
+            Ok(TranscriptionReport {
+                text: format!("{language}:{}", samples.len()),
+                detected_language: Some(language.into()),
+                audio_seconds: samples.len() as f64 / f64::from(TARGET_SAMPLE_RATE),
+                decode_seconds: 0.0,
+                real_time_factor: 0.0,
+            })
+        }
+    }
+
+    fn speech_start(utterance_id: u64, samples: usize) -> VadEvent {
+        VadEvent::SpeechStart {
+            utterance_id,
+            pre_roll: Vec::new(),
+            chunk: vec![0.5; samples],
+        }
+    }
+
+    fn speech_end(utterance_id: u64) -> VadEvent {
+        VadEvent::SpeechEnd {
+            utterance_id,
+            trailing_silence_ms: 0,
+            reason: SpeechEndReason::Silence,
+        }
+    }
+
+    #[test]
+    fn an_asr_failure_keeps_later_utterances_and_the_builder_recovers() {
+        let mut pipeline =
+            SelfPipeline::new(test_gating(), FailFirstTranscriber { calls: 0 }, "en");
+        let error = pipeline
+            .consume(vec![
+                speech_start(1, 512),
+                speech_end(1),
+                speech_start(2, 256),
+                speech_end(2),
+            ])
+            .unwrap_err();
+        // The failed utterance is reported, the later one is not dropped.
+        assert!(error.error.contains("ASR failed for utterance 1"));
+        assert!(error.error.contains("asr boom"));
+        assert_eq!(error.completed.len(), 1);
+        assert_eq!(error.completed[0].utterance_id, 2);
+        assert_eq!(error.completed[0].report.text, "en:256");
+        // The builder is back in sync: the next utterance completes normally.
+        let recovered = pipeline
+            .consume(vec![speech_start(3, 128), speech_end(3)])
+            .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].utterance_id, 3);
+        assert_eq!(recovered[0].report.text, "en:128");
     }
 
     #[test]

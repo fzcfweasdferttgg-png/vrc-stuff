@@ -21,7 +21,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::time::{Duration, Instant};
 
 use rosc::{OscMessage, OscPacket, OscType};
@@ -195,9 +195,14 @@ pub struct UdpOscSender {
 }
 
 impl UdpOscSender {
-    /// Bind an ephemeral local UDP socket aimed at `destination`.
+    /// Bind an ephemeral local UDP socket aimed at `destination`. The bind
+    /// family matches the destination: IPv6 destinations need an IPv6 socket.
     pub fn new(destination: SocketAddr) -> io::Result<Self> {
-        let socket = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))?;
+        let bind_address = match destination {
+            SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+        };
+        let socket = UdpSocket::bind(bind_address)?;
         Ok(Self {
             socket,
             destination,
@@ -1150,6 +1155,49 @@ mod tests {
             .expect("shorten read timeout");
         let mut buffer = [0_u8; 64];
         assert!(receiver.recv_from(&mut buffer).is_err());
+    }
+
+    #[test]
+    fn udp_ipv6_loopback_delivers_chatbox_and_typing_packets() {
+        // Skip gracefully on hosts without an IPv6 loopback interface.
+        let receiver = match UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            0,
+            0,
+            0,
+        ))) {
+            Ok(socket) => socket,
+            Err(error) => {
+                eprintln!("IPv6 loopback unavailable ({error}); skipping");
+                return;
+            }
+        };
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        let address = receiver.local_addr().expect("receiver address");
+        let sender = UdpOscSender::new(address).expect("create IPv6 UDP sender");
+        let mut paginator = ChatboxPaginator::new(sender, SystemClock);
+
+        paginator
+            .set_typing_reason(TYPING_REASON_TRANSLATION, true)
+            .unwrap();
+        let typing = receive_message(&receiver);
+        assert_eq!(typing.addr, CHATBOX_TYPING_ADDRESS);
+        assert_eq!(typing.args, vec![OscType::Bool(true)]);
+
+        let status = paginator.publish(Channel::SelfUser, 11, "IPv6 Chatbox page");
+        assert_eq!(status, PublicationStatus::Accepted);
+        let page = receive_message(&receiver);
+        assert_eq!(page.addr, CHATBOX_INPUT_ADDRESS);
+        assert_eq!(
+            page.args,
+            vec![
+                OscType::String("IPv6 Chatbox page".to_string()),
+                OscType::Bool(true),
+                OscType::Bool(false),
+            ]
+        );
     }
 
     #[test]

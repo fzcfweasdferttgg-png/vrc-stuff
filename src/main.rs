@@ -1,15 +1,17 @@
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use hex_vrc::model_catalog::{ModelDefinition, prepare};
 use hex_vrc::model_download::ModelProvider;
+use hex_vrc::osc_chatbox::{Channel, ChatboxPaginator, SystemClock, UdpOscSender};
 use hex_vrc::paths::AppPaths;
 use hex_vrc::prompt::{InputChannel, PromptSet};
 use hex_vrc::resample::resample;
 use hex_vrc::secret::SecretsFile;
 use hex_vrc::self_pipeline::{
-    TranslationStage, UtteranceTranscript, default_vad_path, load as load_pipeline,
+    PipelineError, TranslationStage, UtteranceTranscript, default_vad_path, load as load_pipeline,
 };
 use hex_vrc::settings::SettingsStore;
 use hex_vrc::transcribe::{BackendSelection, GgufModel};
@@ -34,6 +36,7 @@ enum Command {
         backend: BackendSelection,
         use_vad: bool,
         translate: bool,
+        osc_address: Option<SocketAddr>,
     },
 }
 
@@ -105,6 +108,7 @@ fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
     let mut backend = "cpu";
     let mut use_vad = false;
     let mut translate = false;
+    let mut osc_address = None;
     let mut device = None;
     let mut index = 0;
     while index < arguments.len() {
@@ -133,6 +137,18 @@ fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
                 translate = true;
                 index += 1;
             }
+            "--osc" => {
+                osc_address.get_or_insert(hex_vrc::osc_chatbox::DEFAULT_DESTINATION);
+                index += 1;
+            }
+            "--osc-address" => {
+                let value = required_value(arguments, index, "--osc-address")?;
+                let address = value
+                    .parse::<SocketAddr>()
+                    .map_err(|_| format!("--osc-address is not a socket address: {value}"))?;
+                osc_address = Some(address);
+                index += 2;
+            }
             value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
             value => {
                 if input.is_some() {
@@ -156,6 +172,7 @@ fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
         backend,
         use_vad,
         translate,
+        osc_address,
     })
 }
 
@@ -233,6 +250,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             backend,
             use_vad,
             translate,
+            osc_address,
         } => {
             let decoded = decode_mono_path(&input)?;
             let source_rate = decoded.sample_rate;
@@ -254,24 +272,52 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     language.clone(),
                     translation,
                 )?;
-                let mut completed = pipeline.push_samples(&samples)?;
-                completed.extend(pipeline.flush()?);
+                // A failed push/flush still carries the utterances that
+                // completed before the failure; merge them so they are
+                // published and emitted before the failure is reported.
+                let mut completed = Vec::new();
+                let mut failures = Vec::new();
+                let mut merge =
+                    |result: Result<Vec<UtteranceTranscript>, PipelineError>| match result {
+                        Ok(mut utterances) => completed.append(&mut utterances),
+                        Err(error) => {
+                            completed.extend(error.completed);
+                            failures.push(error.error);
+                        }
+                    };
+                merge(pipeline.push_samples(&samples));
+                merge(pipeline.flush());
+                if let Some(destination) = osc_address {
+                    publish_chatbox(&completed, destination)?;
+                }
                 let utterances: Vec<_> = completed
                     .iter()
                     .map(|utterance| utterance_json(utterance, &language, translate))
                     .collect();
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "schema": "hex-vrc-self-pipeline-v1",
-                        "sourceSampleRate": source_rate,
-                        "normalizedSampleRate": 16_000,
-                        "utterances": utterances
-                    })
-                );
+                let mut envelope = serde_json::json!({
+                    "schema": "hex-vrc-self-pipeline-v1",
+                    "sourceSampleRate": source_rate,
+                    "normalizedSampleRate": 16_000,
+                    "utterances": utterances
+                });
+                if !failures.is_empty()
+                    && let Some(object) = envelope.as_object_mut()
+                {
+                    object.insert(
+                        "pipelineError".into(),
+                        serde_json::json!(failures.join("; ")),
+                    );
+                }
+                println!("{envelope}");
+                if !failures.is_empty() {
+                    return Err(failures.join("; ").into());
+                }
             } else {
                 if translate {
                     return Err("--translate requires --vad (the self pipeline)".into());
+                }
+                if osc_address.is_some() {
+                    return Err("--osc requires --vad (the self pipeline)".into());
                 }
                 let mut model = GgufModel::load(&model, backend)?;
                 let report = model.transcribe(&samples, &language, &CancelToken::new())?;
@@ -293,6 +339,33 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    Ok(())
+}
+
+/// Publish every Chatbox-eligible utterance through the real OSC paginator
+/// and drive pagination to completion. Only `chatbox_text()` output is ever
+/// sent: translated or (with translation disabled) source self text, never
+/// untranslated fallback after a provider failure and never blank text.
+fn publish_chatbox(
+    utterances: &[UtteranceTranscript],
+    destination: SocketAddr,
+) -> Result<(), String> {
+    let sender = UdpOscSender::new(destination)
+        .map_err(|error| format!("OSC socket could not be opened: {error}"))?;
+    let mut paginator = ChatboxPaginator::new(sender, SystemClock);
+    for utterance in utterances {
+        if let Some(text) = utterance.chatbox_text() {
+            paginator.publish(Channel::SelfUser, utterance.utterance_id, text);
+        }
+    }
+    while {
+        let backlog = paginator.backlog();
+        backlog.active_remaining_pages > 0 || backlog.pending_messages > 0
+    } {
+        paginator.process_due();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    paginator.clear_typing_reasons();
     Ok(())
 }
 
@@ -346,11 +419,14 @@ fn utterance_json(
 /// Translation provider settings read from the portable plaintext
 /// `settings.json` under `translation.providers`. API keys are never stored
 /// here; each provider names its entry in `secrets.json`.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+///
+/// Slots are deserialized independently: a typed-invalid slot lands in
+/// `problems` and never disables the other usable slot.
+#[derive(Clone, Debug, Default)]
 struct TranslationProviders {
     primary: Option<ProviderSettings>,
     backup: Option<ProviderSettings>,
+    problems: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -392,7 +468,7 @@ fn load_translation_stage(
     let target_language = store.settings().translation.self_target_language.clone();
     let providers = translation_providers(&paths.settings_file)?;
     let secrets = load_secrets(&paths.secrets_file)?;
-    let mut problems = Vec::new();
+    let mut problems = providers.problems.clone();
     let primary = select_provider(
         "primary",
         providers.primary.as_ref(),
@@ -457,12 +533,41 @@ fn translation_providers(settings_file: &Path) -> Result<TranslationProviders, S
         .map_err(|error| format!("settings JSON is invalid: {error}"))?;
     let providers = value
         .get("translation")
-        .and_then(|translation| translation.get("providers"))
-        .cloned();
-    match providers {
-        None => Ok(TranslationProviders::default()),
-        Some(value) => serde_json::from_value(value)
-            .map_err(|error| format!("translation.providers is invalid: {error}")),
+        .and_then(|translation| translation.get("providers"));
+    Ok(providers.map_or_else(TranslationProviders::default, parse_providers))
+}
+
+/// Deserialize each provider slot independently so a typed-invalid slot is
+/// reported in `problems` without disabling the other slot.
+fn parse_providers(value: &serde_json::Value) -> TranslationProviders {
+    if !value.is_object() {
+        return TranslationProviders {
+            problems: vec!["translation.providers must be an object".into()],
+            ..TranslationProviders::default()
+        };
+    }
+    let mut problems = Vec::new();
+    let primary = parse_provider_slot(value, "primary", &mut problems);
+    let backup = parse_provider_slot(value, "backup", &mut problems);
+    TranslationProviders {
+        primary,
+        backup,
+        problems,
+    }
+}
+
+fn parse_provider_slot(
+    value: &serde_json::Value,
+    slot: &str,
+    problems: &mut Vec<String>,
+) -> Option<ProviderSettings> {
+    let slot_value = value.get(slot)?;
+    match serde_json::from_value::<ProviderSettings>(slot_value.clone()) {
+        Ok(settings) => Some(settings),
+        Err(error) => {
+            problems.push(format!("{slot}: invalid provider settings: {error}"));
+            None
+        }
     }
 }
 
@@ -560,7 +665,7 @@ fn language_name(code: &str) -> String {
 
 fn print_usage() {
     println!(
-        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] [--translate] <wav>\n\n--translate opts into the self-pipeline translation stage (requires --vad).\nPrimary/backup providers come from translation.providers in the portable\nsettings.json and API keys from secrets.json; keys are never CLI arguments.",
+        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] [--translate] [--osc [--osc-address <addr>]] <wav>\n\n--translate opts into the self-pipeline translation stage (requires --vad).\nPrimary/backup providers come from translation.providers in the portable\nsettings.json and API keys from secrets.json; keys are never CLI arguments.\n--osc publishes Chatbox-eligible self text to VRChat (default 127.0.0.1:9000).",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -570,7 +675,12 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use hex_vrc::osc_chatbox::CHATBOX_INPUT_ADDRESS;
     use hex_vrc::secret::SecretString;
+    use hex_vrc::self_pipeline::UtteranceTranslation;
+    use hex_vrc::transcribe::TranscriptionReport;
+    use hex_vrc::translate::TranslationError;
+    use rosc::{OscPacket, OscType};
 
     #[test]
     fn valid_commands_and_invalid_usage_are_distinguished() {
@@ -639,6 +749,126 @@ mod tests {
     }
 
     #[test]
+    fn osc_output_is_opt_in_with_a_default_or_explicit_address() {
+        let plain = parse_command(&[
+            "transcribe".into(),
+            "--model".into(),
+            "model.gguf".into(),
+            "--language".into(),
+            "en".into(),
+            "--vad".into(),
+            "sample.wav".into(),
+        ])
+        .unwrap();
+        let osc = parse_command(&[
+            "transcribe".into(),
+            "--model".into(),
+            "model.gguf".into(),
+            "--language".into(),
+            "en".into(),
+            "--vad".into(),
+            "--osc".into(),
+            "sample.wav".into(),
+        ])
+        .unwrap();
+        let addressed = parse_command(&[
+            "transcribe".into(),
+            "--model".into(),
+            "model.gguf".into(),
+            "--language".into(),
+            "en".into(),
+            "--vad".into(),
+            "--osc-address".into(),
+            "127.0.0.1:9999".into(),
+            "sample.wav".into(),
+        ])
+        .unwrap();
+        match (plain, osc, addressed) {
+            (
+                Command::Transcribe {
+                    osc_address: None, ..
+                },
+                Command::Transcribe {
+                    osc_address: Some(default),
+                    ..
+                },
+                Command::Transcribe {
+                    osc_address: Some(address),
+                    ..
+                },
+            ) => {
+                assert_eq!(default, hex_vrc::osc_chatbox::DEFAULT_DESTINATION);
+                assert_eq!(address, "127.0.0.1:9999".parse().unwrap());
+            }
+            other => panic!("unexpected commands: {other:?}"),
+        }
+        assert!(
+            parse_command(&[
+                "transcribe".into(),
+                "--model".into(),
+                "model.gguf".into(),
+                "--language".into(),
+                "en".into(),
+                "--osc-address".into(),
+                "not-an-address".into(),
+                "sample.wav".into(),
+            ])
+            .is_err()
+        );
+    }
+
+    fn utterance(
+        utterance_id: u64,
+        text: &str,
+        translation: Option<Result<UtteranceTranslation, TranslationError>>,
+    ) -> UtteranceTranscript {
+        UtteranceTranscript {
+            utterance_id,
+            report: TranscriptionReport {
+                text: text.into(),
+                detected_language: Some("en".into()),
+                audio_seconds: 1.0,
+                decode_seconds: 0.0,
+                real_time_factor: 0.0,
+            },
+            translation,
+        }
+    }
+
+    #[test]
+    fn osc_publication_reaches_a_loopback_receiver() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let destination = receiver.local_addr().unwrap();
+        let utterances = vec![
+            utterance(1, "hello vrchat", None),
+            // Total provider failure: never published.
+            utterance(
+                2,
+                "must not be sent",
+                Some(Err(TranslationError::AllProvidersFailed {
+                    failures: Vec::new(),
+                })),
+            ),
+            // Blank transcript: never published.
+            utterance(3, "   ", None),
+        ];
+        publish_chatbox(&utterances, destination).unwrap();
+        let mut buffer = [0_u8; 2048];
+        let (size, _) = receiver.recv_from(&mut buffer).unwrap();
+        let (_, packet) = rosc::decoder::decode_udp(&buffer[..size]).unwrap();
+        let OscPacket::Message(message) = packet else {
+            panic!("expected an OSC message");
+        };
+        assert_eq!(message.addr, CHATBOX_INPUT_ADDRESS);
+        assert_eq!(message.args[0], OscType::String("hello vrchat".into()));
+        // Only the eligible utterance produced a packet.
+        assert!(receiver.recv_from(&mut buffer).is_err());
+    }
+
+    #[test]
     fn language_codes_map_to_prompt_display_names() {
         assert_eq!(language_name("ko"), "Korean");
         assert_eq!(language_name("en-US"), "English");
@@ -650,7 +880,7 @@ mod tests {
 
     #[test]
     fn provider_settings_use_defaults_and_named_secrets() {
-        let providers: TranslationProviders = serde_json::from_value(serde_json::json!({
+        let providers = parse_providers(&serde_json::json!({
             "primary": {
                 "protocol": "openai",
                 "base_url": "https://primary.invalid",
@@ -665,8 +895,8 @@ mod tests {
                 "timeout_ms": 5,
                 "secret": "translation_backup"
             }
-        }))
-        .unwrap();
+        }));
+        assert!(providers.problems.is_empty());
         let primary = providers.primary.unwrap();
         assert_eq!(primary.max_tokens, 256);
         assert_eq!(primary.timeout_ms, 10_000);
@@ -687,6 +917,30 @@ mod tests {
         assert_eq!(backup.protocol, TranslationProtocol::AnthropicMessages);
         assert_eq!(backup.max_tokens, 99);
         assert_eq!(backup.timeout, Duration::from_millis(5));
+    }
+
+    #[test]
+    fn a_typed_invalid_slot_does_not_disable_the_other_slot() {
+        let providers = parse_providers(&serde_json::json!({
+            "primary": {
+                "protocol": "openai",
+                "base_url": "https://primary.invalid",
+                "model": "primary-model",
+                "max_tokens": "not-a-number",
+                "secret": "translation_primary"
+            },
+            "backup": {
+                "protocol": "anthropic",
+                "base_url": "https://backup.invalid",
+                "model": "backup-model",
+                "secret": "translation_backup"
+            }
+        }));
+        assert!(providers.primary.is_none());
+        assert!(providers.backup.is_some());
+        assert_eq!(providers.problems.len(), 1);
+        assert!(providers.problems[0].contains("primary"));
+        assert!(providers.problems[0].contains("invalid provider settings"));
     }
 
     #[test]
@@ -723,6 +977,7 @@ mod tests {
                 secret: "translation_backup".into(),
                 ..ProviderSettings::default()
             }),
+            problems: Vec::new(),
         };
         let secrets = SecretsFile {
             values: std::collections::BTreeMap::from([
