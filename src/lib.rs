@@ -4,6 +4,8 @@ pub mod domain;
 pub mod durable;
 pub mod locale;
 pub mod logging;
+pub mod model_catalog;
+pub mod model_download;
 pub mod paths;
 pub mod prompt;
 pub mod resample;

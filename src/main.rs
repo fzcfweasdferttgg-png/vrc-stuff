@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use hex_vrc::model_catalog::{ModelDefinition, prepare};
+use hex_vrc::model_download::ModelProvider;
 use hex_vrc::paths::AppPaths;
 use hex_vrc::resample::resample;
 use hex_vrc::transcribe::{BackendSelection, GgufModel};
@@ -12,6 +14,10 @@ enum Command {
     Help,
     Version,
     StatusJson,
+    PrepareModel {
+        model: String,
+        provider: ModelProvider,
+    },
     Transcribe {
         model: PathBuf,
         input: PathBuf,
@@ -45,9 +51,40 @@ fn parse_command(arguments: &[String]) -> Result<Command, String> {
         [command] if command == "--help" || command == "-h" => Ok(Command::Help),
         [command] if command == "--version" => Ok(Command::Version),
         [command, format] if command == "status" && format == "--json" => Ok(Command::StatusJson),
+        [command, ..] if command == "prepare" => parse_prepare(&arguments[1..]),
         [command, ..] if command == "transcribe" => parse_transcribe(&arguments[1..]),
         _ => Err(format!("unsupported arguments: {}", arguments.join(" "))),
     }
+}
+
+fn parse_prepare(arguments: &[String]) -> Result<Command, String> {
+    let mut model = None;
+    let mut provider = ModelProvider::HuggingFace;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--source" => {
+                provider = match required_value(arguments, index, "--source")? {
+                    "huggingface" | "hf" => ModelProvider::HuggingFace,
+                    "modelscope" | "ms" => ModelProvider::ModelScope,
+                    _ => return Err("source must be huggingface or modelscope".into()),
+                };
+                index += 2;
+            }
+            value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
+            value => {
+                if model.is_some() {
+                    return Err("prepare accepts exactly one model id".into());
+                }
+                model = Some(value.to_owned());
+                index += 1;
+            }
+        }
+    }
+    Ok(Command::PrepareModel {
+        model: model.ok_or("a model id is required")?,
+        provider,
+    })
 }
 
 fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
@@ -137,6 +174,35 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 })
             );
         }
+        Command::PrepareModel { model, provider } => {
+            let paths = AppPaths::discover()?;
+            let definition = ModelDefinition::by_id(&model)
+                .ok_or_else(|| format!("unknown model id: {model}"))?;
+            let preparation = prepare(
+                definition,
+                provider,
+                &paths.models_dir,
+                &std::sync::atomic::AtomicBool::new(false),
+            )?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": "hex-vrc-model-preparation-v1",
+                    "model": model,
+                    "provider": match provider {
+                        ModelProvider::HuggingFace => "huggingface",
+                        ModelProvider::ModelScope => "modelscope",
+                    },
+                    "action": match preparation.action {
+                        hex_vrc::model_catalog::PreparationAction::AlreadyVerified => "already-verified",
+                        hex_vrc::model_catalog::PreparationAction::Downloaded => "downloaded",
+                    },
+                    "path": preparation.path,
+                    "bytes": preparation.verification.bytes,
+                    "sha256": preparation.verification.sha256
+                })
+            );
+        }
         Command::Transcribe {
             model,
             input,
@@ -171,7 +237,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_usage() {
     println!(
-        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] <wav>",
+        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] <wav>",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -188,6 +254,15 @@ mod tests {
             Ok(Command::StatusJson)
         );
         assert!(parse_command(&["statsu".into(), "--json".into()]).is_err());
+        assert!(
+            parse_command(&[
+                "prepare".into(),
+                "silero-vad-v6.2".into(),
+                "--source".into(),
+                "huggingface".into(),
+            ])
+            .is_ok()
+        );
         assert!(
             parse_command(&[
                 "transcribe".into(),

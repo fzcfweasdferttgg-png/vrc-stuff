@@ -1,0 +1,134 @@
+//! Small explicit model catalog and preparation composition.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use crate::artifact::{ArtifactSpec, Verification, verify_file};
+use crate::model_download::{ModelProvider, ModelSource, download_pinned};
+use crate::vad;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModelId {
+    WhisperLargeV3Turbo,
+    SileroVad62,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelDefinition {
+    pub id: ModelId,
+    pub repository: &'static str,
+    pub revision: &'static str,
+    pub filename: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
+    pub role_directory: &'static str,
+}
+
+pub const WHISPER_LARGE_V3_TURBO: ModelDefinition = ModelDefinition {
+    id: ModelId::WhisperLargeV3Turbo,
+    repository: "handy-computer/whisper-large-v3-turbo-gguf",
+    revision: "d222c9f621c1128299248f2ded4d8a1820519780",
+    filename: "whisper-large-v3-turbo-Q8_0.gguf",
+    bytes: 886_381_824,
+    sha256: "d5e65f2b0828802ae2c231673d31982cebe3a778c95d9494a9f3efee6bd17448",
+    role_directory: "asr",
+};
+
+pub const SILERO_VAD_62: ModelDefinition = ModelDefinition {
+    id: ModelId::SileroVad62,
+    repository: vad::PURIPULY_VAD_REPOSITORY,
+    revision: vad::PURIPULY_VAD_REVISION,
+    filename: vad::PURIPULY_VAD_FILE,
+    bytes: vad::PURIPULY_VAD_BYTES,
+    sha256: vad::PURIPULY_VAD_SHA256,
+    role_directory: "vad",
+};
+
+impl ModelDefinition {
+    pub fn by_id(id: &str) -> Option<&'static Self> {
+        match id {
+            "whisper-large-v3-turbo" => Some(&WHISPER_LARGE_V3_TURBO),
+            "silero-vad-v6.2" => Some(&SILERO_VAD_62),
+            _ => None,
+        }
+    }
+
+    pub fn installed_path(&self, models_dir: &Path) -> PathBuf {
+        models_dir.join(self.role_directory).join(self.filename)
+    }
+
+    pub fn spec(&self) -> ArtifactSpec {
+        ArtifactSpec {
+            bytes: self.bytes,
+            sha256: self.sha256.into(),
+        }
+    }
+
+    pub fn source(&self, provider: ModelProvider) -> Result<ModelSource, String> {
+        match provider {
+            ModelProvider::HuggingFace => {
+                ModelSource::new(provider, self.repository, self.revision, self.filename)
+                    .map_err(|error| error.to_string())
+            }
+            ModelProvider::ModelScope => Err(format!(
+                "model {} has no verified ModelScope mapping yet",
+                self.filename
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreparationAction {
+    AlreadyVerified,
+    Downloaded,
+}
+
+#[derive(Debug)]
+pub struct Preparation {
+    pub path: PathBuf,
+    pub verification: Verification,
+    pub action: PreparationAction,
+}
+
+pub fn prepare(
+    definition: &ModelDefinition,
+    provider: ModelProvider,
+    models_dir: &Path,
+    cancelled: &AtomicBool,
+) -> Result<Preparation, String> {
+    let path = definition.installed_path(models_dir);
+    if path.is_file()
+        && let Ok(verification) = verify_file(&path, &definition.spec(), cancelled)
+    {
+        return Ok(Preparation {
+            path,
+            verification,
+            action: PreparationAction::AlreadyVerified,
+        });
+    }
+    let source = definition.source(provider)?;
+    let verification = download_pinned(&source, &definition.spec(), &path, cancelled)
+        .map_err(|error| error.to_string())?;
+    Ok(Preparation {
+        path,
+        verification,
+        action: PreparationAction::Downloaded,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_ids_have_stable_paths_and_no_unverified_modelscope_mapping() {
+        assert_eq!(
+            WHISPER_LARGE_V3_TURBO.installed_path(Path::new("var/models")),
+            Path::new("var/models/asr/whisper-large-v3-turbo-Q8_0.gguf")
+        );
+        assert!(SILERO_VAD_62.source(ModelProvider::HuggingFace).is_ok());
+        assert!(SILERO_VAD_62.source(ModelProvider::ModelScope).is_err());
+        assert!(ModelDefinition::by_id("unknown").is_none());
+    }
+}

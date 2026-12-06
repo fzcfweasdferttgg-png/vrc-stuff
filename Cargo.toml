@@ -17,6 +17,7 @@ serde_path_to_error = "0.1"
 sha2 = "0.10"
 sys-locale = "0.3"
 transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "762cd9f9df42975a91a2690012fa12c3f34d2528", default-features = false, features = ["vulkan"] }
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 
 [lints.rust]
 unsafe_code = "forbid"

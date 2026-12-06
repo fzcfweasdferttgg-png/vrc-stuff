@@ -65,7 +65,7 @@ pub fn verify_file(
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut bytes = 0_u64;
-    let mut buffer = [0_u8; 1024 * 1024];
+    let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
         if cancelled.load(Ordering::Acquire) {
             return Err(VerifyError::Cancelled);
@@ -164,5 +164,24 @@ mod tests {
             verify_file(&path, &expected, &AtomicBool::new(true)),
             Err(VerifyError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn verification_does_not_consume_the_callers_stack() {
+        let directory = TestDirectory::new("small-stack");
+        let path = directory.path().join("model.gguf");
+        std::fs::write(&path, b"weights").unwrap();
+        let expected = ArtifactSpec {
+            bytes: 7,
+            sha256: format!("{:x}", Sha256::digest(b"weights")),
+        };
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                verify_file(&path, &expected, &AtomicBool::new(false)).unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

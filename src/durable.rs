@@ -32,7 +32,13 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
     result
 }
 
-fn rename_atomic(from: &Path, to: &Path) -> io::Result<()> {
+/// Atomically replace `to` with `from`, retrying bounded Windows sharing errors.
+///
+/// This is the promotion step for staged writes: the destination is left as
+/// either the previous complete file or the new complete file, never a partial
+/// one. Retries are bounded so a persistently locked destination fails instead
+/// of blocking forever.
+pub fn rename_atomic(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(not(windows))]
     {
         fs::rename(from, to)
