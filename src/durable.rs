@@ -4,8 +4,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
+use std::time::Duration;
 
 pub fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let path = &symlink_target(path)?;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -20,13 +23,66 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
             .open(&staging)?;
         file.write_all(contents)?;
         file.sync_all()?;
-        fs::rename(&staging, path)?;
+        rename_atomic(&staging, path)?;
         sync_directory(parent)
     })();
     if result.is_err() {
         let _ = fs::remove_file(staging);
     }
     result
+}
+
+fn rename_atomic(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const BACKOFFS_MS: [u64; 7] = [5, 10, 15, 20, 30, 40, 50];
+        let mut attempt = 0;
+        loop {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt < BACKOFFS_MS.len()
+                        && matches!(
+                            error.raw_os_error(),
+                            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                        ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(BACKOFFS_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+fn symlink_target(path: &Path) -> io::Result<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let mut path = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let link = fs::read_link(&path)?;
+                path = match path.parent() {
+                    Some(parent) => parent.join(link),
+                    None => link,
+                };
+            }
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(format!(
+        "more than {MAX_LINKS} symlinks lead to {}",
+        path.display()
+    )))
 }
 
 fn staging_path(path: &Path) -> PathBuf {

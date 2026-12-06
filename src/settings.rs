@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::de::{DeserializeOwned, IntoDeserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -13,9 +14,11 @@ use crate::locale::{DefaultTargets, UiLanguage};
 use crate::logging::LogMode;
 use crate::vad::PURIPULY_VAD_MODEL_ID;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default = "settings_schema_version")]
+    pub version: u32,
     pub audio: AudioSettings,
     pub transcription: TranscriptionSettings,
     pub vad: VadSettings,
@@ -23,6 +26,25 @@ pub struct Settings {
     pub overlay: OverlaySettings,
     pub logging: LoggingSettings,
     pub ui: UiSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: settings_schema_version(),
+            audio: AudioSettings::default(),
+            transcription: TranscriptionSettings::default(),
+            vad: VadSettings::default(),
+            translation: TranslationSettings::default(),
+            overlay: OverlaySettings::default(),
+            logging: LoggingSettings::default(),
+            ui: UiSettings::default(),
+        }
+    }
+}
+
+const fn settings_schema_version() -> u32 {
+    1
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -138,20 +160,19 @@ impl SettingsStore {
                 return Self::invalid(path, &format!("settings JSON is invalid: {error}"));
             }
         };
-        match serde_json::from_value(value) {
-            Ok(settings) => Self::new(path, settings, true, None),
-            Err(error) => {
-                let warning = format!("some settings are invalid; defaults are in memory: {error}");
-                match backup_invalid(path, &bytes) {
-                    Ok(_) => Self::new(path, Settings::default(), true, Some(warning)),
-                    Err(backup_error) => Self::new(
-                        path,
-                        Settings::default(),
-                        false,
-                        Some(format!("{warning}; backup failed: {backup_error}")),
-                    ),
-                }
-            }
+        let (settings, repaired) = decode_with_repair(value);
+        if !repaired {
+            return Self::new(path, settings, true, None);
+        }
+        let warning = "some settings were invalid; only those fields were reset".to_owned();
+        match backup_invalid(path, &bytes) {
+            Ok(_) => Self::new(path, settings, true, Some(warning)),
+            Err(backup_error) => Self::new(
+                path,
+                settings,
+                false,
+                Some(format!("{warning}; backup failed: {backup_error}")),
+            ),
         }
     }
 
@@ -210,11 +231,59 @@ impl SettingsStore {
     }
 }
 
+fn decode_with_repair<T>(value: Value) -> (T, bool)
+where
+    T: DeserializeOwned + Default,
+{
+    let mut candidate = value;
+    let mut repaired = false;
+    for _ in 0..64 {
+        let deserializer = candidate.clone().into_deserializer();
+        let decoded: Result<T, _> = serde_path_to_error::deserialize(deserializer);
+        match decoded {
+            Ok(settings) => return (settings, repaired),
+            Err(error) => {
+                let path = error.path().to_string();
+                if !remove_invalid_path(&mut candidate, &path) {
+                    return (T::default(), true);
+                }
+                repaired = true;
+            }
+        }
+    }
+    (T::default(), true)
+}
+
+fn remove_invalid_path(value: &mut Value, path: &str) -> bool {
+    let parts: Vec<&str> = path.split('.').collect();
+    let Some((last, parents)) = parts.split_last() else {
+        return false;
+    };
+    let mut current = value;
+    for part in parents {
+        let Some(next) = current.get_mut(part) else {
+            return false;
+        };
+        current = next;
+    }
+    current
+        .as_object_mut()
+        .and_then(|object| object.remove(*last))
+        .is_some()
+}
+
 fn backup_invalid(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let digest = format!("{:x}", Sha256::digest(bytes));
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let backup = path.with_file_name(format!("{name}.unreadable-{digest}"));
     if backup.exists() {
+        let existing = fs::read(backup)?;
+        if existing != bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the existing settings recovery backup does not match the original bytes",
+            ));
+        }
         return Ok(());
     }
     atomic_write(&backup, bytes)
@@ -269,6 +338,8 @@ mod tests {
         assert!(store.warning().is_none());
         store.save().unwrap();
         assert_eq!(SettingsStore::load(&path).settings(), &Settings::default());
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], 1);
     }
 
     #[test]
@@ -285,11 +356,31 @@ mod tests {
     fn an_invalid_typed_setting_is_backed_up_before_a_save() {
         let directory = TestDirectory::new("typed");
         let path = directory.path().join("settings.json");
-        fs::write(&path, br#"{"overlay":{"enabled":"yes"}}"#).unwrap();
+        fs::write(
+            &path,
+            br#"{"audio":{"device":"USB Mic"},"overlay":{"enabled":"yes"}}"#,
+        )
+        .unwrap();
         let store = SettingsStore::load(&path);
         assert!(store.warning().is_some());
+        assert_eq!(store.settings().audio.device.as_deref(), Some("USB Mic"));
         store.save().unwrap();
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_mismatched_existing_backup_blocks_overwriting_the_original() {
+        let directory = TestDirectory::new("backup-mismatch");
+        let path = directory.path().join("settings.json");
+        let original = br#"{"overlay":{"enabled":"yes"}}"#;
+        fs::write(&path, original).unwrap();
+        let _ = SettingsStore::load(&path);
+        let digest = format!("{:x}", Sha256::digest(original));
+        let backup = path.with_file_name(format!("settings.json.unreadable-{digest}"));
+        fs::write(backup, b"wrong backup").unwrap();
+        let store = SettingsStore::load(&path);
+        assert!(store.save().is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[test]

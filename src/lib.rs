@@ -7,5 +7,6 @@ pub mod logging;
 pub mod paths;
 pub mod prompt;
 pub mod runtime;
+pub mod secret;
 pub mod settings;
 pub mod vad;
