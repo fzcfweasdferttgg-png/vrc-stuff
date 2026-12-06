@@ -451,13 +451,19 @@ impl<E: FrameEngine> VadGating<E> {
         }
         self.carry.extend_from_slice(samples);
         let mut events = Vec::new();
-        while self.carry.len() >= self.frame_samples {
-            let frame: Vec<f32> = self.carry.drain(..self.frame_samples).collect();
+        let mut offset = 0;
+        while self.carry.len().saturating_sub(offset) >= self.frame_samples {
+            let frame = self.carry[offset..offset + self.frame_samples].to_vec();
             match self.process_frame(&frame) {
                 Ok(mut produced) => events.append(&mut produced),
-                Err(error) => return Err(self.fail(error, events)),
+                Err(error) => {
+                    self.carry.drain(..offset);
+                    return Err(self.fail(error, events));
+                }
             }
+            offset += self.frame_samples;
         }
+        self.carry.drain(..offset);
         Ok(events)
     }
 
