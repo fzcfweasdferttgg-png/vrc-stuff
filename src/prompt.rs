@@ -31,11 +31,11 @@ pub enum PeerRequestKind {
 
 pub struct PromptSet {
     generic: String,
-    luna: Option<String>,
+    luna: String,
     target_rules: BTreeMap<String, String>,
     examples: BTreeMap<String, String>,
-    peer_provisional: Option<String>,
-    peer_continuation: Option<String>,
+    peer_provisional: String,
+    peer_continuation: String,
     uses_custom_resources: bool,
 }
 
@@ -43,15 +43,12 @@ impl PromptSet {
     pub fn load(directory: &Path) -> io::Result<Self> {
         let luna_path = directory.join("translation_prompt_luna.md");
         Ok(Self {
-            generic: read_trimmed(&directory.join("translation_prompt.md"))?,
-            luna: luna_path
-                .is_file()
-                .then(|| read_trimmed(&luna_path))
-                .transpose()?,
+            generic: read_required(&directory.join("translation_prompt.md"))?,
+            luna: read_required(&luna_path)?,
             target_rules: read_markdown_files(&directory.join("prompt-rules/target-language"))?,
             examples: read_markdown_files(&directory.join("prompt-examples/language-pair"))?,
-            peer_provisional: read_optional(&directory.join("peer_provisional_instruction.md"))?,
-            peer_continuation: read_optional(&directory.join("peer_continuation_instruction.md"))?,
+            peer_provisional: read_required(&directory.join("peer_provisional_instruction.md"))?,
+            peer_continuation: read_required(&directory.join("peer_continuation_instruction.md"))?,
             uses_custom_resources: false,
         })
     }
@@ -63,7 +60,7 @@ impl PromptSet {
         channel: InputChannel,
         source_specified: bool,
         model: Option<&str>,
-    ) -> String {
+    ) -> io::Result<String> {
         self.render_kind(
             source_name,
             target_name,
@@ -82,12 +79,13 @@ impl PromptSet {
         source_specified: bool,
         peer_kind: PeerRequestKind,
         model: Option<&str>,
-    ) -> String {
-        let template = if matches!(model, Some("gpt-6-luna" | "openai/gpt-6-luna")) {
-            self.luna.as_deref().unwrap_or(&self.generic)
-        } else {
-            &self.generic
-        };
+    ) -> io::Result<String> {
+        let template =
+            if model.is_some_and(|model| model == "gpt-6-luna" || model.ends_with("/gpt-6-luna")) {
+                &self.luna
+            } else {
+                &self.generic
+            };
         let is_peer = channel == InputChannel::Peer;
         let is_preview = is_peer && peer_kind == PeerRequestKind::Preview;
         let is_continuation = is_peer && peer_kind == PeerRequestKind::Continuation;
@@ -119,6 +117,22 @@ impl PromptSet {
             rendered = rendered.replace(key, value);
         }
         rendered = rendered.replace(
+            "${sourceName}",
+            if source_specified {
+                source_name
+            } else {
+                "<input>"
+            },
+        );
+        let source_text_ref = if source_specified {
+            format!("the {source_name} text")
+        } else {
+            "<input>".into()
+        };
+        rendered = rendered.replace("${sourceTextRef}", &source_text_ref);
+        rendered = rendered.replace("${targetLanguageRules}", rules);
+        rendered = rendered.replace("${translationExamples}", &examples);
+        rendered = rendered.replace(
             "${targetLanguageRulesSection}",
             &optional_section("### Target language Rules", rules),
         );
@@ -134,7 +148,7 @@ impl PromptSet {
         rendered = rendered.replace(
             "${peerProvisionalSection}",
             if is_preview {
-                self.peer_provisional.as_deref().unwrap_or("")
+                self.peer_provisional.as_str()
             } else {
                 ""
             },
@@ -142,12 +156,20 @@ impl PromptSet {
         rendered = rendered.replace(
             "${peerContinuationSection}",
             if is_continuation {
-                self.peer_continuation.as_deref().unwrap_or("")
+                self.peer_continuation.as_str()
             } else {
                 ""
             },
         );
-        collapse_blank_lines(rendered)
+        let rendered = collapse_blank_lines(rendered);
+        if rendered.contains("${") {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "translation prompt contains unresolved placeholders",
+            ))
+        } else {
+            Ok(rendered)
+        }
     }
 
     fn select_examples(&self, source_name: &str, target_name: &str) -> &str {
@@ -182,8 +204,16 @@ fn read_trimmed(path: &Path) -> io::Result<String> {
     Ok(fs::read_to_string(path)?.trim().to_owned())
 }
 
-fn read_optional(path: &Path) -> io::Result<Option<String>> {
-    path.is_file().then(|| read_trimmed(path)).transpose()
+fn read_required(path: &Path) -> io::Result<String> {
+    let text = read_trimmed(path)?;
+    if text.is_empty() {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("required prompt resource is empty: {}", path.display()),
+        ))
+    } else {
+        Ok(text)
+    }
 }
 
 fn read_markdown_files(directory: &Path) -> io::Result<BTreeMap<String, String>> {
@@ -193,7 +223,7 @@ fn read_markdown_files(directory: &Path) -> io::Result<BTreeMap<String, String>>
     }
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|extension| extension == "md") {
+        if path.is_file() && path.extension().is_some_and(|extension| extension == "md") {
             let name = path
                 .file_stem()
                 .unwrap_or_default()
@@ -340,8 +370,12 @@ mod tests {
     #[test]
     fn current_puripuly_templates_render_without_placeholders() {
         let prompts = prompts();
-        let generic = prompts.render("Korean", "English", InputChannel::SelfUser, true, None);
-        let other = prompts.render("English", "Japanese", InputChannel::Peer, true, None);
+        let generic = prompts
+            .render("Korean", "English", InputChannel::SelfUser, true, None)
+            .unwrap();
+        let other = prompts
+            .render("English", "Japanese", InputChannel::Peer, true, None)
+            .unwrap();
         assert!(generic.starts_with("# Role: VRChat Social Interpreter"));
         assert!(generic.contains("Target: English"));
         assert!(generic.contains("Channel: self"));
@@ -356,42 +390,61 @@ mod tests {
     #[test]
     fn luna_and_unspecified_source_follow_puripuly_selection() {
         let prompts = prompts();
-        let luna = prompts.render(
-            "English",
-            "French",
-            InputChannel::Peer,
-            true,
-            Some("gpt-6-luna"),
-        );
+        let luna = prompts
+            .render(
+                "English",
+                "French",
+                InputChannel::Peer,
+                true,
+                Some("gpt-6-luna"),
+            )
+            .unwrap();
         assert!(luna.starts_with("# Role: VRChat Social Interpreter"));
         assert!(luna.contains("Target: French"));
-        let unspecified = prompts.render("English", "French", InputChannel::Peer, false, None);
+        let unspecified = prompts
+            .render("English", "French", InputChannel::Peer, false, None)
+            .unwrap();
         assert!(unspecified.contains("Source: Unspecified"));
         assert!(!unspecified.contains("## Examples"));
     }
 
     #[test]
+    fn unresolved_custom_placeholders_are_rejected() {
+        let mut prompts = prompts();
+        prompts.generic = "Translate ${sourceTextRef}: ${unknown}".into();
+        assert!(
+            prompts
+                .render("English", "French", InputChannel::Peer, true, None)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn peer_preview_and_continuation_use_upstream_api_sections() {
         let prompts = prompts();
-        let preview = prompts.render_kind(
-            "English",
-            "Japanese",
-            InputChannel::Peer,
-            true,
-            PeerRequestKind::Preview,
-            None,
-        );
+        let preview = prompts
+            .render_kind(
+                "English",
+                "Japanese",
+                InputChannel::Peer,
+                true,
+                PeerRequestKind::Preview,
+                None,
+            )
+            .unwrap();
         assert!(preview.contains("## Peer Provisional"));
         assert!(!preview.contains("## Complete-Turn Omissions"));
         assert!(!preview.contains("${"));
-        let continuation = prompts.render_kind(
-            "English",
-            "Japanese",
-            InputChannel::Peer,
-            true,
-            PeerRequestKind::Continuation,
-            None,
-        );
+        let continuation = prompts
+            .render_kind(
+                "English",
+                "Japanese",
+                InputChannel::Peer,
+                true,
+                PeerRequestKind::Continuation,
+                None,
+            )
+            .unwrap();
         assert!(continuation.contains("## Peer Continuation"));
         assert!(!continuation.contains("${"));
     }

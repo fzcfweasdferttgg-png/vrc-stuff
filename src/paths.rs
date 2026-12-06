@@ -1,13 +1,15 @@
 //! Portable-first path policy. Compiled runs never require per-machine storage.
 
 use std::io;
-#[cfg(test)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPaths {
     pub portable_root: PathBuf,
+    pub installation_root: PathBuf,
+    pub prompts_dir: PathBuf,
+    pub native_dir: PathBuf,
+    pub overlay_dir: PathBuf,
     pub settings_file: PathBuf,
     pub secrets_file: PathBuf,
     pub models_dir: PathBuf,
@@ -30,9 +32,17 @@ impl AppPaths {
     }
 
     pub fn under_root(root: PathBuf) -> Self {
+        let installation_root = root
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| root.clone(), Path::to_path_buf);
         let user = root.join("data_user");
         Self {
             portable_root: root.clone(),
+            prompts_dir: installation_root.join("assets").join("prompts"),
+            native_dir: installation_root.join("native"),
+            overlay_dir: installation_root.join("overlay"),
+            installation_root,
             settings_file: user.join("settings.json"),
             secrets_file: user.join("secrets.json"),
             models_dir: root.join("models"),
@@ -59,5 +69,9 @@ mod tests {
         );
         assert_eq!(paths.models_dir, Path::new("P:/app/var/models"));
         assert_eq!(paths.logs_dir, Path::new("P:/app/var/logs"));
+        assert_eq!(paths.installation_root, Path::new("P:/app"));
+        assert_eq!(paths.prompts_dir, Path::new("P:/app/assets/prompts"));
+        assert_eq!(paths.native_dir, Path::new("P:/app/native"));
+        assert_eq!(paths.overlay_dir, Path::new("P:/app/overlay"));
     }
 }
