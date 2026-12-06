@@ -21,10 +21,35 @@ pub fn runtime_sharing(self_model: &ModelKey, peer_model: &ModelKey) -> RuntimeS
     }
 }
 
+/// Which speech source captured an [`AudioChunk`]. Each source keeps its own
+/// capture clock; microphone and peer sample counters are never merged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AudioSource {
+    /// The user's own microphone.
+    #[serde(rename = "self")]
+    SelfSource,
+    /// Desktop/process audio from other VRChat participants.
+    #[serde(rename = "peer")]
+    Peer,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AudioChunk {
-    pub samples: Vec<f32>,
+    /// Which source captured these samples.
+    pub source: AudioSource,
+    /// Capture run of the source. A restart begins a new epoch so queued
+    /// audio from a previous run is recognizable and never merged.
+    pub capture_epoch: u64,
+    /// Index of this chunk's first sample in the source's own sample stream
+    /// for this epoch. The counter advances by captured samples even when a
+    /// chunk is dropped, so a jump between delivered chunks marks lost audio.
+    pub first_sample: u64,
+    /// Sample rate of `samples` in Hz.
     pub sample_rate: u32,
+    /// Audio before this chunk was lost or the stream glitched. Stateful
+    /// consumers (resampler, VAD) must reset before using these samples.
+    pub discontinuity: bool,
+    pub samples: Vec<f32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -42,6 +67,8 @@ pub struct Translation {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used)]
+
     use super::*;
 
     fn key(artifact: &str, device: &str) -> ModelKey {
@@ -66,5 +93,25 @@ mod tests {
             runtime_sharing(&key("whisper", "gpu-a"), &key("parakeet", "gpu-a")),
             RuntimeSharing::Independent
         );
+    }
+
+    #[test]
+    fn audio_chunk_carries_source_epoch_counter_and_discontinuity() {
+        let chunk = AudioChunk {
+            source: AudioSource::SelfSource,
+            capture_epoch: 7,
+            first_sample: 1_600,
+            sample_rate: 48_000,
+            discontinuity: true,
+            samples: vec![0.0, 0.5],
+        };
+        let json = serde_json::to_value(&chunk).expect("chunk serializes");
+        assert_eq!(json["source"], "self");
+        assert_eq!(json["capture_epoch"], 7);
+        assert_eq!(json["first_sample"], 1_600);
+        assert_eq!(json["sample_rate"], 48_000);
+        assert_eq!(json["discontinuity"], true);
+        let peer = serde_json::to_value(AudioSource::Peer).expect("source serializes");
+        assert_eq!(peer, "peer");
     }
 }

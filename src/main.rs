@@ -5,6 +5,7 @@ use hex_vrc::model_catalog::{ModelDefinition, prepare};
 use hex_vrc::model_download::ModelProvider;
 use hex_vrc::paths::AppPaths;
 use hex_vrc::resample::resample;
+use hex_vrc::self_pipeline::{default_vad_path, load as load_pipeline};
 use hex_vrc::transcribe::{BackendSelection, GgufModel};
 use hex_vrc::wav::decode_mono_path;
 use transcribe_cpp::CancelToken;
@@ -23,6 +24,7 @@ enum Command {
         input: PathBuf,
         language: String,
         backend: BackendSelection,
+        use_vad: bool,
     },
 }
 
@@ -92,6 +94,7 @@ fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
     let mut input = None;
     let mut language = None;
     let mut backend = "cpu";
+    let mut use_vad = false;
     let mut device = None;
     let mut index = 0;
     while index < arguments.len() {
@@ -111,6 +114,10 @@ fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
             "--device" => {
                 device = Some(required_value(arguments, index, "--device")?.to_owned());
                 index += 2;
+            }
+            "--vad" => {
+                use_vad = true;
+                index += 1;
             }
             value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
             value => {
@@ -133,6 +140,7 @@ fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
         input: input.ok_or("one WAV input is required")?,
         language: language.ok_or("--language is required")?,
         backend,
+        use_vad,
     })
 }
 
@@ -208,28 +216,62 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             input,
             language,
             backend,
+            use_vad,
         } => {
             let decoded = decode_mono_path(&input)?;
             let source_rate = decoded.sample_rate;
             let samples = resample(&decoded.samples, source_rate)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-            let mut model = GgufModel::load(&model, backend)?;
-            let report = model.transcribe(&samples, &language, &CancelToken::new())?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "schema": "hex-vrc-transcript-v1",
-                    "text": report.text,
-                    "detectedLanguage": report.detected_language,
-                    "requestedLanguage": language,
-                    "sourceSampleRate": source_rate,
-                    "normalizedSampleRate": 16_000,
-                    "audioSeconds": report.audio_seconds,
-                    "decodeSeconds": report.decode_seconds,
-                    "realTimeFactor": report.real_time_factor,
-                    "device": model.model_description()
-                })
-            );
+            if use_vad {
+                let paths = AppPaths::discover()?;
+                let vad_path = default_vad_path(&paths.models_dir);
+                let mut pipeline =
+                    load_pipeline(&vad_path, &model, backend, true, language.clone())?;
+                let mut completed = pipeline.push_samples(&samples)?;
+                completed.extend(pipeline.flush()?);
+                let utterances: Vec<_> = completed
+                    .into_iter()
+                    .map(|utterance| {
+                        let report = utterance.report;
+                        serde_json::json!({
+                            "id": utterance.utterance_id,
+                            "text": report.text,
+                            "detectedLanguage": report.detected_language,
+                            "requestedLanguage": language,
+                            "audioSeconds": report.audio_seconds,
+                            "decodeSeconds": report.decode_seconds,
+                            "realTimeFactor": report.real_time_factor,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema": "hex-vrc-self-pipeline-v1",
+                        "sourceSampleRate": source_rate,
+                        "normalizedSampleRate": 16_000,
+                        "utterances": utterances
+                    })
+                );
+            } else {
+                let mut model = GgufModel::load(&model, backend)?;
+                let report = model.transcribe(&samples, &language, &CancelToken::new())?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema": "hex-vrc-transcript-v1",
+                        "text": report.text,
+                        "detectedLanguage": report.detected_language,
+                        "requestedLanguage": language,
+                        "sourceSampleRate": source_rate,
+                        "normalizedSampleRate": 16_000,
+                        "audioSeconds": report.audio_seconds,
+                        "decodeSeconds": report.decode_seconds,
+                        "realTimeFactor": report.real_time_factor,
+                        "device": model.model_description()
+                    })
+                );
+            }
         }
     }
     Ok(())
@@ -237,7 +279,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_usage() {
     println!(
-        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] <wav>",
+        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] <wav>",
         env!("CARGO_PKG_VERSION")
     );
 }

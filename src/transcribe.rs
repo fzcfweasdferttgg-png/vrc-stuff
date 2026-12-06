@@ -34,51 +34,11 @@ pub struct GgufModel {
 
 impl GgufModel {
     pub fn load(path: &Path, selection: BackendSelection) -> Result<Self, String> {
-        ensure_backends()?;
-        if !path.is_file() {
-            return Err(format!("GGUF model is unavailable: {}", path.display()));
-        }
-        let backend = match selection {
-            BackendSelection::Cpu => Backend::Cpu,
-            BackendSelection::Vulkan { .. } => Backend::Vulkan,
-        };
-        let device = match &selection {
-            BackendSelection::Cpu => None,
-            BackendSelection::Vulkan {
-                device_id: Some(device_id),
-            } => Some(
-                devices()
-                    .into_iter()
-                    .find(|device| {
-                        device.kind.eq_ignore_ascii_case("vulkan")
-                            && device.device_id.as_deref() == Some(device_id.as_str())
-                    })
-                    .ok_or_else(|| format!("selected Vulkan device is unavailable: {device_id}"))?,
-            ),
-            BackendSelection::Vulkan { device_id: None } => None,
-        };
-        let model = Model::load_with(
-            path,
-            &ModelOptions {
-                backend,
-                device,
-                ..ModelOptions::default()
-            },
-        )
-        .map_err(|error| format!("could not load GGUF model: {error}"))?;
-        match selection {
-            BackendSelection::Cpu if !model.backend().eq_ignore_ascii_case("cpu") => {
-                return Err("strict CPU model loading selected another backend".into());
-            }
-            BackendSelection::Vulkan { .. }
-                if !model.backend().to_ascii_lowercase().starts_with("vulkan") =>
-            {
-                return Err("strict Vulkan model loading selected another backend".into());
-            }
-            BackendSelection::Vulkan { .. } if !model.supports(Feature::Cancellation) => {
-                return Err("Vulkan ASR requires native cancellation support".into());
-            }
-            _ => {}
+        let model = load_gguf_model(path, &selection)?;
+        if matches!(selection, BackendSelection::Vulkan { .. })
+            && !model.supports(Feature::Cancellation)
+        {
+            return Err("Vulkan ASR requires native cancellation support".into());
         }
         let session = model
             .session()
@@ -132,6 +92,56 @@ impl GgufModel {
             real_time_factor: decode_seconds / audio_seconds,
         })
     }
+}
+
+/// Load a GGUF model on the selected backend with the strict CPU/Vulkan
+/// contract shared by ASR and VAD. Role-specific checks (ASR cancellation
+/// support, VAD role info) stay with the caller.
+pub(crate) fn load_gguf_model(path: &Path, selection: &BackendSelection) -> Result<Model, String> {
+    ensure_backends()?;
+    if !path.is_file() {
+        return Err(format!("GGUF model is unavailable: {}", path.display()));
+    }
+    let backend = match selection {
+        BackendSelection::Cpu => Backend::Cpu,
+        BackendSelection::Vulkan { .. } => Backend::Vulkan,
+    };
+    let device = match selection {
+        BackendSelection::Cpu => None,
+        BackendSelection::Vulkan {
+            device_id: Some(device_id),
+        } => Some(
+            devices()
+                .into_iter()
+                .find(|device| {
+                    device.kind.eq_ignore_ascii_case("vulkan")
+                        && device.device_id.as_deref() == Some(device_id.as_str())
+                })
+                .ok_or_else(|| format!("selected Vulkan device is unavailable: {device_id}"))?,
+        ),
+        BackendSelection::Vulkan { device_id: None } => None,
+    };
+    let model = Model::load_with(
+        path,
+        &ModelOptions {
+            backend,
+            device,
+            ..ModelOptions::default()
+        },
+    )
+    .map_err(|error| format!("could not load GGUF model: {error}"))?;
+    match selection {
+        BackendSelection::Cpu if !model.backend().eq_ignore_ascii_case("cpu") => {
+            return Err("strict CPU model loading selected another backend".into());
+        }
+        BackendSelection::Vulkan { .. }
+            if !model.backend().to_ascii_lowercase().starts_with("vulkan") =>
+        {
+            return Err("strict Vulkan model loading selected another backend".into());
+        }
+        _ => {}
+    }
+    Ok(model)
 }
 
 fn ensure_backends() -> Result<(), String> {
