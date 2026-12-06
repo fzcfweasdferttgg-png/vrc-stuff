@@ -383,6 +383,14 @@ fn error_codes_are_stable_keys() {
         "target_watch_failed"
     );
     assert_eq!(
+        CaptureError::IdentityMismatch {
+            expected: 1,
+            actual: Some(2)
+        }
+        .code(),
+        "identity_mismatch"
+    );
+    assert_eq!(
         CaptureError::Read("x".to_string()).code(),
         "capture_read_failed"
     );

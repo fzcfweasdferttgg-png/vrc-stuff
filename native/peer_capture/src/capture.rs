@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, E_POINTER, HANDLE, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, E_POINTER, FILETIME, HANDLE, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
@@ -34,7 +34,8 @@ use windows::Win32::System::Com::{
     IAgileObject_Impl,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    WaitForSingleObject,
 };
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{HRESULT, IUnknown, Interface, Ref, implement};
@@ -139,6 +140,18 @@ impl ProcessHandle {
         })?;
         Ok(Self(handle))
     }
+
+    /// Creation time of the watched process, queried on this exact handle so
+    /// the identity check and the exit watch cover the same process instance.
+    fn create_time(&self) -> Option<u64> {
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe { GetProcessTimes(self.0, &mut created, &mut exited, &mut kernel, &mut user) }
+            .ok()?;
+        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
 }
 
 impl Drop for ProcessHandle {
@@ -149,43 +162,83 @@ impl Drop for ProcessHandle {
     }
 }
 
+/// Owned activated interface pointer that may cross threads (`IUnknown` is
+/// not `Send`). Dropping it releases the reference, so a completion that
+/// arrives after the waiter gave up cannot leak the interface.
+struct ActivatedInterface(usize);
+
+impl ActivatedInterface {
+    fn from_iunknown(unknown: IUnknown) -> Self {
+        Self(unknown.into_raw() as usize)
+    }
+
+    fn into_iunknown(self) -> IUnknown {
+        let raw = self.0;
+        std::mem::forget(self);
+        unsafe { IUnknown::from_raw(raw as *mut core::ffi::c_void) }
+    }
+}
+
+impl Drop for ActivatedInterface {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            drop(unsafe { IUnknown::from_raw(self.0 as *mut core::ffi::c_void) });
+        }
+    }
+}
+
 /// Shared slot between the activation callback and the waiting thread.
 ///
-/// The activated interface crosses threads as a raw pointer (`IUnknown` is not
-/// `Send`); ownership moves through `into_raw`/`from_raw` exactly once.
-#[derive(Default)]
-struct ActivationState {
-    result: Mutex<Option<Result<usize, HRESULT>>>,
+/// One mutex guards the result and the abandoned flag together, so a callback
+/// that completes after the waiter timed out observes `abandoned` and drops
+/// the payload instead of leaking it; a duplicate completion drops the second
+/// payload instead of overwriting (and leaking) the first.
+struct ActivationState<T> {
+    slot: Mutex<ActivationSlot<T>>,
     ready: Condvar,
 }
 
-impl ActivationState {
-    fn complete(&self, result: Result<IUnknown, HRESULT>) {
-        let raw = result.map(|unknown| unknown.into_raw() as usize);
-        let mut slot = self
-            .result
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        *slot = Some(raw);
+struct ActivationSlot<T> {
+    result: Option<Result<T, HRESULT>>,
+    abandoned: bool,
+}
+
+impl<T> Default for ActivationState<T> {
+    fn default() -> Self {
+        Self {
+            slot: Mutex::new(ActivationSlot {
+                result: None,
+                abandoned: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+impl<T> ActivationState<T> {
+    fn complete(&self, result: Result<T, HRESULT>) {
+        let mut slot = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+        if slot.abandoned || slot.result.is_some() {
+            drop(result);
+            return;
+        }
+        slot.result = Some(result);
+        drop(slot);
         self.ready.notify_all();
     }
 
-    fn wait(&self, timeout: Duration) -> Result<IUnknown, CaptureError> {
+    fn wait(&self, timeout: Duration) -> Result<T, CaptureError> {
         let deadline = Instant::now() + timeout;
-        let mut slot = self
-            .result
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut slot = self.slot.lock().unwrap_or_else(|error| error.into_inner());
         loop {
-            if let Some(result) = slot.take() {
-                return result
-                    .map(|raw| unsafe { IUnknown::from_raw(raw as *mut core::ffi::c_void) })
-                    .map_err(|hr| {
-                        CaptureError::Activation(format!("activation completed with {hr:?}"))
-                    });
+            if let Some(result) = slot.result.take() {
+                return result.map_err(|hr| {
+                    CaptureError::Activation(format!("activation completed with {hr:?}"))
+                });
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                slot.abandoned = true;
                 return Err(CaptureError::Activation("activation timed out".to_string()));
             }
             let (guard, _) = self
@@ -199,7 +252,7 @@ impl ActivationState {
 
 #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
 struct ActivationHandler {
-    state: Arc<ActivationState>,
+    state: Arc<ActivationState<ActivatedInterface>>,
 }
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
@@ -207,18 +260,22 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
         &self,
         activateoperation: Ref<IActivateAudioInterfaceAsyncOperation>,
     ) -> windows::core::Result<()> {
-        let operation = activateoperation.ok()?;
-        let mut activate_result = HRESULT::default();
-        let mut activated: Option<IUnknown> = None;
-        unsafe {
-            operation.GetActivateResult(&mut activate_result, &mut activated)?;
-        }
-        let result = if activate_result.is_ok() {
-            activated.ok_or(E_POINTER)
-        } else {
-            Err(activate_result)
+        // Every path completes the state exactly once: a callback that bailed
+        // out early would leave the waiter hanging until the timeout.
+        let result: Result<IUnknown, HRESULT> = match activateoperation.ok() {
+            Err(error) => Err(error.code()),
+            Ok(operation) => {
+                let mut activate_result = HRESULT::default();
+                let mut activated: Option<IUnknown> = None;
+                match unsafe { operation.GetActivateResult(&mut activate_result, &mut activated) } {
+                    Err(error) => Err(error.code()),
+                    Ok(()) if activate_result.is_ok() => activated.ok_or(E_POINTER),
+                    Ok(()) => Err(activate_result),
+                }
+            }
         };
-        self.state.complete(result);
+        self.state
+            .complete(result.map(ActivatedInterface::from_iunknown));
         Ok(())
     }
 }
@@ -228,7 +285,7 @@ impl IAgileObject_Impl for ActivationHandler_Impl {}
 /// Activate a process-specific loopback `IAudioClient` for `pid`, including
 /// its process tree.
 fn activate_process_client(pid: u32) -> Result<IAudioClient, CaptureError> {
-    let state = Arc::new(ActivationState::default());
+    let state = Arc::new(ActivationState::<ActivatedInterface>::default());
     let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler {
         state: Arc::clone(&state),
     }
@@ -270,7 +327,7 @@ fn activate_process_client(pid: u32) -> Result<IAudioClient, CaptureError> {
     }
     .map_err(|error| CaptureError::Activation(format!("ActivateAudioInterfaceAsync: {error}")))?;
 
-    let activated = state.wait(ACTIVATION_TIMEOUT)?;
+    let activated = state.wait(ACTIVATION_TIMEOUT)?.into_iunknown();
     activated.cast::<IAudioClient>().map_err(|error| {
         CaptureError::Activation(format!("activated object is not an IAudioClient: {error}"))
     })
@@ -368,11 +425,23 @@ pub struct WasapiProcessCapture {
 }
 
 impl WasapiProcessCapture {
-    /// Activate and initialize process-specific capture for `pid`.
-    pub fn activate(pid: u32) -> Result<Self, CaptureError> {
+    /// Activate and initialize process-specific capture for `pid`, requiring
+    /// the target to be the exact process instance created at
+    /// `expected_create_time` (raw FILETIME ticks).
+    pub fn activate(pid: u32, expected_create_time: u64) -> Result<Self, CaptureError> {
         ensure_process_loopback_supported()?;
-        let com = ComGuard::new()?;
         let process = ProcessHandle::open_for_watch(pid)?;
+        // Verify identity on the exact handle that will be watched, closing
+        // the race between the snapshot-based check and activation (the PID
+        // could be reused in between).
+        let actual = process.create_time();
+        if actual != Some(expected_create_time) {
+            return Err(CaptureError::IdentityMismatch {
+                expected: expected_create_time,
+                actual,
+            });
+        }
+        let com = ComGuard::new()?;
         let audio_client = activate_process_client(pid)?;
         let format = initialize_client(&audio_client)?;
         let capture_client =
@@ -473,7 +542,10 @@ impl Drop for WasapiProcessCapture {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn os_build_is_reported_on_this_system() {
@@ -486,5 +558,95 @@ mod tests {
     #[test]
     fn this_development_machine_meets_the_minimum_build() {
         assert!(ensure_process_loopback_supported().is_ok());
+    }
+
+    /// Payload that counts its own drops, so leak-free abandonment is
+    /// observable without COM objects.
+    #[derive(Debug)]
+    struct DropTracker(Arc<AtomicUsize>);
+
+    impl DropTracker {
+        fn new(drops: &Arc<AtomicUsize>) -> Self {
+            Self(Arc::clone(drops))
+        }
+    }
+
+    impl Drop for DropTracker {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn completed_value_is_returned_by_wait() {
+        let state = ActivationState::<u32>::default();
+        state.complete(Ok(42));
+        assert_eq!(state.wait(Duration::from_millis(50)).unwrap(), 42);
+    }
+
+    #[test]
+    fn error_result_passes_through_wait() {
+        let state = ActivationState::<u32>::default();
+        state.complete(Err(E_POINTER));
+        let error = state.wait(Duration::from_millis(50)).unwrap_err();
+        assert!(matches!(error, CaptureError::Activation(_)));
+    }
+
+    #[test]
+    fn wait_blocks_until_a_late_completion() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(ActivationState::<DropTracker>::default());
+        let completer = {
+            let state = Arc::clone(&state);
+            let drops = Arc::clone(&drops);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                state.complete(Ok(DropTracker::new(&drops)));
+            })
+        };
+        let value = state.wait(Duration::from_secs(5)).unwrap();
+        completer.join().unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(value);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn timeout_abandons_and_a_late_success_is_dropped_not_leaked() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let state = ActivationState::<DropTracker>::default();
+        let error = state.wait(Duration::from_millis(20)).unwrap_err();
+        assert!(matches!(error, CaptureError::Activation(_)));
+        // The callback arrives after the waiter gave up: the payload must be
+        // dropped (releasing the interface), never stored and leaked.
+        state.complete(Ok(DropTracker::new(&drops)));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_duplicate_completion_drops_the_second_payload() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let state = ActivationState::<DropTracker>::default();
+        state.complete(Ok(DropTracker::new(&drops)));
+        state.complete(Ok(DropTracker::new(&drops)));
+        // The second payload is dropped instead of overwriting (leaking) the
+        // first; the first is still delivered.
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        let value = state.wait(Duration::from_millis(50)).unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        drop(value);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn completion_after_abandon_does_not_wake_a_future_wait() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let state = ActivationState::<DropTracker>::default();
+        let _ = state.wait(Duration::from_millis(10)).unwrap_err();
+        state.complete(Ok(DropTracker::new(&drops)));
+        // A second wait must not observe the abandoned completion.
+        let error = state.wait(Duration::from_millis(10)).unwrap_err();
+        assert!(matches!(error, CaptureError::Activation(_)));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

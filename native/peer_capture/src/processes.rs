@@ -87,17 +87,10 @@ impl std::error::Error for IdentityMismatch {}
 
 /// Verify that a live process is the instance the parent resolved earlier.
 ///
-/// `expected` is the optional `--create-time` argument (raw FILETIME ticks, as
-/// previously reported by `list-processes`); when absent, any live process
-/// with the PID is accepted. Comparison is exact integer equality, so a reused
-/// PID always mismatches.
-pub fn verify_create_time(
-    expected: Option<u64>,
-    actual: Option<u64>,
-) -> Result<(), IdentityMismatch> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
+/// `expected` is the mandatory `--create-time` argument (raw FILETIME ticks,
+/// as previously reported by `list-processes`). Comparison is exact integer
+/// equality, so a reused PID always mismatches.
+pub fn verify_create_time(expected: u64, actual: Option<u64>) -> Result<(), IdentityMismatch> {
     match actual {
         None => Err(IdentityMismatch::UnknownCreateTime),
         Some(actual) if actual == expected => Ok(()),
@@ -114,7 +107,7 @@ mod windows_impl {
     use std::iter::once;
     use std::slice;
 
-    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HANDLE};
     use windows::Win32::Security::{
         GetLengthSid, GetTokenInformation, SID_AND_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
@@ -197,20 +190,30 @@ mod windows_impl {
             ..Default::default()
         };
         let mut records = Vec::new();
-        if unsafe { Process32FirstW(snapshot.0, &mut entry) }.is_ok() {
-            loop {
-                records.push(record_for(
-                    &entry,
-                    current_user_sid.as_deref(),
-                    &prefixes,
-                    &mut path_buffer,
-                ));
-                if unsafe { Process32NextW(snapshot.0, &mut entry) }.is_err() {
-                    break;
+        unsafe { Process32FirstW(snapshot.0, &mut entry) }
+            .map_err(|error| ProcessSnapshotError(format!("Process32FirstW: {error}")))?;
+        loop {
+            records.push(record_for(
+                &entry,
+                current_user_sid.as_deref(),
+                &prefixes,
+                &mut path_buffer,
+            ));
+            match unsafe { Process32NextW(snapshot.0, &mut entry) } {
+                Ok(()) => {}
+                Err(error) if is_no_more_files(error.code()) => break,
+                Err(error) => {
+                    return Err(ProcessSnapshotError(format!("Process32NextW: {error}")));
                 }
             }
         }
         Ok(records)
+    }
+
+    /// Only ERROR_NO_MORE_FILES marks the normal end of the snapshot; every
+    /// other failure is a real error, never a silent truncation.
+    pub(super) fn is_no_more_files(code: windows::core::HRESULT) -> bool {
+        code == windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0)
     }
 
     fn record_for(
@@ -355,7 +358,7 @@ mod windows_impl {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
 
@@ -399,15 +402,13 @@ mod tests {
         // exact at that magnitude.
         let ticks = 133_856_789_123_456_789u64;
         assert!(ticks > (1u64 << 53));
-        assert_eq!(verify_create_time(None, None), Ok(()));
-        assert_eq!(verify_create_time(None, Some(ticks)), Ok(()));
-        assert_eq!(verify_create_time(Some(ticks), Some(ticks)), Ok(()));
+        assert_eq!(verify_create_time(ticks, Some(ticks)), Ok(()));
         assert_eq!(
-            verify_create_time(Some(ticks), None),
+            verify_create_time(ticks, None),
             Err(IdentityMismatch::UnknownCreateTime)
         );
         assert_eq!(
-            verify_create_time(Some(ticks), Some(ticks + 1)),
+            verify_create_time(ticks, Some(ticks + 1)),
             Err(IdentityMismatch::DifferentProcess {
                 expected: ticks,
                 actual: ticks + 1
@@ -432,5 +433,41 @@ mod tests {
         assert_eq!(entry.path, None);
         assert_eq!(entry.create_time, Some(133_856_789_123_456_789));
         assert!(entry.is_current_user);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_no_more_files_is_a_normal_snapshot_end() {
+        use windows::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+        };
+        use windows::core::HRESULT;
+        assert!(windows_impl::is_no_more_files(HRESULT::from_win32(
+            ERROR_NO_MORE_FILES.0
+        )));
+        assert!(!windows_impl::is_no_more_files(HRESULT::from_win32(
+            ERROR_ACCESS_DENIED.0
+        )));
+        assert!(!windows_impl::is_no_more_files(HRESULT::from_win32(
+            ERROR_INVALID_PARAMETER.0
+        )));
+        assert!(!windows_impl::is_no_more_files(HRESULT(0)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_includes_the_current_process_with_identity() {
+        let records = snapshot_processes().unwrap();
+        let pid = std::process::id();
+        let me = records
+            .iter()
+            .find(|record| record.pid == pid)
+            .expect("the current process must appear in the snapshot");
+        assert!(me.is_current_user);
+        assert!(me.create_time.is_some());
+        assert!(me.executable_path.is_some());
+        // A full walk ends only at ERROR_NO_MORE_FILES, so the table is never
+        // silently truncated: it must contain many processes.
+        assert!(records.len() > 10);
     }
 }

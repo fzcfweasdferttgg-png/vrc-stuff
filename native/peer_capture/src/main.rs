@@ -81,7 +81,7 @@ fn run_list_processes() -> ExitCode {
     }
 }
 
-fn run_capture(pid: u32, create_time: Option<u64>) -> ExitCode {
+fn run_capture(pid: u32, create_time: u64) -> ExitCode {
     let mut writer = stdout_writer();
     if let Err(exit) = write_hello(&mut writer) {
         return exit;
@@ -123,12 +123,13 @@ fn run_capture(pid: u32, create_time: Option<u64>) -> ExitCode {
     let stop = Arc::new(AtomicBool::new(false));
     spawn_stdin_watcher(Arc::clone(&stop));
 
-    let mut backend = match capture::WasapiProcessCapture::activate(pid) {
+    let mut backend = match capture::WasapiProcessCapture::activate(pid, create_time) {
         Ok(backend) => backend,
         Err(error) => {
             let exit = match error {
                 CaptureError::UnsupportedOs { .. } => EXIT_UNSUPPORTED_OS,
                 CaptureError::TargetWatch(_) => EXIT_TARGET_NOT_FOUND,
+                CaptureError::IdentityMismatch { .. } => EXIT_IDENTITY_MISMATCH,
                 _ => EXIT_CAPTURE_FAILED,
             };
             return fail(&mut writer, error.code(), error, exit);

@@ -139,6 +139,17 @@ pub enum PeerHelperEvent {
 /// The capture side of the native helper. Pull-based and non-blocking so
 /// the adapter skeleton stays deterministic; the native implementation may
 /// buffer internally from a real-time callback.
+///
+/// Contract for the future native implementation:
+///
+/// - a wire header flagged `discontinuity` must emit
+///   [`PeerHelperEvent::Discontinuity`] BEFORE the affected frame, so the
+///   flag lands on that frame's chunk;
+/// - the wire `first_sample` counter must be checked for gaps between
+///   frames; lost audio injects [`PeerHelperEvent::Discontinuity`] before
+///   the next delivered frame;
+/// - silent frames stay ordinary zero PCM frames — never dropped or
+///   special-cased, so the gap check stays meaningful.
 pub trait PeerCaptureHelper: Send {
     /// The next buffered event, or `None` when no event is available right
     /// now.
@@ -409,6 +420,11 @@ fn decode_frame(format: &PeerStreamFormat, frame: &PeerFrame) -> Result<Vec<f32>
                     sum += i16::from_le_bytes(*bytes) as f32 / 32768.0;
                 }
             }
+        }
+        // Individually finite channels can still overflow in the sum; the
+        // downmix must never emit a non-finite sample.
+        if !sum.is_finite() {
+            return Err("frame block channel sum is not finite");
         }
         mono.push(sum / channels as f32);
     }
@@ -1163,6 +1179,35 @@ mod tests {
                 reason: "wasapi error".into(),
             })
         );
+    }
+
+    #[test]
+    fn a_finite_channel_sum_that_overflows_is_a_source_failure() {
+        // Each channel is finite (3.0e38 < f32::MAX), but their sum
+        // overflows f32: the downmix must reject the frame instead of
+        // emitting an infinite sample into the chunk queue.
+        let mut adapter = scripted_adapter(
+            vec![vec![vrchat(100, 5)]],
+            vec![ok_start(vec![frame(&[0.1, 0.1]), frame(&[3.0e38, 3.0e38])])],
+            8,
+        );
+        adapter.start(PeerCaptureTarget::VrchatProcess).unwrap();
+        let poll = adapter.poll();
+        assert_eq!(
+            poll.chunks.len(),
+            1,
+            "valid audio before the failure survives"
+        );
+        match poll.run_end {
+            Some(PeerRunEnd::SourceFailure {
+                instance_id,
+                reason,
+            }) => {
+                assert_eq!(instance_id, "100:5");
+                assert!(reason.contains("sum"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected a source failure, got {other:?}"),
+        }
     }
 
     #[test]

@@ -30,6 +30,9 @@ pub enum CaptureError {
     FormatMismatch(String),
     /// The target process handle could not be opened or waited on.
     TargetWatch(String),
+    /// The verified handle's creation time differs from the expected instance
+    /// (the PID was reused between resolution and activation).
+    IdentityMismatch { expected: u64, actual: Option<u64> },
     /// Reading capture packets failed.
     Read(String),
     /// Starting the stream failed.
@@ -44,6 +47,7 @@ impl CaptureError {
             Self::FormatUnsupported(_) => "format_unsupported",
             Self::FormatMismatch(_) => "format_mismatch",
             Self::TargetWatch(_) => "target_watch_failed",
+            Self::IdentityMismatch { .. } => "identity_mismatch",
             Self::Read(_) => "capture_read_failed",
             Self::Start(_) => "capture_start_failed",
         }
@@ -63,6 +67,16 @@ impl std::fmt::Display for CaptureError {
             }
             Self::FormatMismatch(message) => write!(f, "capture format mismatch: {message}"),
             Self::TargetWatch(message) => write!(f, "cannot watch the target process: {message}"),
+            Self::IdentityMismatch { expected, actual } => match actual {
+                Some(actual) => write!(
+                    f,
+                    "PID was reused: expected creation time {expected}, live process has {actual}"
+                ),
+                None => write!(
+                    f,
+                    "the target process creation time could not be queried on the verified handle (expected {expected})"
+                ),
+            },
             Self::Read(message) => write!(f, "capture read failed: {message}"),
             Self::Start(message) => write!(f, "capture start failed: {message}"),
         }

@@ -1,17 +1,17 @@
 //! Command-line parsing for the helper. Pure and fully unit-tested.
 
 /// Usage text printed to stderr on a usage error.
-pub const USAGE: &str = "Usage:\n  hex-vrc-peer-capture list-processes\n  hex-vrc-peer-capture capture --pid <pid> [--create-time <filetime-ticks>]";
+pub const USAGE: &str = "Usage:\n  hex-vrc-peer-capture list-processes\n  hex-vrc-peer-capture capture --pid <pid> --create-time <filetime-ticks>";
 
 /// A parsed invocation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     /// Print the process table as one `process_list` control message.
     ListProcesses,
-    /// Capture one process tree. When `create_time` is given (raw FILETIME
-    /// 100 ns ticks, exactly as reported by `list-processes`), the live
+    /// Capture one process tree. `create_time` (raw FILETIME 100 ns ticks,
+    /// exactly as reported by `list-processes`) is mandatory: the live
     /// process must have exactly this creation time, which rejects PID reuse.
-    Capture { pid: u32, create_time: Option<u64> },
+    Capture { pid: u32, create_time: u64 },
 }
 
 /// Parse helper arguments (excluding the executable name).
@@ -68,7 +68,7 @@ fn parse_capture(args: &[String]) -> Result<Command, String> {
     }
     Ok(Command::Capture {
         pid: pid.ok_or("capture requires --pid")?,
-        create_time,
+        create_time: create_time.ok_or("capture requires --create-time")?,
     })
 }
 
@@ -89,14 +89,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_capture_with_and_without_create_time() {
-        assert_eq!(
-            parse(&args(&["capture", "--pid", "1234"])),
-            Ok(Command::Capture {
-                pid: 1234,
-                create_time: None
-            })
-        );
+    fn parses_capture_with_mandatory_create_time() {
         // Raw FILETIME ticks, above 2^53, must parse exactly.
         assert_eq!(
             parse(&args(&[
@@ -108,7 +101,7 @@ mod tests {
             ])),
             Ok(Command::Capture {
                 pid: 1234,
-                create_time: Some(133_856_789_123_456_789)
+                create_time: 133_856_789_123_456_789
             })
         );
     }
@@ -123,6 +116,9 @@ mod tests {
         assert!(parse(&args(&["capture", "--pid", "0"])).is_err());
         assert!(parse(&args(&["capture", "--pid", "abc"])).is_err());
         assert!(parse(&args(&["capture", "--pid", "1", "--pid", "2"])).is_err());
+        // --create-time is mandatory for capture.
+        assert!(parse(&args(&["capture", "--pid", "1"])).is_err());
+        assert!(parse(&args(&["capture", "--pid", "1", "--create-time"])).is_err());
         assert!(parse(&args(&["capture", "--pid", "1", "--create-time", "-1"])).is_err());
         assert!(parse(&args(&["capture", "--pid", "1", "--create-time", "1.5"])).is_err());
         assert!(
