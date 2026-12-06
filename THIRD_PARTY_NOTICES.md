@@ -33,6 +33,19 @@ Vulkan only. CUDA features and payloads are not enabled.
 
 Used for OSC Chatbox and typing packet encoding.
 
+## ProcTap
+
+- Project: https://github.com/m96-chan/ProcTap
+- Reference version: 1.1.1, as vendored by PuriPuly Heart
+- License: MIT
+- Copyright: 2025 Yusuke Harada
+
+The WASAPI process-loopback activation and format selection in
+`native/peer_capture/src/capture.rs` are adapted from ProcTap's native
+implementation. The Rust protocol, process lifetime handling, and helper
+architecture are hex-vrc-specific. The ProcTap copyright is retained in
+`LICENSE`.
+
 ## PuriPuly Heart translation prompts
 
 - Source: https://github.com/kapitalismho/PuriPuly-heart `dev@e28ac7f55f00e225064ef6dd51937b24a4079a7d`
@@ -43,6 +56,13 @@ Used for OSC Chatbox and typing packet encoding.
 `src/prompt.rs` is derived from the same PuriPuly prompt contract and retains
 that license notice. These are external resources, not prompts embedded in the
 executable. See `assets/prompts/SOURCE.md`.
+
+The process identity and peer-capture rules in `src/peer_resolver.rs`,
+`src/peer_capture.rs`, and `native/peer_capture/src/processes.rs` also adapt
+PuriPuly Heart's AGPL-licensed implementation, using local reference revision
+`9d21a6ceb2b97752ae3e795895a94f802432887a`. These components are likewise
+covered by `AGPL-3.0-or-later`; see `LICENSE-PuriPuly-Heart` under
+`assets/prompts/`.
 
 ## Silero VAD
 

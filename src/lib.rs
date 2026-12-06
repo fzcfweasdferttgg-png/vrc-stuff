@@ -9,6 +9,8 @@ pub mod model_catalog;
 pub mod model_download;
 pub mod osc_chatbox;
 pub mod paths;
+pub mod peer_capture;
+pub mod peer_resolver;
 pub mod prompt;
 pub mod resample;
 pub mod runtime;
