@@ -1,12 +1,23 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use hex_vrc::paths::AppPaths;
+use hex_vrc::resample::resample;
+use hex_vrc::transcribe::{BackendSelection, GgufModel};
+use hex_vrc::wav::decode_mono_path;
+use transcribe_cpp::CancelToken;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Command {
     Help,
     Version,
     StatusJson,
+    Transcribe {
+        model: PathBuf,
+        input: PathBuf,
+        language: String,
+        backend: BackendSelection,
+    },
 }
 
 fn main() -> ExitCode {
@@ -34,8 +45,69 @@ fn parse_command(arguments: &[String]) -> Result<Command, String> {
         [command] if command == "--help" || command == "-h" => Ok(Command::Help),
         [command] if command == "--version" => Ok(Command::Version),
         [command, format] if command == "status" && format == "--json" => Ok(Command::StatusJson),
+        [command, ..] if command == "transcribe" => parse_transcribe(&arguments[1..]),
         _ => Err(format!("unsupported arguments: {}", arguments.join(" "))),
     }
+}
+
+fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
+    let mut model = None;
+    let mut input = None;
+    let mut language = None;
+    let mut backend = "cpu";
+    let mut device = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--model" => {
+                model = Some(PathBuf::from(required_value(arguments, index, "--model")?));
+                index += 2;
+            }
+            "--language" => {
+                language = Some(required_value(arguments, index, "--language")?.to_owned());
+                index += 2;
+            }
+            "--backend" => {
+                backend = required_value(arguments, index, "--backend")?;
+                index += 2;
+            }
+            "--device" => {
+                device = Some(required_value(arguments, index, "--device")?.to_owned());
+                index += 2;
+            }
+            value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
+            value => {
+                if input.is_some() {
+                    return Err("transcribe accepts exactly one WAV input".into());
+                }
+                input = Some(PathBuf::from(value));
+                index += 1;
+            }
+        }
+    }
+    let backend = match backend {
+        "cpu" if device.is_none() => BackendSelection::Cpu,
+        "cpu" => return Err("--device requires --backend vulkan".into()),
+        "vulkan" => BackendSelection::Vulkan { device_id: device },
+        _ => return Err("backend must be cpu or vulkan".into()),
+    };
+    Ok(Command::Transcribe {
+        model: model.ok_or("--model is required")?,
+        input: input.ok_or("one WAV input is required")?,
+        language: language.ok_or("--language is required")?,
+        backend,
+    })
+}
+
+fn required_value<'a>(
+    arguments: &'a [String],
+    index: usize,
+    option: &str,
+) -> Result<&'a str, String> {
+    arguments
+        .get(index + 1)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{option} requires a value"))
 }
 
 fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
@@ -65,13 +137,41 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 })
             );
         }
+        Command::Transcribe {
+            model,
+            input,
+            language,
+            backend,
+        } => {
+            let decoded = decode_mono_path(&input)?;
+            let source_rate = decoded.sample_rate;
+            let samples = resample(&decoded.samples, source_rate)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            let mut model = GgufModel::load(&model, backend)?;
+            let report = model.transcribe(&samples, &language, &CancelToken::new())?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": "hex-vrc-transcript-v1",
+                    "text": report.text,
+                    "detectedLanguage": report.detected_language,
+                    "requestedLanguage": language,
+                    "sourceSampleRate": source_rate,
+                    "normalizedSampleRate": 16_000,
+                    "audioSeconds": report.audio_seconds,
+                    "decodeSeconds": report.decode_seconds,
+                    "realTimeFactor": report.real_time_factor,
+                    "device": model.model_description()
+                })
+            );
+        }
     }
     Ok(())
 }
 
 fn print_usage() {
     println!(
-        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version",
+        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] <wav>",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -88,5 +188,16 @@ mod tests {
             Ok(Command::StatusJson)
         );
         assert!(parse_command(&["statsu".into(), "--json".into()]).is_err());
+        assert!(
+            parse_command(&[
+                "transcribe".into(),
+                "--model".into(),
+                "model.gguf".into(),
+                "--language".into(),
+                "ko".into(),
+                "sample.wav".into(),
+            ])
+            .is_ok()
+        );
     }
 }

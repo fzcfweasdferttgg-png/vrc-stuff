@@ -15,6 +15,16 @@ The Hex license and copyright are retained in `LICENSE`.
 No Hex desktop UI, branding, release service, or update infrastructure is
 included.
 
+## transcribe.cpp
+
+- Project: https://github.com/anomalyco/transcribe.cpp
+- Revision: `762cd9f9df42975a91a2690012fa12c3f34d2528`
+- License: MIT
+- Copyright: 2026 The transcribe.cpp authors
+
+The safe Rust binding and native library provide GGUF ASR/VAD with CPU and
+Vulkan only. CUDA features and payloads are not enabled.
+
 ## PuriPuly Heart translation prompts
 
 - Source: https://github.com/kapitalismho/PuriPuly-heart `dev@e28ac7f55f00e225064ef6dd51937b24a4079a7d`
