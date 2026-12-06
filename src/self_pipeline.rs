@@ -12,6 +12,16 @@ use crate::vad_runtime::{
 };
 use std::path::Path;
 
+const MAX_BATCH_FAILURES: usize = 16;
+
+fn record_batch_failure(failures: &mut Vec<String>, suppressed: &mut usize, failure: String) {
+    if failures.len() < MAX_BATCH_FAILURES {
+        failures.push(failure);
+    } else {
+        *suppressed += 1;
+    }
+}
+
 pub trait SpeechTranscriber {
     fn transcribe(
         &mut self,
@@ -241,6 +251,7 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
     ) -> Result<Vec<UtteranceTranscript>, PipelineError> {
         let mut completed = Vec::new();
         let mut failures: Vec<String> = Vec::new();
+        let mut suppressed_failures = 0;
         for event in events {
             match event {
                 VadEvent::SpeechStart {
@@ -253,9 +264,13 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
                         // would be lost. Record the desync and keep the
                         // in-flight samples; the foreign utterance's chunks
                         // and end are rejected by id below.
-                        failures.push(format!(
-                            "VAD started utterance {utterance_id} while utterance {in_flight} was still open"
-                        ));
+                        record_batch_failure(
+                            &mut failures,
+                            &mut suppressed_failures,
+                            format!(
+                                "VAD started utterance {utterance_id} while utterance {in_flight} was still open"
+                            ),
+                        );
                         continue;
                     }
                     self.current.id = Some(utterance_id);
@@ -269,18 +284,26 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
                     if self.current.id == Some(utterance_id) {
                         self.current.samples.extend(chunk);
                     } else {
-                        failures.push(format!(
-                            "VAD sent a chunk for utterance {utterance_id} while utterance {:?} was open",
-                            self.current.id
-                        ));
+                        record_batch_failure(
+                            &mut failures,
+                            &mut suppressed_failures,
+                            format!(
+                                "VAD sent a chunk for utterance {utterance_id} while utterance {:?} was open",
+                                self.current.id
+                            ),
+                        );
                     }
                 }
                 VadEvent::SpeechEnd { utterance_id, .. } => {
                     if self.current.id != Some(utterance_id) {
-                        failures.push(format!(
-                            "VAD closed utterance {utterance_id} while utterance {:?} was open",
-                            self.current.id
-                        ));
+                        record_batch_failure(
+                            &mut failures,
+                            &mut suppressed_failures,
+                            format!(
+                                "VAD closed utterance {utterance_id} while utterance {:?} was open",
+                                self.current.id
+                            ),
+                        );
                         continue;
                     }
                     let utterance = std::mem::take(&mut self.current);
@@ -310,12 +333,20 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
                             // Keep processing the batch: later utterances are
                             // still assembled and transcribed. The builder was
                             // already reset by the take above.
-                            failures
-                                .push(format!("ASR failed for utterance {utterance_id}: {error}"));
+                            record_batch_failure(
+                                &mut failures,
+                                &mut suppressed_failures,
+                                format!("ASR failed for utterance {utterance_id}: {error}"),
+                            );
                         }
                     }
                 }
             }
+        }
+        if suppressed_failures > 0 {
+            failures.push(format!(
+                "{suppressed_failures} additional pipeline failures were suppressed"
+            ));
         }
         if failures.is_empty() {
             Ok(completed)
@@ -629,6 +660,25 @@ mod tests {
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].utterance_id, 1);
         assert_eq!(completed[0].report.text, "en:512");
+    }
+
+    #[test]
+    fn desynchronized_chunk_failures_have_a_bounded_report() {
+        let mut pipeline = pipeline(None);
+        let error = pipeline
+            .consume(
+                (0..100)
+                    .map(|utterance_id| VadEvent::SpeechChunk {
+                        utterance_id,
+                        chunk: vec![0.5; 16],
+                    })
+                    .collect(),
+            )
+            .unwrap_err();
+        assert!(error.completed.is_empty());
+        assert!(error.error.contains("84 additional pipeline failures"));
+        assert!(!error.error.contains("utterance 99"));
+        assert!(error.error.len() < 3_000);
     }
 
     struct RecordedRequest {

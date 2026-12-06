@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use hex_vrc::model_catalog::{ModelDefinition, prepare};
 use hex_vrc::model_download::ModelProvider;
-use hex_vrc::osc_chatbox::{Channel, ChatboxPaginator, SystemClock, UdpOscSender};
+use hex_vrc::osc_chatbox::{
+    Channel, ChatboxEvent, ChatboxPaginator, PAGE_INTERVAL, SystemClock, UdpOscSender,
+};
 use hex_vrc::paths::AppPaths;
 use hex_vrc::prompt::{InputChannel, PromptSet};
 use hex_vrc::resample::resample;
@@ -287,9 +289,10 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     };
                 merge(pipeline.push_samples(&samples));
                 merge(pipeline.flush());
-                if let Some(destination) = osc_address {
-                    publish_chatbox(&completed, destination)?;
-                }
+                let osc_error = match osc_address {
+                    Some(destination) => publish_chatbox(&completed, destination).err(),
+                    None => None,
+                };
                 let utterances: Vec<_> = completed
                     .iter()
                     .map(|utterance| utterance_json(utterance, &language, translate))
@@ -308,9 +311,16 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                         serde_json::json!(failures.join("; ")),
                     );
                 }
+                let mut output_errors = failures;
+                if let Some(error) = osc_error {
+                    if let Some(object) = envelope.as_object_mut() {
+                        object.insert("oscError".into(), serde_json::json!(error));
+                    }
+                    output_errors.push(error);
+                }
                 println!("{envelope}");
-                if !failures.is_empty() {
-                    return Err(failures.join("; ").into());
+                if !output_errors.is_empty() {
+                    return Err(output_errors.join("; ").into());
                 }
             } else {
                 if translate {
@@ -342,10 +352,14 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Publish every Chatbox-eligible utterance through the real OSC paginator
-/// and drive pagination to completion. Only `chatbox_text()` output is ever
-/// sent: translated or (with translation disabled) source self text, never
-/// untranslated fallback after a provider failure and never blank text.
+/// Publish every Chatbox-eligible utterance through the real OSC paginator.
+/// Batch input is handed over one message at a time: the real-time paginator's
+/// bounded pending queue and TTL must not evict an offline transcript burst,
+/// and distinct one-page messages still observe the Chatbox page interval.
+/// Only `chatbox_text()` output is ever sent: translated or (with translation
+/// disabled) source self text, never untranslated fallback after a provider
+/// failure and never blank text. Socket/drop failures are returned to the
+/// caller without suppressing the transcript JSON.
 fn publish_chatbox(
     utterances: &[UtteranceTranscript],
     destination: SocketAddr,
@@ -353,20 +367,65 @@ fn publish_chatbox(
     let sender = UdpOscSender::new(destination)
         .map_err(|error| format!("OSC socket could not be opened: {error}"))?;
     let mut paginator = ChatboxPaginator::new(sender, SystemClock);
+    let failures = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let observed_failures = failures.clone();
+    paginator.set_observer(move |event| {
+        let failure = match event {
+            ChatboxEvent::EvictedOverload { publication_id } => Some(format!(
+                "OSC message {publication_id} was evicted by overload"
+            )),
+            ChatboxEvent::Expired { publication_id } => Some(format!(
+                "OSC message {publication_id} expired before delivery"
+            )),
+            ChatboxEvent::Dropped { publication_id } => {
+                Some(format!("OSC message {publication_id} was dropped"))
+            }
+            ChatboxEvent::PageSendFailed {
+                publication_id,
+                page_index,
+            } => Some(format!(
+                "OSC message {publication_id} page {} could not be sent",
+                page_index + 1
+            )),
+            ChatboxEvent::TypingSendFailed => {
+                Some("OSC typing indicator could not be sent".to_string())
+            }
+            ChatboxEvent::FirstPageSent { .. } | ChatboxEvent::Completed { .. } => None,
+        };
+        if let Some(failure) = failure {
+            observed_failures.borrow_mut().push(failure);
+        }
+    });
+    let mut published_any = false;
     for utterance in utterances {
         if let Some(text) = utterance.chatbox_text() {
+            if published_any {
+                // start() intentionally sends single-page messages without
+                // retaining paginator state, so the batch composition root
+                // supplies the same interval between separate messages.
+                std::thread::sleep(PAGE_INTERVAL);
+            }
             paginator.publish(Channel::SelfUser, utterance.utterance_id, text);
+            published_any = true;
+            while {
+                let backlog = paginator.backlog();
+                backlog.active_remaining_pages > 0 || backlog.pending_messages > 0
+            } {
+                paginator.process_due();
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
-    while {
-        let backlog = paginator.backlog();
-        backlog.active_remaining_pages > 0 || backlog.pending_messages > 0
-    } {
-        paginator.process_due();
-        std::thread::sleep(Duration::from_millis(50));
-    }
     paginator.clear_typing_reasons();
-    Ok(())
+    let failures = failures.borrow();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "OSC output reported delivery errors: {}",
+            failures.join("; ")
+        ))
+    }
 }
 
 fn utterance_json(
@@ -565,7 +624,15 @@ fn parse_provider_slot(
     match serde_json::from_value::<ProviderSettings>(slot_value.clone()) {
         Ok(settings) => Some(settings),
         Err(error) => {
-            problems.push(format!("{slot}: invalid provider settings: {error}"));
+            // serde_json's Display can quote the offending value. Settings
+            // are not a secret store, but users can paste a key into the
+            // wrong field, so diagnostics retain only the error category.
+            problems.push(format!(
+                "{slot}: invalid provider settings ({:?} at line {}, column {})",
+                error.classify(),
+                error.line(),
+                error.column()
+            ));
             None
         }
     }
@@ -869,6 +936,36 @@ mod tests {
     }
 
     #[test]
+    fn distinct_one_page_osc_messages_observe_the_page_interval() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(6)))
+            .unwrap();
+        let destination = receiver.local_addr().unwrap();
+        let received = std::thread::spawn(move || {
+            let mut arrivals = Vec::new();
+            let mut buffer = [0_u8; 2048];
+            for _ in 0..2 {
+                receiver.recv_from(&mut buffer).unwrap();
+                arrivals.push(std::time::Instant::now());
+            }
+            arrivals
+        });
+        publish_chatbox(
+            &[
+                utterance(1, "first short message", None),
+                utterance(2, "second short message", None),
+            ],
+            destination,
+        )
+        .unwrap();
+        let arrivals = received.join().unwrap();
+        assert!(
+            arrivals[1].duration_since(arrivals[0]) >= PAGE_INTERVAL - Duration::from_millis(250)
+        );
+    }
+
+    #[test]
     fn language_codes_map_to_prompt_display_names() {
         assert_eq!(language_name("ko"), "Korean");
         assert_eq!(language_name("en-US"), "English");
@@ -941,6 +1038,7 @@ mod tests {
         assert_eq!(providers.problems.len(), 1);
         assert!(providers.problems[0].contains("primary"));
         assert!(providers.problems[0].contains("invalid provider settings"));
+        assert!(!providers.problems[0].contains("not-a-number"));
     }
 
     #[test]
