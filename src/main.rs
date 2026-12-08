@@ -58,6 +58,7 @@ enum Command {
         backend: BackendSelection,
         duration: Duration,
         helper: Option<PathBuf>,
+        translate: bool,
     },
 }
 
@@ -227,8 +228,9 @@ fn parse_peer_duration(value: &str) -> Result<Duration, String> {
 }
 
 /// `peer-transcribe`: one bounded VRChat process-capture smoke run that
-/// prints peer source-text JSON. There is no WAV input, no translation, and
-/// no OSC: peer output is source text only.
+/// prints peer source-text JSON. There is no WAV input and no OSC: peer
+/// output never reaches the Chatbox. Translation is explicitly opt-in
+/// through `--translate`; without it no peer text leaves the machine.
 fn parse_peer_transcribe(arguments: &[String]) -> Result<Command, String> {
     let mut model = None;
     let mut language = None;
@@ -236,6 +238,7 @@ fn parse_peer_transcribe(arguments: &[String]) -> Result<Command, String> {
     let mut device = None;
     let mut duration = Duration::from_secs(DEFAULT_PEER_DURATION_SECONDS);
     let mut helper = None;
+    let mut translate = false;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -263,6 +266,10 @@ fn parse_peer_transcribe(arguments: &[String]) -> Result<Command, String> {
                 helper = Some(PathBuf::from(required_value(arguments, index, "--helper")?));
                 index += 2;
             }
+            "--translate" => {
+                translate = true;
+                index += 1;
+            }
             value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
             value => return Err(format!("unexpected positional argument: {value}")),
         }
@@ -273,6 +280,7 @@ fn parse_peer_transcribe(arguments: &[String]) -> Result<Command, String> {
         backend: parse_backend(backend, device)?,
         duration,
         helper,
+        translate,
     })
 }
 
@@ -452,8 +460,16 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             backend,
             duration,
             helper,
+            translate,
         } => {
-            run_peer_transcribe(&model, &language, backend, duration, helper.as_deref())?;
+            run_peer_transcribe(
+                &model,
+                &language,
+                backend,
+                duration,
+                helper.as_deref(),
+                translate,
+            )?;
         }
     }
     Ok(())
@@ -534,12 +550,18 @@ impl PeerSmokeResult {
 /// and helper factory into the capture adapter, then run the bounded
 /// capture. The completed envelope is printed even when capture or the
 /// pipeline failed; the command exits nonzero afterward.
+///
+/// `--translate` is the explicit opt-in that lets peer text leave the
+/// machine: without it no translation stage is built and no provider is
+/// contacted. The peer stage shares the self provider/secrets policy but
+/// uses the peer channel and the peer target-language setting.
 fn run_peer_transcribe(
     model: &Path,
     language: &str,
     backend: BackendSelection,
     duration: Duration,
     helper: Option<&Path>,
+    translate: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths = AppPaths::discover()?;
     let helper_path = helper
@@ -548,14 +570,22 @@ fn run_peer_transcribe(
     let vad_path = default_vad_path(&paths.models_dir);
     // Load the pipeline before capture starts: audio is never captured for
     // a model that cannot transcribe it.
-    let mut pipeline = load_peer_pipeline(&vad_path, model, backend, language)?;
+    let translation = if translate {
+        Some(load_peer_translation_stage(&paths, language)?)
+    } else {
+        None
+    };
+    let mut pipeline = load_peer_pipeline(&vad_path, model, backend, language, translation)?;
     let resolver = PeerResolver::new(
         NativeProcessSnapshotPort::new(helper_path.clone()),
         detect_platform_support(),
     );
     let mut adapter = PeerCaptureAdapter::new(resolver, NativePeerFactory::new(helper_path));
     let result = run_peer_smoke(&mut adapter, &mut pipeline, duration);
-    println!("{}", peer_smoke_envelope(&result, duration, language));
+    println!(
+        "{}",
+        peer_smoke_envelope(&result, duration, language, translate)
+    );
     if result.has_errors() {
         return Err(result.error_summary().into());
     }
@@ -643,11 +673,14 @@ fn push_peer_chunk<E: FrameEngine, T: SpeechTranscriber>(
 
 /// Render the immutable peer smoke envelope: completed source-text
 /// transcripts plus the capture identity/epoch and sanitized errors. Peer
-/// output is source text only — never translation, OSC, or overlay routing.
+/// output never routes to OSC, overlay, or GUI. Translation fields appear
+/// only when `--translate` opted in; a provider failure keeps the source
+/// text and adds a sanitized `translationError` instead of translated text.
 fn peer_smoke_envelope(
     result: &PeerSmokeResult,
     duration: Duration,
     language: &str,
+    translate: bool,
 ) -> serde_json::Value {
     let capture = result.started.as_ref().map(|started| {
         serde_json::json!({
@@ -663,7 +696,7 @@ fn peer_smoke_envelope(
     let utterances: Vec<_> = result
         .transcripts
         .iter()
-        .map(|transcript| peer_transcript_json(transcript, language))
+        .map(|transcript| peer_transcript_json(transcript, language, translate))
         .collect();
     let mut envelope = serde_json::json!({
         "schema": "hex-vrc-peer-pipeline-v1",
@@ -697,9 +730,13 @@ fn peer_smoke_envelope(
     envelope
 }
 
-fn peer_transcript_json(transcript: &PeerTranscript, language: &str) -> serde_json::Value {
+fn peer_transcript_json(
+    transcript: &PeerTranscript,
+    language: &str,
+    translate: bool,
+) -> serde_json::Value {
     let report = &transcript.report;
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "id": transcript.utterance_id,
         "captureEpoch": transcript.capture_epoch,
         "text": report.text,
@@ -708,7 +745,33 @@ fn peer_transcript_json(transcript: &PeerTranscript, language: &str) -> serde_js
         "audioSeconds": report.audio_seconds,
         "decodeSeconds": report.decode_seconds,
         "realTimeFactor": report.real_time_factor,
-    })
+    });
+    if translate && let Some(object) = value.as_object_mut() {
+        match &transcript.translation {
+            Some(Ok(translation)) => {
+                object.insert(
+                    "translation".into(),
+                    serde_json::json!({
+                        "text": translation.text,
+                        "provider": translation.provider.to_string(),
+                        "targetLanguage": translation.target_language,
+                    }),
+                );
+            }
+            Some(Err(error)) => {
+                // Error-only presentation beside the preserved source text:
+                // no partial or untranslated fallback is ever substituted,
+                // and peer output is never OSC/Chatbox-eligible.
+                object.insert("translation".into(), serde_json::Value::Null);
+                object.insert(
+                    "translationError".into(),
+                    serde_json::json!(sanitize_error(&error.to_string())),
+                );
+            }
+            None => {}
+        }
+    }
+    value
 }
 
 fn peer_run_end_json(end: &PeerRunEnd) -> serde_json::Value {
@@ -907,6 +970,15 @@ impl Default for ProviderSettings {
     }
 }
 
+/// Translation policy shared by the self and peer stages: validated
+/// primary/backup providers from the portable settings/secrets files plus
+/// the PuriPuly prompt set. Channel, source, and target selection stay with
+/// the caller so the two stages share one policy implementation.
+struct LoadedTranslationProviders {
+    translator: Translator,
+    prompts: PromptSet,
+}
+
 /// Build the opt-in translation stage from the portable settings/secrets
 /// files. API keys come only from `secrets.json`; they are never accepted on
 /// the command line and never written to logs or error output.
@@ -914,12 +986,7 @@ impl Default for ProviderSettings {
 /// Primary and backup are validated independently: an invalid or incomplete
 /// slot is dropped with a warning and never disables the other usable slot.
 /// The stage is created only when at least one usable provider exists.
-fn load_translation_stage(
-    paths: &AppPaths,
-    source_language: &str,
-) -> Result<TranslationStage, String> {
-    let store = SettingsStore::load(&paths.settings_file);
-    let target_language = store.settings().translation.self_target_language.clone();
+fn load_translation_providers(paths: &AppPaths) -> Result<LoadedTranslationProviders, String> {
     let providers = translation_providers(&paths.settings_file)?;
     let secrets = load_secrets(&paths.secrets_file)?;
     let mut problems = providers.problems.clone();
@@ -947,12 +1014,48 @@ fn load_translation_stage(
     }
     let prompts = PromptSet::load(&paths.prompts_dir)
         .map_err(|error| format!("translation prompts could not be loaded: {error}"))?;
-    Ok(TranslationStage::new(
-        Translator::new(primary, backup),
+    Ok(LoadedTranslationProviders {
+        translator: Translator::new(primary, backup),
         prompts,
+    })
+}
+
+/// The self translation stage: self channel and the self target-language
+/// setting. Behavior is unchanged from before the peer stage existed.
+fn load_translation_stage(
+    paths: &AppPaths,
+    source_language: &str,
+) -> Result<TranslationStage, String> {
+    let store = SettingsStore::load(&paths.settings_file);
+    let target_language = store.settings().translation.self_target_language.clone();
+    let loaded = load_translation_providers(paths)?;
+    Ok(TranslationStage::new(
+        loaded.translator,
+        loaded.prompts,
         language_name(source_language),
         language_name(&target_language),
         InputChannel::SelfUser,
+        true,
+    ))
+}
+
+/// The opt-in peer translation stage (`peer-transcribe --translate`): peer
+/// channel and the peer target-language setting, which defaults to the
+/// Windows system language. The manually selected source language is always
+/// specified; there is no automatic language detection.
+fn load_peer_translation_stage(
+    paths: &AppPaths,
+    source_language: &str,
+) -> Result<TranslationStage, String> {
+    let store = SettingsStore::load(&paths.settings_file);
+    let target_language = store.settings().translation.peer_target_language.clone();
+    let loaded = load_translation_providers(paths)?;
+    Ok(TranslationStage::new(
+        loaded.translator,
+        loaded.prompts,
+        language_name(source_language),
+        language_name(&target_language),
+        InputChannel::Peer,
         true,
     ))
 }
@@ -1127,7 +1230,7 @@ fn language_name(code: &str) -> String {
 
 fn print_usage() {
     println!(
-        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] [--translate] [--osc [--osc-address <addr>]] <wav>\n  hex-vrc peer-transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--duration <seconds>] [--helper <path>]\n\n--translate opts into the self-pipeline translation stage (requires --vad).\nPrimary/backup providers come from translation.providers in the portable\nsettings.json and API keys from secrets.json; keys are never CLI arguments.\n--osc publishes Chatbox-eligible self text to VRChat (default 127.0.0.1:9000).\npeer-transcribe captures VRChat process audio through the native peer capture\nhelper for a bounded duration (default 10 s, max 300 s) and prints peer\nsource-text JSON. Peer output is never translated and never sent to OSC.",
+        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] [--translate] [--osc [--osc-address <addr>]] <wav>\n  hex-vrc peer-transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--duration <seconds>] [--helper <path>] [--translate]\n\n--translate opts into the translation stage (self pipeline requires --vad).\nPrimary/backup providers come from translation.providers in the portable\nsettings.json and API keys from secrets.json; keys are never CLI arguments.\n--osc publishes Chatbox-eligible self text to VRChat (default 127.0.0.1:9000).\npeer-transcribe captures VRChat process audio through the native peer capture\nhelper for a bounded duration (default 10 s, max 300 s) and prints peer\nsource-text JSON. Peer translation is separately opt-in: without --translate\nno peer text leaves the machine, and with it the peer target language comes\nfrom translation.peer_target_language (default: the Windows system language).\nPeer output is never sent to OSC.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -1150,6 +1253,10 @@ mod tests {
     use hex_vrc::vad_runtime::{VadError, VadGating, VadGatingConfig};
     use rosc::{OscPacket, OscType};
     use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
 
     #[test]
     fn valid_commands_and_invalid_usage_are_distinguished() {
@@ -1780,6 +1887,7 @@ mod tests {
                 backend: BackendSelection::Cpu,
                 duration: Duration::from_secs(10),
                 helper: None,
+                translate: false,
             }
         );
         let parsed = parse_command(&[
@@ -1796,6 +1904,7 @@ mod tests {
             "45".into(),
             "--helper".into(),
             "dev-helper.exe".into(),
+            "--translate".into(),
         ])
         .unwrap();
         assert_eq!(
@@ -1808,6 +1917,7 @@ mod tests {
                 },
                 duration: Duration::from_secs(45),
                 helper: Some(PathBuf::from("dev-helper.exe")),
+                translate: true,
             }
         );
     }
@@ -1840,8 +1950,9 @@ mod tests {
         // --device requires Vulkan, as on the self command.
         assert!(parse_command(&with(&["--device", "0000:01:00.0"])).is_err());
         // Unknown options and positional arguments are rejected; peer
-        // output has no translation or OSC switches.
-        assert!(parse_command(&with(&["--translate"])).is_err());
+        // output has no OSC switch. Translation is a separate explicit
+        // opt-in, never implied by any other option.
+        assert!(parse_command(&with(&["--translate"])).is_ok());
         assert!(parse_command(&with(&["--osc"])).is_err());
         assert!(parse_command(&with(&["input.wav"])).is_err());
     }
@@ -1878,7 +1989,7 @@ mod tests {
         // The helper was stopped by the run, never left behind.
         assert!(probe.stopped());
 
-        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en");
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en", false);
         assert_eq!(envelope["schema"], "hex-vrc-peer-pipeline-v1");
         assert_eq!(envelope["requestedDurationSeconds"], 60);
         assert_eq!(envelope["capture"]["instanceId"], "100:5");
@@ -1905,7 +2016,7 @@ mod tests {
             "unexpected: {error}"
         );
         assert!(result.has_errors());
-        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en");
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en", false);
         assert_eq!(envelope["capture"], serde_json::Value::Null);
         assert!(
             envelope["captureError"]
@@ -1943,7 +2054,7 @@ mod tests {
             other => panic!("expected a source failure, got {other:?}"),
         }
         assert!(result.has_errors());
-        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en");
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en", false);
         assert_eq!(envelope["runEnd"]["kind"], "source-failure");
         assert_eq!(envelope["utterances"][0]["text"], "en:1536");
         // The exit summary carries diagnostics, never transcript text.
@@ -1973,7 +2084,7 @@ mod tests {
         assert_eq!(result.pipeline_errors.len(), 1);
         assert!(result.pipeline_errors[0].contains("ASR failed for utterance 1"));
         assert!(result.has_errors());
-        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en");
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en", false);
         assert!(
             envelope["pipelineError"]
                 .as_str()
@@ -2014,7 +2125,7 @@ mod tests {
             }),
             ..PeerSmokeResult::default()
         };
-        let envelope = peer_smoke_envelope(&result, Duration::from_secs(10), "en");
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(10), "en", false);
         let capture_error = envelope["captureError"].as_str().unwrap();
         assert_eq!(capture_error.chars().count(), MAX_ERROR_CHARS + 1);
         assert!(capture_error.ends_with('…'));
@@ -2029,11 +2140,340 @@ mod tests {
         for index in 0..(MAX_PIPELINE_ERRORS + 3) {
             result.record_pipeline_error(format!("failure {index}"));
         }
-        let envelope = peer_smoke_envelope(&result, Duration::from_secs(10), "en");
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(10), "en", false);
         let pipeline_error = envelope["pipelineError"].as_str().unwrap();
         assert!(pipeline_error.contains("failure 0"));
         assert!(pipeline_error.contains("failure 7"));
         assert!(!pipeline_error.contains("failure 8"));
         assert!(pipeline_error.contains("3 further pipeline error(s)"));
+    }
+
+    struct PeerRecordedRequest {
+        path: String,
+        body: serde_json::Value,
+    }
+
+    /// Deterministic loopback fake for one peer translation provider. It
+    /// never leaves the machine and scripts one canned response per
+    /// connection, like the self pipeline's provider fake.
+    struct FakePeerProvider {
+        url: String,
+        records: Arc<Mutex<Vec<PeerRecordedRequest>>>,
+        handle: thread::JoinHandle<()>,
+    }
+
+    impl FakePeerProvider {
+        fn start(responses: Vec<(u16, String)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let server_records = Arc::clone(&records);
+            let handle = thread::spawn(move || {
+                for (status, body) in responses {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let request = read_peer_request(&mut stream);
+                    server_records.lock().unwrap().push(request);
+                    let reason = if status == 200 { "OK" } else { "ERROR" };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                url: format!("http://{address}"),
+                records,
+                handle,
+            }
+        }
+
+        fn config(&self, key: &str) -> ProviderConfig {
+            ProviderConfig::new(
+                TranslationProtocol::OpenAiChatCompletions,
+                &self.url,
+                "translation-model",
+                SecretString::new(key),
+                64,
+                Duration::from_secs(2),
+            )
+        }
+
+        fn finish(self) -> Vec<PeerRecordedRequest> {
+            self.handle.join().unwrap();
+            std::mem::take(&mut *self.records.lock().unwrap())
+        }
+    }
+
+    fn read_peer_request(stream: &mut std::net::TcpStream) -> PeerRecordedRequest {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "connection closed before request headers");
+            bytes.extend_from_slice(&buffer[..read]);
+            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let headers = std::str::from_utf8(&bytes[..header_end]).unwrap();
+        let path = headers
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        let content_length = headers
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while bytes.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "connection closed before request body");
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        let body = serde_json::from_slice(&bytes[header_end..header_end + content_length]).unwrap();
+        PeerRecordedRequest { path, body }
+    }
+
+    fn peer_translation_success(text: &str) -> (u16, String) {
+        (
+            200,
+            format!(
+                "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":{}}}}}]}}",
+                serde_json::to_string(text).unwrap(),
+            ),
+        )
+    }
+
+    fn peer_translation_failure() -> (u16, String) {
+        (503, "{\"error\":{\"message\":\"unavailable\"}}".into())
+    }
+
+    /// A peer translation stage with the manually selected source language
+    /// and the peer (system-language) target, exactly as the CLI builds it.
+    fn peer_stage(primary: ProviderConfig, backup: Option<ProviderConfig>) -> TranslationStage {
+        TranslationStage::new(
+            Translator::new(Some(primary), backup),
+            PromptSet::load(
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("assets")
+                    .join("prompts"),
+            )
+            .unwrap(),
+            "English",
+            "Russian",
+            InputChannel::Peer,
+            true,
+        )
+    }
+
+    /// ASR stub that returns whitespace-only text, as real models do for
+    /// silence or non-speech noise.
+    struct BlankPeerTranscriber;
+
+    impl SpeechTranscriber for BlankPeerTranscriber {
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: &str,
+            _cancelled: &CancelToken,
+        ) -> Result<TranscriptionReport, String> {
+            Ok(TranscriptionReport {
+                text: "  ".into(),
+                detected_language: Some(language.into()),
+                audio_seconds: samples.len() as f64 / 16_000.0,
+                decode_seconds: 0.0,
+                real_time_factor: 0.0,
+            })
+        }
+    }
+
+    /// One scripted peer smoke run with an attached translation stage,
+    /// rendered with `--translate` output enabled.
+    fn peer_translation_smoke<T: SpeechTranscriber>(
+        transcriber: T,
+        stage: TranslationStage,
+    ) -> (PeerSmokeResult, serde_json::Value) {
+        let helper = ScriptedHelper::new(vec![
+            mono_frame(&[0.5; 1536]),
+            PeerHelperEvent::TargetExited,
+        ]);
+        let (mut adapter, pipeline) = peer_smoke_fixture(
+            vec![vec![vrchat_snapshot(100, 5)]],
+            vec![Ok(ScriptedStart::new(helper).with_format(mono_16khz()))],
+            &[0.9, 0.9, 0.9],
+            transcriber,
+        );
+        let mut pipeline = pipeline.with_translation(stage);
+        let result = run_peer_smoke(&mut adapter, &mut pipeline, Duration::from_secs(60));
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en", true);
+        (result, envelope)
+    }
+
+    #[test]
+    fn peer_output_without_translate_is_source_only_and_contacts_nothing() {
+        // No translation stage is built without --translate, so there is no
+        // provider that peer text could leave the machine through.
+        let helper = ScriptedHelper::new(vec![
+            mono_frame(&[0.5; 1536]),
+            PeerHelperEvent::TargetExited,
+        ]);
+        let (mut adapter, mut pipeline) = peer_smoke_fixture(
+            vec![vec![vrchat_snapshot(100, 5)]],
+            vec![Ok(ScriptedStart::new(helper).with_format(mono_16khz()))],
+            &[0.9, 0.9, 0.9],
+            StubPeerTranscriber,
+        );
+        let result = run_peer_smoke(&mut adapter, &mut pipeline, Duration::from_secs(60));
+        assert_eq!(result.transcripts.len(), 1);
+        assert_eq!(result.transcripts[0].translation, None);
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en", false);
+        let utterance = &envelope["utterances"][0];
+        assert_eq!(utterance["text"], "en:1536");
+        assert!(utterance.get("translation").is_none());
+        assert!(utterance.get("translationError").is_none());
+    }
+
+    #[test]
+    fn peer_translation_primary_success_adds_translation_beside_the_source() {
+        let primary = FakePeerProvider::start(vec![peer_translation_success("privet")]);
+        let (result, envelope) = peer_translation_smoke(
+            StubPeerTranscriber,
+            peer_stage(primary.config("peer-primary-key"), None),
+        );
+        assert!(!result.has_errors());
+        let utterance = &envelope["utterances"][0];
+        // The immutable source text is always preserved beside the
+        // translation; only success adds translated fields.
+        assert_eq!(utterance["text"], "en:1536");
+        assert_eq!(utterance["translation"]["text"], "privet");
+        assert_eq!(utterance["translation"]["provider"], "primary");
+        assert_eq!(utterance["translation"]["targetLanguage"], "Russian");
+        assert!(utterance.get("translationError").is_none());
+
+        let requests = primary.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/v1/chat/completions");
+        let system = requests[0].body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("Source: English"));
+        assert!(system.contains("Target: Russian"));
+        assert!(system.contains("Channel: peer"));
+        let user = requests[0].body["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(user, "<input>\nen:1536\n</input>");
+    }
+
+    #[test]
+    fn peer_translation_primary_failure_falls_back_to_the_backup() {
+        let primary = FakePeerProvider::start(vec![peer_translation_failure()]);
+        let backup = FakePeerProvider::start(vec![peer_translation_success("backup privet")]);
+        let (result, envelope) = peer_translation_smoke(
+            StubPeerTranscriber,
+            peer_stage(
+                primary.config("peer-primary-key"),
+                Some(backup.config("peer-backup-key")),
+            ),
+        );
+        assert!(!result.has_errors());
+        let utterance = &envelope["utterances"][0];
+        assert_eq!(utterance["text"], "en:1536");
+        assert_eq!(utterance["translation"]["text"], "backup privet");
+        assert_eq!(utterance["translation"]["provider"], "backup");
+        assert_eq!(utterance["translation"]["targetLanguage"], "Russian");
+        assert_eq!(primary.finish().len(), 1);
+        assert_eq!(backup.finish().len(), 1);
+    }
+
+    #[test]
+    fn peer_translation_total_failure_keeps_the_source_and_reports_a_sanitized_error() {
+        let primary = FakePeerProvider::start(vec![peer_translation_failure()]);
+        let backup = FakePeerProvider::start(vec![peer_translation_failure()]);
+        let (result, envelope) = peer_translation_smoke(
+            StubPeerTranscriber,
+            peer_stage(
+                primary.config("peer-primary-key"),
+                Some(backup.config("peer-backup-key")),
+            ),
+        );
+        // A translation failure is not a pipeline failure: the run still
+        // succeeds and the completed JSON keeps the source text.
+        assert!(!result.has_errors());
+        let utterance = &envelope["utterances"][0];
+        assert_eq!(utterance["text"], "en:1536");
+        assert_eq!(utterance["translation"], serde_json::Value::Null);
+        let error = utterance["translationError"].as_str().unwrap();
+        assert!(error.contains("all translation providers failed"));
+        for forbidden in ["en:1536", "peer-primary-key", "peer-backup-key"] {
+            assert!(
+                !error.contains(forbidden),
+                "translationError disclosed {forbidden}"
+            );
+        }
+        // Peer output has no Chatbox route, translated or not.
+        assert!(utterance.get("chatboxText").is_none());
+        primary.finish();
+        backup.finish();
+    }
+
+    #[test]
+    fn peer_blank_asr_output_never_contacts_a_provider() {
+        // The fake serves no responses, so any request would surface as a
+        // translation error; the empty record list proves none was made.
+        let primary = FakePeerProvider::start(vec![]);
+        let (result, envelope) = peer_translation_smoke(
+            BlankPeerTranscriber,
+            peer_stage(primary.config("peer-primary-key"), None),
+        );
+        assert!(!result.has_errors());
+        let utterance = &envelope["utterances"][0];
+        assert_eq!(utterance["text"], "  ");
+        assert!(utterance.get("translation").is_none());
+        assert!(utterance.get("translationError").is_none());
+        assert!(primary.finish().is_empty());
+    }
+
+    #[test]
+    fn peer_translation_stage_uses_the_peer_target_setting() {
+        let root = TestRoot::new("peer-configured");
+        let paths = portable_paths(&root);
+        std::fs::create_dir_all(paths.settings_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.settings_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "translation": {
+                    "self_target_language": "en",
+                    "peer_target_language": "ru",
+                    "providers": {
+                        "primary": {
+                            "protocol": "openai",
+                            "base_url": "https://primary.invalid",
+                            "model": "primary-model",
+                            "secret": "translation_primary"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &paths.secrets_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 1,
+                "values": {"translation_primary": "sk-test"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let peer = load_peer_translation_stage(&paths, "en").unwrap();
+        assert_eq!(peer.target_language(), "Russian");
+        // The self stage keeps its own target setting: the shared provider
+        // policy did not change self behavior.
+        let self_stage = load_translation_stage(&paths, "en").unwrap();
+        assert_eq!(self_stage.target_language(), "English");
     }
 }

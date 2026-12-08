@@ -1,6 +1,6 @@
 //! Peer-channel pipeline: peer [`AudioChunk`]s -> stateful 16 kHz mono
 //! resampling -> an independent peer VAD session -> ASR -> immutable
-//! source-text results.
+//! source-text results, with an optional opt-in translation stage after ASR.
 //!
 //! Rules (see `docs/architecture.md` and `docs/preflight.md`):
 //!
@@ -38,8 +38,13 @@
 //! - Results are immutable source text with utterance ids and capture-epoch
 //!   metadata. A failure never discards completed results: errors carry
 //!   them in [`PeerPipelineError::completed`].
-//! - Peer output is source text only: no translation, no OSC Chatbox (peer
-//!   output is never Chatbox-eligible), no overlay or GUI routing.
+//! - Peer translation is explicitly opt-in through [`PeerPipeline::with_translation`].
+//!   The source report is always preserved: a successful translation is
+//!   attached beside it, a total provider failure attaches a sanitized
+//!   [`TranslationError`] and never substitutes partial or untranslated
+//!   fallback text, and blank ASR output never reaches a provider.
+//! - Peer output has no OSC Chatbox route (peer output is never
+//!   Chatbox-eligible) and no overlay or GUI routing.
 
 use std::path::Path;
 
@@ -47,8 +52,9 @@ use transcribe_cpp::CancelToken;
 
 use crate::domain::{AudioChunk, AudioSource};
 use crate::resample::{StreamingResampler, TARGET_SAMPLE_RATE};
-use crate::self_pipeline::SpeechTranscriber;
+use crate::self_pipeline::{SpeechTranscriber, TranslationStage, UtteranceTranslation};
 use crate::transcribe::{BackendSelection, GgufModel, TranscriptionReport};
+use crate::translate::TranslationError;
 use crate::utterance::{
     Assembled, UtteranceAssembler, finish_batch_failures, record_batch_failure,
 };
@@ -69,6 +75,10 @@ pub struct PeerTranscript {
     pub utterance_id: u64,
     pub capture_epoch: u64,
     pub report: TranscriptionReport,
+    /// `None` when peer translation is disabled or the ASR text is blank;
+    /// `Some(Err)` when every provider failed. The source report above is
+    /// always preserved beside it; peer output is never Chatbox-eligible.
+    pub translation: Option<Result<UtteranceTranslation, TranslationError>>,
 }
 
 /// A failed push or flush. `completed` carries every utterance that
@@ -101,6 +111,7 @@ pub struct PeerPipeline<E: FrameEngine, T: SpeechTranscriber> {
     gating: VadGating<E>,
     transcriber: T,
     language: String,
+    translation: Option<TranslationStage>,
     assembler: UtteranceAssembler,
     resampler: Option<StreamingResampler>,
     epoch: Option<u64>,
@@ -114,12 +125,21 @@ impl<E: FrameEngine, T: SpeechTranscriber> PeerPipeline<E, T> {
             gating,
             transcriber,
             language: language.into(),
+            translation: None,
             assembler: UtteranceAssembler::default(),
             resampler: None,
             epoch: None,
             sample_rate: None,
             max_utterance_samples: MAX_PEER_UTTERANCE_SAMPLES,
         }
+    }
+
+    /// Enable the opt-in translation stage for every completed utterance.
+    /// The source report is always preserved; a provider failure attaches a
+    /// sanitized error instead of replacing the source text.
+    pub fn with_translation(mut self, stage: TranslationStage) -> Self {
+        self.translation = Some(stage);
+        self
     }
 
     /// Override the utterance-length cap (see the module docs). Primarily
@@ -379,11 +399,24 @@ impl<E: FrameEngine, T: SpeechTranscriber> PeerPipeline<E, T> {
                         &self.language,
                         &CancelToken::new(),
                     ) {
-                        Ok(report) => completed.push(PeerTranscript {
-                            utterance_id: utterance.utterance_id,
-                            capture_epoch: epoch,
-                            report,
-                        }),
+                        Ok(report) => {
+                            let translation = if report.text.trim().is_empty() {
+                                // Blank ASR output is never sent to a
+                                // translation provider (it could fabricate an
+                                // answer) and keeps its source-only result.
+                                None
+                            } else {
+                                self.translation
+                                    .as_ref()
+                                    .map(|stage| stage.translate(&report.text))
+                            };
+                            completed.push(PeerTranscript {
+                                utterance_id: utterance.utterance_id,
+                                capture_epoch: epoch,
+                                report,
+                                translation,
+                            });
+                        }
                         Err(error) => {
                             // Keep processing the batch: later utterances are
                             // still assembled and transcribed. The assembler
@@ -411,17 +444,23 @@ impl<E: FrameEngine, T: SpeechTranscriber> PeerPipeline<E, T> {
 }
 
 /// Load the verified peer VAD (PuriPuly peer gating config) and the GGUF
-/// ASR model, wired into a [`PeerPipeline`].
+/// ASR model, wired into a [`PeerPipeline`]. The opt-in translation stage is
+/// attached only when the caller explicitly provides one.
 pub fn load(
     vad_path: &Path,
     asr_path: &Path,
     backend: BackendSelection,
     language: impl Into<String>,
+    translation: Option<TranslationStage>,
 ) -> Result<PeerPipeline<VadSessionEngine, GgufModel>, String> {
     let vad = VadModel::load_verified(vad_path)?;
     let gating = vad.open_gating(VadGatingConfig::peer_capture())?;
     let asr = GgufModel::load(asr_path, backend)?;
-    Ok(PeerPipeline::new(gating, asr, language))
+    let pipeline = PeerPipeline::new(gating, asr, language);
+    Ok(match translation {
+        Some(stage) => pipeline.with_translation(stage),
+        None => pipeline,
+    })
 }
 
 #[cfg(test)]
@@ -917,6 +956,100 @@ mod tests {
         let mut pipeline = pipeline(&[]);
         assert!(pipeline.flush().unwrap().is_empty());
         assert!(pipeline.flush().unwrap().is_empty());
+    }
+
+    /// ASR stub that returns whitespace-only text, as real models do for
+    /// silence or non-speech noise.
+    struct BlankTranscriber;
+
+    impl SpeechTranscriber for BlankTranscriber {
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: &str,
+            _cancelled: &CancelToken,
+        ) -> Result<TranscriptionReport, String> {
+            Ok(TranscriptionReport {
+                text: "  ".into(),
+                detected_language: Some(language.into()),
+                audio_seconds: samples.len() as f64 / f64::from(TARGET_SAMPLE_RATE),
+                decode_seconds: 0.0,
+                real_time_factor: 0.0,
+            })
+        }
+    }
+
+    fn prompts() -> crate::prompt::PromptSet {
+        crate::prompt::PromptSet::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join("prompts"),
+        )
+        .unwrap()
+    }
+
+    /// A peer translation stage with no configured providers: any provider
+    /// attempt fails deterministically with `NoProviders` and never touches
+    /// the network.
+    fn offline_peer_stage() -> TranslationStage {
+        TranslationStage::new(
+            crate::translate::Translator::new(None, None),
+            prompts(),
+            "Korean",
+            "English",
+            crate::prompt::InputChannel::Peer,
+            true,
+        )
+    }
+
+    #[test]
+    fn translation_is_disabled_by_default() {
+        let mut pipeline = pipeline(&[0.9, 0.9, 0.9]);
+        pipeline.push_chunk(speech_chunk(1, 0, 3)).unwrap();
+        let completed = pipeline.flush().unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].report.text, "en:1536");
+        assert_eq!(completed[0].translation, None);
+    }
+
+    #[test]
+    fn a_translation_failure_preserves_the_immutable_source_text() {
+        let gating = VadGating::new(
+            FakeEngine::scripted(&[0.9, 0.9, 0.9]),
+            VadGatingConfig::peer_capture(),
+        )
+        .unwrap();
+        let mut pipeline =
+            PeerPipeline::new(gating, StubTranscriber, "en").with_translation(offline_peer_stage());
+        pipeline.push_chunk(speech_chunk(1, 0, 3)).unwrap();
+        let completed = pipeline.flush().unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].utterance_id, 1);
+        assert_eq!(completed[0].capture_epoch, 1);
+        // The source report is untouched; the failure rides beside it.
+        assert_eq!(completed[0].report.text, "en:1536");
+        assert_eq!(
+            completed[0].translation,
+            Some(Err(TranslationError::NoProviders))
+        );
+    }
+
+    #[test]
+    fn blank_asr_output_never_reaches_a_provider() {
+        let gating = VadGating::new(
+            FakeEngine::scripted(&[0.9, 0.9, 0.9]),
+            VadGatingConfig::peer_capture(),
+        )
+        .unwrap();
+        let mut pipeline = PeerPipeline::new(gating, BlankTranscriber, "en")
+            .with_translation(offline_peer_stage());
+        pipeline.push_chunk(speech_chunk(1, 0, 3)).unwrap();
+        let completed = pipeline.flush().unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].report.text, "  ");
+        // With no providers configured, any provider call would surface as
+        // Some(Err(NoProviders)); None proves the stage was never invoked.
+        assert_eq!(completed[0].translation, None);
     }
 
     #[test]

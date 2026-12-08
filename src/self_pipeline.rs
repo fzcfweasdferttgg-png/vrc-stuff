@@ -112,7 +112,9 @@ impl TranslationStage {
         &self.target_name
     }
 
-    fn translate(&self, text: &str) -> Result<UtteranceTranslation, TranslationError> {
+    /// Translate one completed ASR text. Callers skip blank ASR output before
+    /// calling this so a provider is never asked to fabricate a translation.
+    pub fn translate(&self, text: &str) -> Result<UtteranceTranslation, TranslationError> {
         let request = TranslationRequest {
             source_name: self.source_name.clone(),
             target_name: self.target_name.clone(),
