@@ -7,9 +7,8 @@
 //! - `list-ok` / `list-error` / `list-garbage` / `list-hang`: process-list
 //!   behaviors;
 //! - `capture-error-<code>`: fail the capture with a stable error code;
-//! - `capture-ok`, `capture-s16`, `capture-gap`, `capture-discontinuity`,
-//!   `capture-format-drift`, `capture-eof`, `capture-burst`,
-//!   `capture-stderr-flood`: streaming behaviors;
+//! - `capture-ok`, `capture-s16`, `capture-burst`, `capture-stderr-flood`:
+//!   streaming behaviors;
 //! - `capture-no-handshake`, `capture-bad-protocol`, `capture-audio-first`,
 //!   `capture-echo-mismatch`, `capture-system-wide`: handshake violations;
 //! - `capture-stop-ok` (honors a `stop` stdin line), `capture-ignore-stop`
@@ -213,37 +212,6 @@ fn run_capture(script: &str) -> i32 {
             let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
             write_stdout(&audio(44_100, 2, 2, 1, 2, 0, &data));
             write_stdout(&target_exited(pid));
-            0
-        }
-        "capture-gap" => {
-            write_stdout(&hello());
-            write_stdout(&capture_started(pid, create_time, true, F32_FORMAT));
-            write_stdout(&f32_frame(0, false, 0.25));
-            write_stdout(&f32_frame(8, false, 0.5));
-            write_stdout(&f32_frame(12, false, 0.75));
-            write_stdout(&target_exited(pid));
-            0
-        }
-        "capture-discontinuity" => {
-            write_stdout(&hello());
-            write_stdout(&capture_started(pid, create_time, true, F32_FORMAT));
-            write_stdout(&f32_frame(0, false, 0.25));
-            write_stdout(&f32_frame(4, true, 0.5));
-            write_stdout(&target_exited(pid));
-            0
-        }
-        "capture-format-drift" => {
-            write_stdout(&hello());
-            write_stdout(&capture_started(pid, create_time, true, F32_FORMAT));
-            write_stdout(&f32_frame(0, false, 0.25));
-            let data = [0u8; 8];
-            write_stdout(&audio(44_100, 2, 2, 0, 2, 4, &data));
-            0
-        }
-        "capture-eof" => {
-            write_stdout(&hello());
-            write_stdout(&capture_started(pid, create_time, true, F32_FORMAT));
-            write_stdout(&f32_frame(0, false, 0.25));
             0
         }
         "capture-burst" => {

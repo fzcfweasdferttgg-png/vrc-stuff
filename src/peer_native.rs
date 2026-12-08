@@ -25,6 +25,11 @@
 //!   never dropped. The reader never stops draining stdout because the
 //!   channel is full: a stalled pipe would block the helper mid-flush and
 //!   lose audio inside WASAPI;
+//! - frame blocks are sanity-bounded by the adapter's
+//!   [`MAX_FRAME_BLOCK_SAMPLES`] before they are copied or queued, using the
+//!   negotiated encoding's bytes per sample; an oversized block is a terminal
+//!   source failure, so a broken helper cannot fill the bounded channel with
+//!   64 MiB envelopes;
 //! - stderr is drained on its own thread (a full stderr pipe would block the
 //!   child) and logged truncated at debug level. PCM and transcripts are
 //!   never logged: stdout content is decoded, never logged, and stderr
@@ -48,8 +53,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::peer_capture::{
-    DEFAULT_QUEUE_CHUNKS, PeerCaptureHelper, PeerCaptureHelperFactory, PeerCaptureStartError,
-    PeerFrame, PeerHelperEvent, PeerSampleEncoding, PeerStreamFormat, StartedPeerCapture,
+    DEFAULT_QUEUE_CHUNKS, MAX_FRAME_BLOCK_SAMPLES, PeerCaptureHelper, PeerCaptureHelperFactory,
+    PeerCaptureStartError, PeerFrame, PeerHelperEvent, PeerSampleEncoding, PeerStreamFormat,
+    StartedPeerCapture,
 };
 use crate::peer_resolver::{
     PlatformSupport, ProcessSnapshot, ProcessSnapshotPort, ResolvedPeerIdentity, SnapshotError,
@@ -499,10 +505,10 @@ fn list_processes(
                 "the peer capture helper could not be started: {error}"
             ))
         })?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| SnapshotError::new("the peer capture helper has no stdout"))?;
+    let Some(stdout) = child.stdout.take() else {
+        kill_and_reap(&mut child);
+        return Err(SnapshotError::new("the peer capture helper has no stdout"));
+    };
     let (tx, rx) = mpsc::sync_channel(1);
     let reader = thread::Builder::new()
         .name("peer-snapshot-reader".to_owned())
@@ -517,10 +523,16 @@ fn list_processes(
         })?;
     let result = match rx.recv_timeout(timeout) {
         Ok(result) => result,
-        Err(_) => {
+        Err(error) => {
             kill_and_reap(&mut child);
             let _ = reader.join();
-            return Err(SnapshotError::new("list-processes timed out"));
+            let message = match error {
+                RecvTimeoutError::Timeout => "list-processes timed out",
+                RecvTimeoutError::Disconnected => {
+                    "the snapshot reader ended without reporting a process list"
+                }
+            };
+            return Err(SnapshotError::new(message));
         }
     };
     // The helper exits after `process_list`; reap it either way. Killing a
@@ -787,6 +799,9 @@ impl EventSender {
 /// error. `first_sample` gaps and the header's own `discontinuity` flag both
 /// become a [`PeerHelperEvent::Discontinuity`] before the affected frame;
 /// the wire counter itself is never forwarded — the adapter stamps its own.
+/// Frame blocks are bounded by the adapter's [`MAX_FRAME_BLOCK_SAMPLES`]
+/// before they are copied or queued; an oversized block is terminal, so a
+/// broken helper cannot fill the bounded channel with 64 MiB envelopes.
 fn run_event_pump<R: Read>(
     reader: &mut R,
     wire_format: wire::StreamFormat,
@@ -794,6 +809,7 @@ fn run_event_pump<R: Read>(
     stopping: &AtomicBool,
 ) {
     let mut expected_first_sample: Option<u64> = None;
+    let bytes_per_sample = wire_format.sample_format.bytes_per_sample();
     loop {
         let envelope = match wire::read_envelope(reader) {
             Ok(Some(envelope)) => envelope,
@@ -829,6 +845,12 @@ fn run_event_pump<R: Read>(
                 if header.stream_format() != wire_format {
                     sender.terminal(PeerHelperEvent::SourceFailure(
                         "the capture stream format changed mid-run".to_owned(),
+                    ));
+                    return;
+                }
+                if data.len() / bytes_per_sample > MAX_FRAME_BLOCK_SAMPLES {
+                    sender.terminal(PeerHelperEvent::SourceFailure(
+                        "the capture helper sent an oversized audio frame".to_owned(),
                     ));
                     return;
                 }
@@ -1043,6 +1065,24 @@ impl Drop for NativePeerHelper {
     }
 }
 
+/// Failure cleanup for a start that never handed the helper to a caller:
+/// kill and reap the child, then join the threads. The event receiver is
+/// dropped before the reader is joined: a reader that finished its handshake
+/// after the caller's deadline may be blocked sending a terminal event into
+/// the full, unconsumed channel, and joining first would wait on that send
+/// forever.
+fn abort_failed_start(
+    child: &mut Child,
+    event_rx: Receiver<PeerHelperEvent>,
+    reader: JoinHandle<()>,
+    stderr: JoinHandle<StderrStats>,
+) {
+    kill_and_reap(child);
+    drop(event_rx);
+    let _ = reader.join();
+    let _ = stderr.join();
+}
+
 /// [`PeerCaptureHelperFactory`] backed by the helper's `capture` command.
 /// Spawns the owned helper, validates the handshake against the resolved
 /// identity, and hands the adapter a pull-based [`NativePeerHelper`].
@@ -1110,14 +1150,14 @@ impl PeerCaptureHelperFactory for NativePeerFactory {
                     "the peer capture helper could not be started: {error}"
                 ))
             })?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| setup_failed("the peer capture helper has no stdout"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| setup_failed("the peer capture helper has no stderr"))?;
+        let Some(stdout) = child.stdout.take() else {
+            kill_and_reap(&mut child);
+            return Err(setup_failed("the peer capture helper has no stdout"));
+        };
+        let Some(stderr) = child.stderr.take() else {
+            kill_and_reap(&mut child);
+            return Err(setup_failed("the peer capture helper has no stderr"));
+        };
 
         let stopping = Arc::new(AtomicBool::new(false));
         let dropped_frames = Arc::new(AtomicU64::new(0));
@@ -1178,23 +1218,17 @@ impl PeerCaptureHelperFactory for NativePeerFactory {
                 process_specific: info.process_specific,
             }),
             Ok(Err(error)) => {
-                kill_and_reap(&mut child);
-                let _ = reader.join();
-                let _ = stderr_thread.join();
+                abort_failed_start(&mut child, event_rx, reader, stderr_thread);
                 Err(error)
             }
             Err(RecvTimeoutError::Timeout) => {
-                kill_and_reap(&mut child);
-                let _ = reader.join();
-                let _ = stderr_thread.join();
+                abort_failed_start(&mut child, event_rx, reader, stderr_thread);
                 Err(setup_failed(
                     "the capture helper did not complete the handshake in time",
                 ))
             }
             Err(RecvTimeoutError::Disconnected) => {
-                kill_and_reap(&mut child);
-                let _ = reader.join();
-                let _ = stderr_thread.join();
+                abort_failed_start(&mut child, event_rx, reader, stderr_thread);
                 Err(setup_failed(
                     "the capture helper reader failed during the handshake",
                 ))
@@ -1396,6 +1430,27 @@ mod tests {
         for _ in 0..8 {
             payload.extend_from_slice(&fill.to_le_bytes());
         }
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(b"HXPC");
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// One stereo f32 audio envelope of `frame_count` silent frames, for
+    /// size-bound tests.
+    fn f32_silence_frame(frame_count: u32) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(28 + frame_count as usize * 8);
+        payload.extend_from_slice(&48_000u32.to_le_bytes());
+        payload.extend_from_slice(&2u16.to_le_bytes());
+        payload.extend_from_slice(&1u16.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&frame_count.to_le_bytes());
+        payload.extend_from_slice(&0u64.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.resize(28 + frame_count as usize * 8, 0);
         let mut out = Vec::with_capacity(12 + payload.len());
         out.extend_from_slice(b"HXPC");
         out.extend_from_slice(&1u16.to_le_bytes());
@@ -1905,6 +1960,33 @@ mod tests {
     }
 
     #[test]
+    fn pump_fails_on_an_oversized_frame() {
+        // Exactly the adapter's sanity bound is accepted; one sample beyond
+        // it is terminal before the block is copied or queued, and nothing
+        // after it is delivered.
+        let at_bound = f32_silence_frame((MAX_FRAME_BLOCK_SAMPLES / 2) as u32);
+        let over_bound = f32_silence_frame((MAX_FRAME_BLOCK_SAMPLES / 2 + 1) as u32);
+        let stream = stream_of(&[
+            &at_bound,
+            &over_bound,
+            &f32_frame(0, false, 0.5),
+            golden::TARGET_EXITED,
+        ]);
+        let (events, _) = pump(&stream, 16, false);
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            PeerHelperEvent::Frame(frame) => {
+                assert_eq!(frame.data.len(), MAX_FRAME_BLOCK_SAMPLES * 4);
+            }
+            other => panic!("expected a frame, got {other:?}"),
+        }
+        match &events[1] {
+            PeerHelperEvent::SourceFailure(reason) => assert!(reason.contains("oversized")),
+            other => panic!("expected a source failure, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn pump_reports_eof_without_a_terminal_message_unless_stopping() {
         let stream = stream_of(&[&f32_frame(0, false, 0.25)]);
         let (events, _) = pump(&stream, 16, false);
@@ -2158,6 +2240,58 @@ mod tests {
         let result = factory.start(&expected_identity());
         assert!(matches!(result, Err(PeerCaptureStartError::SetupFailed(_))));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_failed_start_releases_a_reader_blocked_on_a_terminal_send() {
+        // Deterministic stand-in for the handshake-timeout path: the caller
+        // has given up, the event channel is full and unconsumed, and the
+        // reader is parked sending a terminal event. Cleanup must drop the
+        // receiver before joining the reader; joining first would wait on
+        // the send forever.
+        let mut child = fake_command("list-hang")
+            .spawn(&[], Stdio::null(), Stdio::null(), Stdio::null())
+            .unwrap();
+        let (event_tx, event_rx) = mpsc::sync_channel(1);
+        event_tx.send(PeerHelperEvent::Discontinuity).unwrap();
+        let (parked_tx, parked_rx) = mpsc::sync_channel(0);
+        let reader = thread::Builder::new()
+            .name("peer-abort-reader".to_owned())
+            .spawn(move || {
+                let _ = parked_tx.send(());
+                let _ = event_tx.send(PeerHelperEvent::TargetExited);
+            })
+            .unwrap();
+        parked_rx.recv().unwrap();
+        let stderr = thread::spawn(StderrStats::default);
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("peer-abort".to_owned())
+            .spawn(move || {
+                abort_failed_start(&mut child, event_rx, reader, stderr);
+                let _ = done_tx.send(());
+            })
+            .unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("aborting a start must not wait on a send into a full channel");
+    }
+
+    #[test]
+    fn the_stderr_drain_keeps_a_flooding_helper_unblocked() {
+        // 5000 diagnostic lines exceed any pipe buffer: without the stderr
+        // drain thread the child would block mid-flood and never deliver its
+        // frame or terminal message.
+        let mut factory = NativePeerFactory::with_command(fake_command("capture-stderr-flood"));
+        let started = factory.start(&expected_identity()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut helper = started.helper;
+        assert_eq!(next_event(&mut helper, deadline), frame_event(0.25));
+        assert_eq!(
+            next_event(&mut helper, deadline),
+            PeerHelperEvent::TargetExited
+        );
+        helper.stop();
     }
 
     #[test]
