@@ -6,21 +6,14 @@ use transcribe_cpp::CancelToken;
 use crate::prompt::{InputChannel, PeerRequestKind, PromptSet};
 use crate::transcribe::{BackendSelection, GgufModel, TranscriptionReport};
 use crate::translate::{ProviderSlot, TranslationError, TranslationRequest, Translator};
+use crate::utterance::{
+    Assembled, UtteranceAssembler, finish_batch_failures, record_batch_failure,
+};
 use crate::vad::installed_puripuly_path;
 use crate::vad_runtime::{
     FrameEngine, VadEvent, VadFailure, VadGating, VadGatingConfig, VadModel, VadSessionEngine,
 };
 use std::path::Path;
-
-const MAX_BATCH_FAILURES: usize = 16;
-
-fn record_batch_failure(failures: &mut Vec<String>, suppressed: &mut usize, failure: String) {
-    if failures.len() < MAX_BATCH_FAILURES {
-        failures.push(failure);
-    } else {
-        *suppressed += 1;
-    }
-}
 
 pub trait SpeechTranscriber {
     fn transcribe(
@@ -140,12 +133,6 @@ impl TranslationStage {
     }
 }
 
-#[derive(Default)]
-struct UtteranceBuilder {
-    id: Option<u64>,
-    samples: Vec<f32>,
-}
-
 /// A failed push or flush. `completed` carries every utterance that finished
 /// before the failure (including utterances the VAD sealed into the failed
 /// batch), so a VAD/ASR error never discards finished audio or transcripts.
@@ -176,7 +163,7 @@ pub struct SelfPipeline<E: FrameEngine, T: SpeechTranscriber> {
     transcriber: T,
     language: String,
     translation: Option<TranslationStage>,
-    current: UtteranceBuilder,
+    assembler: UtteranceAssembler,
 }
 
 impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
@@ -186,7 +173,7 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
             transcriber,
             language: language.into(),
             translation: None,
-            current: UtteranceBuilder::default(),
+            assembler: UtteranceAssembler::default(),
         }
     }
 
@@ -233,7 +220,7 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
 
     pub fn reset(&mut self) {
         self.gating.reset();
-        self.current = UtteranceBuilder::default();
+        self.assembler.reset();
     }
 
     pub fn gating(&self) -> &VadGating<E> {
@@ -242,7 +229,7 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
 
     /// Assemble and transcribe every utterance in `events`. Failures (ASR
     /// errors, VAD desync) are aggregated instead of aborting the batch, so
-    /// later utterances are never dropped and the builder never desyncs;
+    /// later utterances are never dropped and the assembler never desyncs;
     /// they are reported in [`PipelineError`] together with every utterance
     /// that did complete.
     fn consume(
@@ -253,60 +240,12 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
         let mut failures: Vec<String> = Vec::new();
         let mut suppressed_failures = 0;
         for event in events {
-            match event {
-                VadEvent::SpeechStart {
-                    utterance_id,
-                    pre_roll,
-                    chunk,
-                } => {
-                    if let Some(in_flight) = self.current.id {
-                        // Never overwrite an unfinished utterance: its audio
-                        // would be lost. Record the desync and keep the
-                        // in-flight samples; the foreign utterance's chunks
-                        // and end are rejected by id below.
-                        record_batch_failure(
-                            &mut failures,
-                            &mut suppressed_failures,
-                            format!(
-                                "VAD started utterance {utterance_id} while utterance {in_flight} was still open"
-                            ),
-                        );
-                        continue;
-                    }
-                    self.current.id = Some(utterance_id);
-                    self.current.samples = pre_roll;
-                    self.current.samples.extend(chunk);
+            match self.assembler.push(event) {
+                Assembled::Pending => {}
+                Assembled::Desync(message) => {
+                    record_batch_failure(&mut failures, &mut suppressed_failures, message);
                 }
-                VadEvent::SpeechChunk {
-                    utterance_id,
-                    chunk,
-                } => {
-                    if self.current.id == Some(utterance_id) {
-                        self.current.samples.extend(chunk);
-                    } else {
-                        record_batch_failure(
-                            &mut failures,
-                            &mut suppressed_failures,
-                            format!(
-                                "VAD sent a chunk for utterance {utterance_id} while utterance {:?} was open",
-                                self.current.id
-                            ),
-                        );
-                    }
-                }
-                VadEvent::SpeechEnd { utterance_id, .. } => {
-                    if self.current.id != Some(utterance_id) {
-                        record_batch_failure(
-                            &mut failures,
-                            &mut suppressed_failures,
-                            format!(
-                                "VAD closed utterance {utterance_id} while utterance {:?} was open",
-                                self.current.id
-                            ),
-                        );
-                        continue;
-                    }
-                    let utterance = std::mem::take(&mut self.current);
+                Assembled::Completed(utterance) => {
                     match self.transcriber.transcribe(
                         &utterance.samples,
                         &self.language,
@@ -324,30 +263,29 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
                                     .map(|stage| stage.translate(&report.text))
                             };
                             completed.push(UtteranceTranscript {
-                                utterance_id,
+                                utterance_id: utterance.utterance_id,
                                 report,
                                 translation,
                             });
                         }
                         Err(error) => {
                             // Keep processing the batch: later utterances are
-                            // still assembled and transcribed. The builder was
-                            // already reset by the take above.
+                            // still assembled and transcribed. The assembler
+                            // was already cleared by the seal.
                             record_batch_failure(
                                 &mut failures,
                                 &mut suppressed_failures,
-                                format!("ASR failed for utterance {utterance_id}: {error}"),
+                                format!(
+                                    "ASR failed for utterance {}: {error}",
+                                    utterance.utterance_id
+                                ),
                             );
                         }
                     }
                 }
             }
         }
-        if suppressed_failures > 0 {
-            failures.push(format!(
-                "{suppressed_failures} additional pipeline failures were suppressed"
-            ));
-        }
+        finish_batch_failures(&mut failures, suppressed_failures);
         if failures.is_empty() {
             Ok(completed)
         } else {
