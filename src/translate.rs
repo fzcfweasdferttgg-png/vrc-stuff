@@ -269,14 +269,6 @@ impl Translator {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Whether at least one provider is configured right now. The translation
-    /// stage uses this to admit source text into history only when a provider
-    /// attempt can actually happen, matching PuriPuly's admission rule.
-    pub fn has_providers(&self) -> bool {
-        let providers = self.read_providers();
-        providers.primary.is_some() || providers.backup.is_some()
-    }
-
     /// Translate using primary, then backup only after primary fails.
     ///
     /// A newer call supersedes older in-flight calls. `Err` never contains an
@@ -286,6 +278,27 @@ impl Translator {
         &self,
         prompts: &PromptSet,
         request: &TranslationRequest,
+    ) -> Result<TranslationOutput, TranslationError> {
+        self.translate_admitted(prompts, request, || {})
+    }
+
+    /// Translate like [`Self::translate`], invoking `admit` exactly once when
+    /// a real provider attempt is about to start.
+    ///
+    /// The admission decision and the provider attempt share one provider
+    /// snapshot and one generation: `admit` runs only after the snapshot holds
+    /// at least one provider and this call is still current, immediately
+    /// before the first attempt. It never runs for `NoProviders` or for a
+    /// call superseded before any attempt, and it runs with no provider or
+    /// history lock held, so the closure may record history or take other
+    /// locks. A provider replacement after admission still supersedes the
+    /// completion; the attempt itself has already started with the admitted
+    /// snapshot, so admission and attempt cannot disagree.
+    pub fn translate_admitted(
+        &self,
+        prompts: &PromptSet,
+        request: &TranslationRequest,
+        admit: impl FnOnce(),
     ) -> Result<TranslationOutput, TranslationError> {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let providers = self.read_providers();
@@ -301,11 +314,15 @@ impl Translator {
         }
         let user = build_user_message(&request.text, &request.context, request.participants);
         let mut failures = Vec::new();
+        let mut admit = Some(admit);
         for (slot, config) in configured
             .into_iter()
             .filter_map(|(slot, config)| config.map(|config| (slot, config)))
         {
             self.ensure_current(generation)?;
+            if let Some(admit) = admit.take() {
+                admit();
+            }
             let result = self.attempt(prompts, request, &user, slot, &config);
             self.ensure_current(generation)?;
             match result {
@@ -600,6 +617,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
     use std::time::Instant;
@@ -1246,5 +1264,82 @@ mod tests {
         let output = translator.translate(&prompts(), &request()).unwrap();
         assert_eq!(output.provider, ProviderSlot::Backup);
         backup.finish();
+    }
+
+    #[test]
+    fn admission_runs_once_before_the_first_attempt_across_fallback() {
+        let primary = TestServer::start(vec![TestResponse::status(503, "unavailable")]);
+        let backup = TestServer::start(vec![openai_success("backup translation")]);
+        let translator = Translator::new(
+            Some(config(
+                TranslationProtocol::OpenAiChatCompletions,
+                primary.url(),
+                "primary-key",
+            )),
+            Some(config(
+                TranslationProtocol::OpenAiChatCompletions,
+                backup.url(),
+                "backup-key",
+            )),
+        );
+        let admissions = AtomicUsize::new(0);
+        let output = translator
+            .translate_admitted(&prompts(), &request(), || {
+                admissions.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        assert_eq!(output.provider, ProviderSlot::Backup);
+        // Admitted once before the primary attempt; the backup attempt of
+        // the same call does not re-admit.
+        assert_eq!(admissions.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.finish().len(), 1);
+        assert_eq!(backup.finish().len(), 1);
+    }
+
+    #[test]
+    fn no_providers_never_admits() {
+        let translator = Translator::new(None, None);
+        let admitted = AtomicBool::new(false);
+        let result = translator.translate_admitted(&prompts(), &request(), || {
+            admitted.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(result, Err(TranslationError::NoProviders));
+        assert!(!admitted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn replacement_at_admission_keeps_admission_and_attempt_on_one_snapshot() {
+        let admitted_server = TestServer::start(vec![openai_success("admitted snapshot")]);
+        // No queued responses: a correct run never connects here, and the
+        // accept thread exits immediately.
+        let replacement_server = TestServer::start(vec![]);
+        let translator = Translator::new(
+            Some(config(
+                TranslationProtocol::OpenAiChatCompletions,
+                admitted_server.url(),
+                "admitted-key",
+            )),
+            None,
+        );
+        let admissions = AtomicUsize::new(0);
+        let result = translator.translate_admitted(&prompts(), &request(), || {
+            admissions.fetch_add(1, Ordering::SeqCst);
+            // A settings change landing exactly at admission: the attempt
+            // still uses the snapshot admission was based on, and the
+            // completion is superseded.
+            translator.replace_providers(
+                Some(config(
+                    TranslationProtocol::OpenAiChatCompletions,
+                    replacement_server.url(),
+                    "replacement-key",
+                )),
+                None,
+            );
+        });
+        assert_eq!(result, Err(TranslationError::Stale));
+        assert_eq!(admissions.load(Ordering::SeqCst), 1);
+        // The attempt went to the admitted snapshot, never the replacement.
+        assert_eq!(admitted_server.finish().len(), 1);
+        assert!(replacement_server.finish().is_empty());
     }
 }

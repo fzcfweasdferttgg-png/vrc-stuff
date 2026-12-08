@@ -85,8 +85,11 @@ impl UtteranceTranscript {
 /// it before recording the current utterance (an utterance is never part of
 /// its own context) and records at admission, before the provider call, so a
 /// failed translation still leaves its source in history — PuriPuly Heart's
-/// admission rule. With no provider configured nothing is recorded. History
-/// locks are never held across a provider call.
+/// admission rule. Admission runs inside the translator, only when a real
+/// provider attempt is about to start with the same provider snapshot, so a
+/// concurrent provider replacement cannot split admission from the attempt;
+/// with no provider configured nothing is recorded. History locks are never
+/// held across a provider call.
 pub struct TranslationStage {
     translator: Translator,
     prompts: PromptSet,
@@ -148,13 +151,15 @@ impl TranslationStage {
         };
         // PuriPuly admits the source into history before the provider call,
         // so a failed translation still leaves its source as context for
-        // later turns. With no provider configured the request is never
-        // admitted and nothing is recorded.
-        if self.translator.has_providers() {
-            self.history.record(self.channel, text);
-        }
+        // later turns. The translator invokes the admission closure only
+        // when a real provider attempt will start, from the same provider
+        // snapshot and generation that perform the attempt, so a concurrent
+        // replace_providers can never produce record/no-attempt or
+        // no-record/success. With no provider configured nothing is recorded.
         self.translator
-            .translate(&self.prompts, &request)
+            .translate_admitted(&self.prompts, &request, || {
+                self.history.record(self.channel, text);
+            })
             .map(|output| UtteranceTranslation {
                 text: output.text,
                 provider: output.provider,
@@ -364,7 +369,7 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     struct FakeEngine {
         probability: f32,
@@ -664,6 +669,13 @@ mod tests {
 
     impl FakeProvider {
         fn start(responses: Vec<(u16, String)>) -> Self {
+            Self::start_with_delay(responses, Duration::ZERO)
+        }
+
+        /// Like [`Self::start`], but waits `delay` after recording each
+        /// request before responding, so tests can act while an attempt is
+        /// in flight.
+        fn start_with_delay(responses: Vec<(u16, String)>, delay: Duration) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let records = Arc::new(Mutex::new(Vec::new()));
@@ -673,6 +685,9 @@ mod tests {
                     let (mut stream, _) = listener.accept().unwrap();
                     let request = read_request(&mut stream);
                     server_records.lock().unwrap().push(request);
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
                     let reason = if status == 200 { "OK" } else { "ERROR" };
                     let response = format!(
                         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1006,5 +1021,39 @@ mod tests {
             requests[0].body["messages"][1]["content"].as_str().unwrap(),
             "<input>\nhello again\n</input>"
         );
+    }
+
+    #[test]
+    fn replacing_providers_mid_translation_keeps_admission_and_attempt_together() {
+        // The response is delayed so the replacement lands while the attempt
+        // is in flight.
+        let provider = FakeProvider::start_with_delay(
+            vec![translation_success("too late")],
+            Duration::from_millis(150),
+        );
+        let history = TranslationHistory::new();
+        let stage = stage(provider.config("primary-test-key"), None).with_history(history.clone());
+        let result = thread::scope(|scope| {
+            let running = scope.spawn(|| stage.translate("hello race"));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while provider.records.lock().unwrap().is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "translation attempt did not start"
+                );
+                thread::yield_now();
+            }
+            // The attempt is in flight, so admission already ran with the
+            // same provider snapshot. Replacing providers now must not split
+            // admission from the attempt.
+            stage.translator.replace_providers(None, None);
+            running.join().unwrap()
+        });
+        // The in-flight completion is superseded by the replacement.
+        assert_eq!(result, Err(TranslationError::Stale));
+        // Admission and attempt agree: the source was recorded exactly
+        // because one real attempt started with that snapshot.
+        assert_eq!(history.context(), "- [self] \"hello race\"");
+        assert_eq!(provider.finish().len(), 1);
     }
 }
