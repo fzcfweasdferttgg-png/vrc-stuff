@@ -21,6 +21,7 @@ pub mod self_pipeline;
 pub mod settings;
 pub mod transcribe;
 pub mod translate;
+pub mod translation_history;
 pub(crate) mod utterance;
 pub mod vad;
 pub mod vad_runtime;

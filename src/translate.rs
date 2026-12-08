@@ -269,6 +269,14 @@ impl Translator {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Whether at least one provider is configured right now. The translation
+    /// stage uses this to admit source text into history only when a provider
+    /// attempt can actually happen, matching PuriPuly's admission rule.
+    pub fn has_providers(&self) -> bool {
+        let providers = self.read_providers();
+        providers.primary.is_some() || providers.backup.is_some()
+    }
+
     /// Translate using primary, then backup only after primary fails.
     ///
     /// A newer call supersedes older in-flight calls. `Err` never contains an

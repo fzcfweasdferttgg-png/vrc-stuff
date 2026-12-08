@@ -6,6 +6,7 @@ use transcribe_cpp::CancelToken;
 use crate::prompt::{InputChannel, PeerRequestKind, PromptSet};
 use crate::transcribe::{BackendSelection, GgufModel, TranscriptionReport};
 use crate::translate::{ProviderSlot, TranslationError, TranslationRequest, Translator};
+use crate::translation_history::TranslationHistory;
 use crate::utterance::{
     Assembled, UtteranceAssembler, finish_batch_failures, record_batch_failure,
 };
@@ -79,7 +80,13 @@ impl UtteranceTranscript {
 ///
 /// The stage owns the primary/backup [`Translator`] and the existing
 /// [`PromptSet`]; each utterance becomes one [`TranslationRequest`] with the
-/// configured source/target names and channel.
+/// configured source/target names and channel. A bounded in-memory
+/// [`TranslationHistory`] supplies the `<context>` block: the stage snapshots
+/// it before recording the current utterance (an utterance is never part of
+/// its own context) and records at admission, before the provider call, so a
+/// failed translation still leaves its source in history — PuriPuly Heart's
+/// admission rule. With no provider configured nothing is recorded. History
+/// locks are never held across a provider call.
 pub struct TranslationStage {
     translator: Translator,
     prompts: PromptSet,
@@ -87,6 +94,7 @@ pub struct TranslationStage {
     target_name: String,
     channel: InputChannel,
     source_specified: bool,
+    history: TranslationHistory,
 }
 
 impl TranslationStage {
@@ -105,7 +113,17 @@ impl TranslationStage {
             target_name: target_name.into(),
             channel,
             source_specified,
+            history: TranslationHistory::new(),
         }
+    }
+
+    /// Attach a shared history handle. The future composition root hands one
+    /// handle to the self and peer stages so both channels see each other's
+    /// recent source text, like PuriPuly's integrated context. Without this
+    /// the stage keeps its own private history.
+    pub fn with_history(mut self, history: TranslationHistory) -> Self {
+        self.history = history;
+        self
     }
 
     pub fn target_language(&self) -> &str {
@@ -115,6 +133,9 @@ impl TranslationStage {
     /// Translate one completed ASR text. Callers skip blank ASR output before
     /// calling this so a provider is never asked to fabricate a translation.
     pub fn translate(&self, text: &str) -> Result<UtteranceTranslation, TranslationError> {
+        // Snapshot before recording: the current utterance is never part of
+        // its own context.
+        let context = self.history.context();
         let request = TranslationRequest {
             source_name: self.source_name.clone(),
             target_name: self.target_name.clone(),
@@ -122,9 +143,16 @@ impl TranslationStage {
             source_specified: self.source_specified,
             peer_kind: PeerRequestKind::Normal,
             text: text.to_owned(),
-            context: String::new(),
+            context,
             participants: None,
         };
+        // PuriPuly admits the source into history before the provider call,
+        // so a failed translation still leaves its source as context for
+        // later turns. With no provider configured the request is never
+        // admitted and nothing is recorded.
+        if self.translator.has_providers() {
+            self.history.record(self.channel, text);
+        }
         self.translator
             .translate(&self.prompts, &request)
             .map(|output| UtteranceTranslation {
@@ -846,5 +874,137 @@ mod tests {
         let completed = complete_one_utterance(&mut pipeline);
         assert_eq!(completed.translation, None);
         assert_eq!(completed.chatbox_text(), None);
+    }
+
+    #[test]
+    fn a_second_request_sees_the_first_utterance_as_context() {
+        let primary = FakeProvider::start(vec![
+            translation_success("first translation"),
+            translation_success("second translation"),
+        ]);
+        let mut pipeline = pipeline(Some(stage(primary.config("primary-test-key"), None)));
+        let first = complete_one_utterance(&mut pipeline);
+        let second = complete_one_utterance(&mut pipeline);
+        assert_eq!(first.chatbox_text(), Some("first translation"));
+        assert_eq!(second.chatbox_text(), Some("second translation"));
+
+        let requests = primary.finish();
+        assert_eq!(requests.len(), 2);
+        // The first request has no context: the history starts empty and an
+        // utterance is never part of its own context.
+        assert_eq!(
+            requests[0].body["messages"][1]["content"].as_str().unwrap(),
+            "<input>\nen:1024\n</input>"
+        );
+        // The second request sees the first utterance's source text.
+        assert_eq!(
+            requests[1].body["messages"][1]["content"].as_str().unwrap(),
+            "<context>\n- [self] \"en:1024\"\n</context>\n\n<input>\nen:1024\n</input>"
+        );
+    }
+
+    #[test]
+    fn a_failed_translation_still_leaves_its_source_in_history() {
+        let primary = FakeProvider::start(vec![translation_failure(), translation_failure()]);
+        let backup = FakeProvider::start(vec![translation_failure(), translation_failure()]);
+        let mut pipeline = pipeline(Some(stage(
+            primary.config("primary-test-key"),
+            Some(backup.config("backup-test-key")),
+        )));
+        let first = complete_one_utterance(&mut pipeline);
+        let second = complete_one_utterance(&mut pipeline);
+        // Both translations failed; the failure stays error-only and never
+        // becomes Chatbox-eligible.
+        assert!(matches!(first.translation, Some(Err(_))));
+        assert!(matches!(second.translation, Some(Err(_))));
+        assert_eq!(first.chatbox_text(), None);
+        assert_eq!(second.chatbox_text(), None);
+
+        let requests = primary.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].body["messages"][1]["content"].as_str().unwrap(),
+            "<input>\nen:1024\n</input>"
+        );
+        // PuriPuly admits the source into history before the provider call,
+        // so the failed first utterance is still context for the second
+        // request.
+        assert_eq!(
+            requests[1].body["messages"][1]["content"].as_str().unwrap(),
+            "<context>\n- [self] \"en:1024\"\n</context>\n\n<input>\nen:1024\n</input>"
+        );
+        backup.finish();
+    }
+
+    #[test]
+    fn self_and_peer_stages_can_share_one_history() {
+        let provider = FakeProvider::start(vec![
+            translation_success("self translation"),
+            translation_success("peer translation"),
+        ]);
+        let history = TranslationHistory::new();
+        let self_stage =
+            stage(provider.config("primary-test-key"), None).with_history(history.clone());
+        let peer_stage = TranslationStage::new(
+            Translator::new(Some(provider.config("primary-test-key")), None),
+            prompts(),
+            "Korean",
+            "English",
+            InputChannel::Peer,
+            true,
+        )
+        .with_history(history.clone());
+        let self_translation = self_stage.translate("hello from self").unwrap();
+        let peer_translation = peer_stage.translate("hello from peer").unwrap();
+        assert_eq!(self_translation.text, "self translation");
+        assert_eq!(peer_translation.text, "peer translation");
+
+        let requests = provider.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].body["messages"][1]["content"].as_str().unwrap(),
+            "<input>\nhello from self\n</input>"
+        );
+        // The peer request sees the self utterance with its channel label.
+        assert_eq!(
+            requests[1].body["messages"][1]["content"].as_str().unwrap(),
+            "<context>\n- [self] \"hello from self\"\n</context>\n\n<input>\nhello from peer\n</input>"
+        );
+        // The shared handle holds both channels in chronological order.
+        assert_eq!(
+            history.context(),
+            "- [self] \"hello from self\"\n- [peer] \"hello from peer\""
+        );
+    }
+
+    #[test]
+    fn without_providers_nothing_is_recorded_in_history() {
+        let history = TranslationHistory::new();
+        let offline = TranslationStage::new(
+            Translator::new(None, None),
+            prompts(),
+            "Korean",
+            "English",
+            InputChannel::SelfUser,
+            true,
+        )
+        .with_history(history.clone());
+        assert_eq!(
+            offline.translate("hello from self"),
+            Err(TranslationError::NoProviders)
+        );
+        // PuriPuly admits context only for requests that can reach a
+        // provider, so an unavailable translation records nothing.
+        assert_eq!(history.context(), "");
+
+        let provider = FakeProvider::start(vec![translation_success("translation")]);
+        let online = stage(provider.config("primary-test-key"), None).with_history(history);
+        online.translate("hello again").unwrap();
+        let requests = provider.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].body["messages"][1]["content"].as_str().unwrap(),
+            "<input>\nhello again\n</input>"
+        );
     }
 }
