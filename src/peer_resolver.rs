@@ -182,6 +182,10 @@ pub enum PeerUnavailable {
     NoProcess,
     Ambiguous,
     Ineligible,
+    /// The process table itself could not be read (helper spawn, timeout, or
+    /// protocol failure). Never report this as `NoProcess`: the system state
+    /// is unknown, not empty.
+    SnapshotFailed,
 }
 
 impl fmt::Display for PeerUnavailable {
@@ -195,12 +199,41 @@ impl fmt::Display for PeerUnavailable {
             Self::Ineligible => {
                 "the VRChat process cannot be captured (owned by another user or missing a process identity)"
             }
+            Self::SnapshotFailed => "the process table could not be read",
         };
         formatter.write_str(message)
     }
 }
 
 impl std::error::Error for PeerUnavailable {}
+
+/// Why a process snapshot could not be obtained at all. Per-process query
+/// failures inside a successful snapshot degrade to incomplete rows instead;
+/// this error means the table itself is unavailable.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotError {
+    message: String,
+}
+
+impl SnapshotError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    pub fn detail(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "process snapshot failed: {}", self.message)
+    }
+}
+
+impl std::error::Error for SnapshotError {}
 
 /// A resolved identity failed validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -285,9 +318,12 @@ impl PeerResolution {
 }
 
 /// Raw process table provider. The native adapter enumerates Windows
-/// processes; tests script tables through [`ScriptedSnapshots`].
+/// processes through the capture helper; tests script tables through
+/// [`ScriptedSnapshots`]. A failed snapshot is an [`SnapshotError`], never
+/// an empty table: resolution reports
+/// [`PeerUnavailable::SnapshotFailed`] rather than `NoProcess`.
 pub trait ProcessSnapshotPort {
-    fn snapshots(&mut self) -> Vec<ProcessSnapshot>;
+    fn snapshots(&mut self) -> Result<Vec<ProcessSnapshot>, SnapshotError>;
 }
 
 /// Resolves the one capturable VRChat process from raw snapshots.
@@ -324,7 +360,11 @@ impl<P: ProcessSnapshotPort> PeerResolver<P> {
         if !self.platform.is_supported() {
             return PeerResolution::unavailable(PeerUnavailable::UnsupportedPlatform);
         }
-        let inventory = inventory(&self.snapshots.snapshots());
+        let snapshots = match self.snapshots.snapshots() {
+            Ok(snapshots) => snapshots,
+            Err(_) => return PeerResolution::unavailable(PeerUnavailable::SnapshotFailed),
+        };
+        let inventory = inventory(&snapshots);
         match inventory.eligible_roots.len() {
             0 if inventory.vrchat_ineligible => {
                 PeerResolution::unavailable(PeerUnavailable::Ineligible)
@@ -349,24 +389,36 @@ impl<P: ProcessSnapshotPort> PeerResolver<P> {
 /// Scripted snapshot source for tests and pipeline checks: each call
 /// consumes the next scripted table and repeats the last one once the
 /// script runs out, so a stable system needs a single entry. Needs no
-/// VRChat or Win32.
-#[derive(Default)]
+/// VRChat or Win32. A scripted `Err` simulates a broken snapshot provider
+/// (helper spawn/timeout/protocol failure).
 pub struct ScriptedSnapshots {
-    script: VecDeque<Vec<ProcessSnapshot>>,
-    last: Vec<ProcessSnapshot>,
+    script: VecDeque<Result<Vec<ProcessSnapshot>, SnapshotError>>,
+    last: Result<Vec<ProcessSnapshot>, SnapshotError>,
+}
+
+impl Default for ScriptedSnapshots {
+    fn default() -> Self {
+        Self::fallible(Vec::new())
+    }
 }
 
 impl ScriptedSnapshots {
+    /// An infallible script: every entry is a successful table.
     pub fn new(script: Vec<Vec<ProcessSnapshot>>) -> Self {
+        Self::fallible(script.into_iter().map(Ok).collect())
+    }
+
+    /// A script that may contain snapshot failures.
+    pub fn fallible(script: Vec<Result<Vec<ProcessSnapshot>, SnapshotError>>) -> Self {
         Self {
             script: script.into(),
-            last: Vec::new(),
+            last: Ok(Vec::new()),
         }
     }
 }
 
 impl ProcessSnapshotPort for ScriptedSnapshots {
-    fn snapshots(&mut self) -> Vec<ProcessSnapshot> {
+    fn snapshots(&mut self) -> Result<Vec<ProcessSnapshot>, SnapshotError> {
         if let Some(next) = self.script.pop_front() {
             self.last = next;
         }
@@ -653,10 +705,42 @@ mod tests {
     #[test]
     fn scripted_snapshots_consume_then_repeat_the_last_table() {
         let mut snapshots = ScriptedSnapshots::new(vec![vec![vrchat(100, None, 5)]]);
-        assert_eq!(snapshots.snapshots().len(), 1);
-        assert_eq!(snapshots.snapshots().len(), 1);
+        assert_eq!(snapshots.snapshots().unwrap().len(), 1);
+        assert_eq!(snapshots.snapshots().unwrap().len(), 1);
         let mut empty = ScriptedSnapshots::default();
-        assert!(empty.snapshots().is_empty());
+        assert!(empty.snapshots().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_snapshot_is_snapshot_failed_never_no_process() {
+        let mut resolver = PeerResolver::new(
+            ScriptedSnapshots::fallible(vec![Err(SnapshotError::new("helper exploded"))]),
+            PlatformSupport::Supported,
+        );
+        let resolution = resolver.resolve_for_start();
+        assert!(!resolution.available());
+        assert_eq!(
+            resolution.unavailable_reason(),
+            Some(PeerUnavailable::SnapshotFailed)
+        );
+        // The failure repeats once the script runs out, like a stable table.
+        assert_eq!(
+            resolver.resolve_for_retry().unavailable_reason(),
+            Some(PeerUnavailable::SnapshotFailed)
+        );
+        // A later healthy table resolves normally again.
+        let mut recovering = PeerResolver::new(
+            ScriptedSnapshots::fallible(vec![
+                Err(SnapshotError::new("transient")),
+                Ok(vec![vrchat(100, None, 5)]),
+            ]),
+            PlatformSupport::Supported,
+        );
+        assert_eq!(
+            recovering.resolve_for_start().unavailable_reason(),
+            Some(PeerUnavailable::SnapshotFailed)
+        );
+        assert_eq!(recovering.resolve_for_retry().identity().unwrap().pid, 100);
     }
 
     #[test]

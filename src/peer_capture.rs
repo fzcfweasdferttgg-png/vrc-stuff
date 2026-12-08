@@ -801,7 +801,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::peer_resolver::{PlatformSupport, ProcessSnapshot, ScriptedSnapshots};
+    use crate::peer_resolver::{
+        PlatformSupport, ProcessSnapshot, ScriptedSnapshots, SnapshotError,
+    };
 
     fn vrchat(pid: u32, ticks: u64) -> ProcessSnapshot {
         ProcessSnapshot::current_user(pid, None, r"C:\Games\VRChat\VRChat.exe", ticks)
@@ -1341,6 +1343,25 @@ mod tests {
         assert_eq!(
             adapter.start(PeerCaptureTarget::VrchatProcess),
             Err(PeerStartError::Unavailable(PeerUnavailable::Ambiguous))
+        );
+    }
+
+    #[test]
+    fn a_snapshot_failure_never_masquerades_as_no_process() {
+        let resolver = PeerResolver::new(
+            ScriptedSnapshots::fallible(vec![Err(SnapshotError::new("helper timed out"))]),
+            PlatformSupport::Supported,
+        );
+        let mut adapter = PeerCaptureAdapter::new(resolver, ScriptedHelperFactory::new(vec![]));
+        assert_eq!(
+            adapter.start(PeerCaptureTarget::VrchatProcess),
+            Err(PeerStartError::Unavailable(PeerUnavailable::SnapshotFailed))
+        );
+        assert_eq!(adapter.phase(), PeerCapturePhase::Idle);
+        // Refresh reports the same failure without disturbing state.
+        assert_eq!(
+            adapter.refresh().unwrap(),
+            PeerRefresh::ResolutionUnavailable(PeerUnavailable::SnapshotFailed)
         );
     }
 

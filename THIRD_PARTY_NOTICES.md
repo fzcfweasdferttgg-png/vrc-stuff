@@ -33,6 +33,15 @@ Vulkan only. CUDA features and payloads are not enabled.
 
 Used for OSC Chatbox and typing packet encoding.
 
+## windows-version
+
+- Project: https://github.com/microsoft/windows-rs
+- Version: 0.101.0
+- License: MIT OR Apache-2.0
+
+Used to read the real Windows build number (`RtlGetVersion`) for the
+process-loopback platform gate in `src/peer_native.rs`.
+
 ## ProcTap
 
 - Project: https://github.com/m96-chan/ProcTap
