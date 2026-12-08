@@ -10,6 +10,7 @@ publish = false
 cpal = "0.18"
 flexi_logger = { version = "0.32", default-features = false, features = ["json"] }
 hound = "3.5.1"
+jiff = "1.1"
 log = "0.4"
 rosc = { version = "0.11", default-features = false }
 rubato = "5.0.1"

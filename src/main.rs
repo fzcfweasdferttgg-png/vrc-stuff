@@ -21,6 +21,7 @@ use hex_vrc::peer_pipeline::{PeerPipeline, PeerTranscript, load as load_peer_pip
 use hex_vrc::peer_resolver::{PeerResolver, ProcessSnapshotPort};
 use hex_vrc::prompt::{InputChannel, PromptSet};
 use hex_vrc::resample::resample;
+use hex_vrc::scene_log::{SceneLogConfig, SceneLogWorker, default_vrchat_log_directory};
 use hex_vrc::secret::SecretsFile;
 use hex_vrc::self_pipeline::{
     PipelineError, SpeechTranscriber, TranslationStage, UtteranceTranscript, default_vad_path,
@@ -367,11 +368,13 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             if use_vad {
                 let paths = AppPaths::discover()?;
                 let vad_path = default_vad_path(&paths.models_dir);
-                let translation = if translate {
-                    Some(load_translation_stage(&paths, &language)?)
-                } else {
-                    None
-                };
+                let (translation, mut scene_worker) = opt_in_translation(
+                    translate,
+                    &paths,
+                    &language,
+                    false,
+                    default_vrchat_log_directory(),
+                )?;
                 let mut pipeline = load_pipeline(
                     &vad_path,
                     &model,
@@ -395,6 +398,11 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     };
                 merge(pipeline.push_samples(&samples));
                 merge(pipeline.flush());
+                // Every utterance has been translated; the scene worker is no
+                // longer needed and is stopped before output and teardown.
+                if let Some(worker) = &mut scene_worker {
+                    worker.shutdown();
+                }
                 let osc_error = match osc_address {
                     Some(destination) => publish_chatbox(&completed, destination).err(),
                     None => None,
@@ -570,11 +578,13 @@ fn run_peer_transcribe(
     let vad_path = default_vad_path(&paths.models_dir);
     // Load the pipeline before capture starts: audio is never captured for
     // a model that cannot transcribe it.
-    let translation = if translate {
-        Some(load_peer_translation_stage(&paths, language)?)
-    } else {
-        None
-    };
+    let (translation, mut scene_worker) = opt_in_translation(
+        translate,
+        &paths,
+        language,
+        true,
+        default_vrchat_log_directory(),
+    )?;
     let mut pipeline = load_peer_pipeline(&vad_path, model, backend, language, translation)?;
     let resolver = PeerResolver::new(
         NativeProcessSnapshotPort::new(helper_path.clone()),
@@ -582,6 +592,11 @@ fn run_peer_transcribe(
     );
     let mut adapter = PeerCaptureAdapter::new(resolver, NativePeerFactory::new(helper_path));
     let result = run_peer_smoke(&mut adapter, &mut pipeline, duration);
+    // Capture and translation are done; stop the scene worker before the
+    // envelope is printed and the command tears down.
+    if let Some(worker) = &mut scene_worker {
+        worker.shutdown();
+    }
     println!(
         "{}",
         peer_smoke_envelope(&result, duration, language, translate)
@@ -1060,6 +1075,44 @@ fn load_peer_translation_stage(
     ))
 }
 
+/// Build the opt-in translation stage and its read-only VRChat scene worker
+/// for one command. `translate == false` builds nothing: no provider is
+/// configured, no scene tailer starts, and no VRChat log is ever read. With
+/// translation enabled the scene provider is attached to the stage; scene
+/// discovery is best-effort, so a tailer that cannot start leaves the stage
+/// without a `People: N` count instead of failing translation. The returned
+/// worker must be shut down before the command tears down (its `Drop` is the
+/// backstop).
+fn opt_in_translation(
+    translate: bool,
+    paths: &AppPaths,
+    source_language: &str,
+    peer: bool,
+    log_directory: PathBuf,
+) -> Result<(Option<TranslationStage>, Option<SceneLogWorker>), String> {
+    if !translate {
+        return Ok((None, None));
+    }
+    let stage = if peer {
+        load_peer_translation_stage(paths, source_language)?
+    } else {
+        load_translation_stage(paths, source_language)?
+    };
+    let config = SceneLogConfig::new(log_directory);
+    let snapshots = NativeProcessSnapshotPort::new(peer_helper_path(&paths.native_dir));
+    let (stage, worker) = match SceneLogWorker::start(config, snapshots) {
+        Ok(worker) => {
+            let stage = stage.with_scene_provider(worker.provider());
+            (stage, Some(worker))
+        }
+        Err(error) => {
+            eprintln!("hex-vrc: the VRChat scene tailer could not start: {error}");
+            (stage, None)
+        }
+    };
+    Ok((Some(stage), worker))
+}
+
 /// Validate one provider slot. An invalid slot is reported in `problems` and
 /// dropped instead of failing the whole stage, so the other slot stays usable.
 fn select_provider(
@@ -1230,7 +1283,7 @@ fn language_name(code: &str) -> String {
 
 fn print_usage() {
     println!(
-        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] [--translate] [--osc [--osc-address <addr>]] <wav>\n  hex-vrc peer-transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--duration <seconds>] [--helper <path>] [--translate]\n\n--translate opts into the translation stage (self pipeline requires --vad).\nPrimary/backup providers come from translation.providers in the portable\nsettings.json and API keys from secrets.json; keys are never CLI arguments.\n--osc publishes Chatbox-eligible self text to VRChat (default 127.0.0.1:9000).\npeer-transcribe captures VRChat process audio through the native peer capture\nhelper for a bounded duration (default 10 s, max 300 s) and prints peer\nsource-text JSON. Peer translation is separately opt-in: without --translate\nno peer text leaves the machine, and with it the peer target language comes\nfrom translation.peer_target_language (default: the Windows system language).\nPeer output is never sent to OSC.",
+        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] [--translate] [--osc [--osc-address <addr>]] <wav>\n  hex-vrc peer-transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--duration <seconds>] [--helper <path>] [--translate]\n\n--translate opts into the translation stage (self pipeline requires --vad).\nPrimary/backup providers come from translation.providers in the portable\nsettings.json and API keys from secrets.json; keys are never CLI arguments.\nWith --translate the VRChat scene (People: N) is read read-only from\nVRChat's own output_log files when available; without it no VRChat log is\nread. --osc publishes Chatbox-eligible self text to VRChat (default 127.0.0.1:9000).\npeer-transcribe captures VRChat process audio through the native peer capture\nhelper for a bounded duration (default 10 s, max 300 s) and prints peer\nsource-text JSON. Peer translation is separately opt-in: without --translate\nno peer text leaves the machine, and with it the peer target language comes\nfrom translation.peer_target_language (default: the Windows system language).\nPeer output is never sent to OSC.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -1750,6 +1803,84 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("no providers"));
+    }
+
+    #[test]
+    fn disabled_translation_starts_no_scene_tailer() {
+        let root = TestRoot::new("scene-gating");
+        let paths = portable_paths(&root);
+        let log_directory = root.0.join("vrchat-logs");
+        std::fs::create_dir_all(&log_directory).unwrap();
+        for peer in [false, true] {
+            let (stage, worker) =
+                opt_in_translation(false, &paths, "ko", peer, log_directory.clone()).unwrap();
+            // Without --translate there is no stage and no scene worker, so
+            // no VRChat log is ever read.
+            assert!(stage.is_none());
+            assert!(worker.is_none());
+        }
+    }
+
+    #[test]
+    fn an_opted_in_translation_stage_reads_the_scene_provider() {
+        let root = TestRoot::new("scene-opted-in");
+        let paths = portable_paths(&root);
+        let provider = FakePeerProvider::start(vec![peer_translation_success("privet")]);
+        std::fs::create_dir_all(paths.settings_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.settings_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "translation": {
+                    "self_target_language": "en",
+                    "providers": {
+                        "primary": {
+                            "protocol": "openai",
+                            "base_url": provider.url,
+                            "model": "translation-model",
+                            "secret": "translation_primary"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &paths.secrets_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 1,
+                "values": {"translation_primary": "sk-test"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let log_directory = root.0.join("vrchat-logs");
+        std::fs::create_dir_all(&log_directory).unwrap();
+
+        let (stage, worker) = opt_in_translation(true, &paths, "en", false, log_directory).unwrap();
+        let stage = stage.unwrap();
+        let mut worker = worker.unwrap();
+        // Stop the tailer before driving the tracker, so its polls cannot
+        // interfere; the shared tracker keeps working after shutdown.
+        worker.shutdown();
+        let tracker = worker.tracker();
+        tracker.on_event(&hex_vrc::scene::SceneEvent::InstanceTransition);
+        tracker.on_event(&hex_vrc::scene::SceneEvent::PlayerJoined("usr_self".into()));
+        tracker.on_event(&hex_vrc::scene::SceneEvent::PlayerJoined(
+            "usr_other".into(),
+        ));
+        tracker.on_event(&hex_vrc::scene::SceneEvent::LocalPlayerInitialized);
+        tracker.settle_if_quiet();
+
+        let translation = stage.translate("hello from self").unwrap();
+        assert_eq!(translation.text, "privet");
+        let requests = provider.finish();
+        assert_eq!(requests.len(), 1);
+        // The attached scene provider contributes the ready roster count.
+        assert_eq!(
+            requests[0].body["messages"][1]["content"].as_str().unwrap(),
+            "<scene>\nPeople: 2\n</scene>\n\n<input>\nhello from self\n</input>"
+        );
     }
 
     const PEER_TEST_FRAME: usize = 512;

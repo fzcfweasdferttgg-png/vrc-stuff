@@ -33,6 +33,14 @@ Vulkan only. CUDA features and payloads are not enabled.
 
 Used for OSC Chatbox and typing packet encoding.
 
+## Jiff
+
+- Project: https://github.com/BurntSushi/jiff
+- Version: 1.1.0
+- License: Unlicense OR MIT
+
+Used for VRChat log timestamp parsing in `src/scene_log.rs`.
+
 ## windows-version
 
 - Project: https://github.com/microsoft/windows-rs

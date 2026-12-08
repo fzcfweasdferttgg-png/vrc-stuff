@@ -382,6 +382,7 @@ dependencies = [
  "cpal",
  "flexi_logger",
  "hound",
+ "jiff",
  "log",
  "rosc",
  "rubato",

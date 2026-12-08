@@ -28,9 +28,9 @@
 //! - The envelope check accepts ASCII digits and whitespace only (Python's
 //!   `\d`/`\s` are Unicode-aware). Real VRChat logs are ASCII; every PuriPuly
 //!   parser test vector behaves identically.
-//! - Log-file discovery and tailing are out of scope for this increment; the
-//!   future tailer feeds single lines without their terminator, as PuriPuly's
-//!   scene service does.
+//! - Log-file discovery and tailing live in `scene_log` (the live provider
+//!   increment); that tailer feeds single lines without their terminator,
+//!   as PuriPuly's scene service does.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -411,6 +411,19 @@ impl ScenePresenceTracker {
         self.status = SceneStatus::Degraded;
     }
 
+    /// The VRChat process (the log source) is gone or currently
+    /// unobservable: publish `unavailable` and drop the roster, like
+    /// PuriPuly's scene service publishing its unavailable snapshot when no
+    /// VRChat process exists. Unlike [`Self::on_left_room`] no leave
+    /// suppression is armed: no further log lines arrive until a lifecycle
+    /// rebuild replays the log from the start.
+    pub fn mark_unavailable(&mut self) {
+        self.members.clear();
+        self.status = SceneStatus::Unavailable;
+        self.local_initialized = false;
+        self.leaves_suppressed = false;
+    }
+
     /// Promote a syncing roster to ready only when it is non-empty and the
     /// local player has initialized; every other state is left untouched.
     pub fn settle_if_quiet(&mut self) {
@@ -451,7 +464,7 @@ impl fmt::Debug for ScenePresenceTracker {
 
 /// Narrow thread-safe port through which consumers (today: the translation
 /// stage) read the current scene. Implementations must be cheap and must not
-/// block on I/O; the future log tailer publishes into a
+/// block on I/O; the log tailer (`scene_log`) publishes into a
 /// [`SharedSceneTracker`].
 pub trait SceneSnapshotProvider: Send + Sync {
     fn snapshot(&self) -> SceneSnapshot;
@@ -470,9 +483,9 @@ impl SceneSnapshotProvider for ScenePresenceTracker {
     }
 }
 
-/// Thread-safe shared tracker: the future log tailer drives the event methods
-/// from its thread while translation reads snapshots from another. Clones
-/// share one tracker.
+/// Thread-safe shared tracker: the log tailer (`scene_log`) drives the event
+/// methods from its thread while translation reads snapshots from another.
+/// Clones share one tracker.
 #[derive(Clone, Default)]
 pub struct SharedSceneTracker {
     tracker: Arc<Mutex<ScenePresenceTracker>>,
@@ -513,6 +526,10 @@ impl SharedSceneTracker {
 
     pub fn on_file_failure(&self) {
         self.lock().on_file_failure();
+    }
+
+    pub fn mark_unavailable(&self) {
+        self.lock().mark_unavailable();
     }
 
     pub fn settle_if_quiet(&self) {
@@ -1147,6 +1164,25 @@ mod tests {
 
         tracker.on_event(&SceneEvent::LeftRoom);
         assert_eq!(tracker.snapshot().status(), SceneStatus::Unavailable);
+    }
+
+    #[test]
+    fn mark_unavailable_publishes_unavailable_without_leave_suppression() {
+        let mut tracker = ScenePresenceTracker::new();
+        burst(&mut tracker, &["usr_self", "usr_b"], "usr_self");
+        tracker.settle_if_quiet();
+        assert_eq!(tracker.snapshot().status(), SceneStatus::Ready);
+
+        tracker.mark_unavailable();
+
+        assert_eq!(tracker.snapshot(), SceneSnapshot::UNAVAILABLE);
+        assert_eq!(tracker.member_count(), 0);
+        assert!(!tracker.local_initialized());
+        // No leave suppression: a fresh roster starts syncing on the next
+        // join, exactly like after a reset.
+        tracker.on_join("usr_self");
+        assert_eq!(tracker.status(), SceneStatus::Syncing);
+        assert_eq!(tracker.member_count(), 1);
     }
 
     #[test]

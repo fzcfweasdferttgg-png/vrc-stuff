@@ -17,6 +17,7 @@ pub mod prompt;
 pub mod resample;
 pub mod runtime;
 pub mod scene;
+pub mod scene_log;
 pub mod secret;
 pub mod self_pipeline;
 pub mod settings;
