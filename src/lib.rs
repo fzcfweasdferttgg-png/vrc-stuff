@@ -16,6 +16,7 @@ pub mod peer_resolver;
 pub mod prompt;
 pub mod resample;
 pub mod runtime;
+pub mod scene;
 pub mod secret;
 pub mod self_pipeline;
 pub mod settings;

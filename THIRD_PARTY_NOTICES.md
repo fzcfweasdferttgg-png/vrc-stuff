@@ -73,6 +73,13 @@ PuriPuly Heart's AGPL-licensed implementation, using local reference revision
 covered by `AGPL-3.0-or-later`; see `LICENSE-PuriPuly-Heart` under
 `assets/prompts/`.
 
+The VRChat scene contract in `src/scene.rs` — the log-line parser, presence
+tracker, snapshot type, and snapshot provider port — adapts PuriPuly Heart's
+`core/vrchat_scene.py`, `core/vrchat_scene_events.py`,
+`core/vrchat_scene_parser.py`, and `core/vrchat_scene_tracker.py` from the
+same local reference revision and is likewise covered by
+`AGPL-3.0-or-later`.
+
 ## Silero VAD
 
 - Project: https://github.com/snakers4/silero-vad

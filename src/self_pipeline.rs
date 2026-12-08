@@ -4,6 +4,7 @@
 use transcribe_cpp::CancelToken;
 
 use crate::prompt::{InputChannel, PeerRequestKind, PromptSet};
+use crate::scene::SceneSnapshotProvider;
 use crate::transcribe::{BackendSelection, GgufModel, TranscriptionReport};
 use crate::translate::{ProviderSlot, TranslationError, TranslationRequest, Translator};
 use crate::translation_history::TranslationHistory;
@@ -15,6 +16,7 @@ use crate::vad_runtime::{
     FrameEngine, VadEvent, VadFailure, VadGating, VadGatingConfig, VadModel, VadSessionEngine,
 };
 use std::path::Path;
+use std::sync::Arc;
 
 pub trait SpeechTranscriber {
     fn transcribe(
@@ -90,6 +92,12 @@ impl UtteranceTranscript {
 /// concurrent provider replacement cannot split admission from the attempt;
 /// with no provider configured nothing is recorded. History locks are never
 /// held across a provider call.
+///
+/// An optional [`SceneSnapshotProvider`] supplies the VRChat scene: every
+/// translation request reads a fresh snapshot, and only a `ready` snapshot
+/// contributes a participant count to the `<scene>` block (PuriPuly's
+/// `_scene_participant_count` rule). Without a provider the stage behaves
+/// exactly as before and emits no scene block.
 pub struct TranslationStage {
     translator: Translator,
     prompts: PromptSet,
@@ -98,6 +106,7 @@ pub struct TranslationStage {
     channel: InputChannel,
     source_specified: bool,
     history: TranslationHistory,
+    scene: Option<Arc<dyn SceneSnapshotProvider>>,
 }
 
 impl TranslationStage {
@@ -117,6 +126,7 @@ impl TranslationStage {
             channel,
             source_specified,
             history: TranslationHistory::new(),
+            scene: None,
         }
     }
 
@@ -126,6 +136,14 @@ impl TranslationStage {
     /// the stage keeps its own private history.
     pub fn with_history(mut self, history: TranslationHistory) -> Self {
         self.history = history;
+        self
+    }
+
+    /// Attach a VRChat scene snapshot provider. Each translation request
+    /// reads a fresh snapshot; only a `ready` snapshot sets the participant
+    /// count. Without a provider no scene block is emitted.
+    pub fn with_scene_provider(mut self, provider: Arc<dyn SceneSnapshotProvider>) -> Self {
+        self.scene = Some(provider);
         self
     }
 
@@ -139,6 +157,12 @@ impl TranslationStage {
         // Snapshot before recording: the current utterance is never part of
         // its own context.
         let context = self.history.context();
+        // A fresh scene snapshot per request; only a ready snapshot sets the
+        // participant count, exactly PuriPuly's rule.
+        let participants = self
+            .scene
+            .as_ref()
+            .and_then(|provider| provider.snapshot().translation_participant_count());
         let request = TranslationRequest {
             source_name: self.source_name.clone(),
             target_name: self.target_name.clone(),
@@ -147,7 +171,7 @@ impl TranslationStage {
             peer_kind: PeerRequestKind::Normal,
             text: text.to_owned(),
             context,
-            participants: None,
+            participants,
         };
         // PuriPuly admits the source into history before the provider call,
         // so a failed translation still leaves its source as context for
@@ -361,12 +385,17 @@ mod tests {
 
     use super::*;
     use crate::resample::TARGET_SAMPLE_RATE;
+    use crate::scene::{
+        SceneSnapshot, SceneSnapshotProvider, SceneStatus, SharedSceneTracker,
+        parse_vrchat_scene_line,
+    };
     use crate::secret::SecretString;
     use crate::translate::ProviderConfig;
     use crate::vad_runtime::{SpeechEndReason, VadError};
     use serde_json::Value;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1055,5 +1084,221 @@ mod tests {
         // because one real attempt started with that snapshot.
         assert_eq!(history.context(), "- [self] \"hello race\"");
         assert_eq!(provider.finish().len(), 1);
+    }
+
+    fn stage_with_scene(
+        primary: ProviderConfig,
+        backup: Option<ProviderConfig>,
+        scene: Arc<dyn SceneSnapshotProvider>,
+    ) -> TranslationStage {
+        stage(primary, backup).with_scene_provider(scene)
+    }
+
+    fn user_message(request: &RecordedRequest) -> &str {
+        request.body["messages"][1]["content"].as_str().unwrap()
+    }
+
+    /// PuriPuly's sequence scene provider: each read advances, clamped to the
+    /// last snapshot.
+    struct SequenceScene {
+        snapshots: Vec<SceneSnapshot>,
+        position: AtomicUsize,
+    }
+
+    impl SequenceScene {
+        fn new(snapshots: Vec<SceneSnapshot>) -> Self {
+            Self {
+                snapshots,
+                position: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SceneSnapshotProvider for SequenceScene {
+        fn snapshot(&self) -> SceneSnapshot {
+            let position = self.position.fetch_add(1, Ordering::SeqCst);
+            self.snapshots[position.min(self.snapshots.len() - 1)]
+        }
+    }
+
+    #[test]
+    fn a_ready_scene_provider_adds_the_people_block() {
+        let primary = FakeProvider::start(vec![translation_success("translated text")]);
+        let scene: Arc<dyn SceneSnapshotProvider> = Arc::new(SceneSnapshot::ready(3).unwrap());
+        let mut pipeline = pipeline(Some(stage_with_scene(
+            primary.config("primary-test-key"),
+            None,
+            scene,
+        )));
+        let completed = complete_one_utterance(&mut pipeline);
+        assert_eq!(completed.chatbox_text(), Some("translated text"));
+
+        let requests = primary.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            user_message(&requests[0]),
+            "<scene>\nPeople: 3\n</scene>\n\n<input>\nen:1024\n</input>"
+        );
+    }
+
+    #[test]
+    fn non_ready_scene_statuses_keep_the_user_message_byte_identical() {
+        for snapshot in [
+            SceneSnapshot::UNAVAILABLE,
+            SceneSnapshot::SYNCING,
+            SceneSnapshot::DEGRADED,
+        ] {
+            let primary = FakeProvider::start(vec![translation_success("translated text")]);
+            let scene: Arc<dyn SceneSnapshotProvider> = Arc::new(snapshot);
+            let mut pipeline = pipeline(Some(stage_with_scene(
+                primary.config("primary-test-key"),
+                None,
+                scene,
+            )));
+            let completed = complete_one_utterance(&mut pipeline);
+            assert_eq!(completed.chatbox_text(), Some("translated text"));
+
+            let requests = primary.finish();
+            assert_eq!(requests.len(), 1);
+            // Identical to a stage without any scene provider: no scene block.
+            assert_eq!(user_message(&requests[0]), "<input>\nen:1024\n</input>");
+        }
+    }
+
+    #[test]
+    fn each_request_reads_a_fresh_scene_snapshot() {
+        let primary = FakeProvider::start(vec![
+            translation_success("first translation"),
+            translation_success("second translation"),
+        ]);
+        let scene: Arc<dyn SceneSnapshotProvider> = Arc::new(SequenceScene::new(vec![
+            SceneSnapshot::ready(2).unwrap(),
+            SceneSnapshot::ready(5).unwrap(),
+        ]));
+        let mut pipeline = pipeline(Some(stage_with_scene(
+            primary.config("primary-test-key"),
+            None,
+            scene,
+        )));
+        let first = complete_one_utterance(&mut pipeline);
+        let second = complete_one_utterance(&mut pipeline);
+        assert_eq!(first.chatbox_text(), Some("first translation"));
+        assert_eq!(second.chatbox_text(), Some("second translation"));
+
+        let requests = primary.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            user_message(&requests[0]),
+            "<scene>\nPeople: 2\n</scene>\n\n<input>\nen:1024\n</input>"
+        );
+        // The second request reads a fresh snapshot (5, not 2) and still
+        // carries the first utterance as history context.
+        assert_eq!(
+            user_message(&requests[1]),
+            "<context>\n- [self] \"en:1024\"\n</context>\n\n<scene>\nPeople: 5\n</scene>\n\n<input>\nen:1024\n</input>"
+        );
+    }
+
+    #[test]
+    fn a_scene_provider_leaves_the_system_prompt_and_context_unchanged() {
+        let primary = FakeProvider::start(vec![
+            translation_success("first translation"),
+            translation_success("second translation"),
+        ]);
+        let scene: Arc<dyn SceneSnapshotProvider> = Arc::new(SceneSnapshot::ready(2).unwrap());
+        let mut pipeline = pipeline(Some(stage_with_scene(
+            primary.config("primary-test-key"),
+            None,
+            scene,
+        )));
+        complete_one_utterance(&mut pipeline);
+        complete_one_utterance(&mut pipeline);
+
+        let requests = primary.finish();
+        assert_eq!(requests.len(), 2);
+        let expected_system = prompts()
+            .render_kind(
+                "Korean",
+                "English",
+                InputChannel::SelfUser,
+                true,
+                PeerRequestKind::Normal,
+                Some("translation-model"),
+            )
+            .unwrap();
+        for request in &requests {
+            assert_eq!(
+                request.body["messages"][0]["content"].as_str().unwrap(),
+                expected_system
+            );
+        }
+        // History behaves exactly as without a scene provider: the first
+        // request has no context, the second sees the first utterance.
+        assert_eq!(
+            user_message(&requests[1]),
+            "<context>\n- [self] \"en:1024\"\n</context>\n\n<scene>\nPeople: 2\n</scene>\n\n<input>\nen:1024\n</input>"
+        );
+    }
+
+    #[test]
+    fn the_backup_attempt_receives_the_same_scene_count() {
+        let primary = FakeProvider::start(vec![translation_failure()]);
+        let backup = FakeProvider::start(vec![translation_success("backup translation")]);
+        let scene: Arc<dyn SceneSnapshotProvider> = Arc::new(SceneSnapshot::ready(4).unwrap());
+        let mut pipeline = pipeline(Some(stage_with_scene(
+            primary.config("primary-test-key"),
+            Some(backup.config("backup-test-key")),
+            scene,
+        )));
+        let completed = complete_one_utterance(&mut pipeline);
+        assert_eq!(completed.chatbox_text(), Some("backup translation"));
+
+        let primary_requests = primary.finish();
+        let backup_requests = backup.finish();
+        assert_eq!(primary_requests.len(), 1);
+        assert_eq!(backup_requests.len(), 1);
+        for request in primary_requests.iter().chain(backup_requests.iter()) {
+            assert_eq!(
+                user_message(request),
+                "<scene>\nPeople: 4\n</scene>\n\n<input>\nen:1024\n</input>"
+            );
+        }
+    }
+
+    #[test]
+    fn a_log_driven_shared_tracker_feeds_the_translation_scene() {
+        let tracker = SharedSceneTracker::new();
+        let lines = [
+            "2026.09.08 23:15:21 Debug      -  [Behaviour] Entering Room: VRChat Home",
+            "2026.09.08 23:15:22 Debug      -  [Behaviour] OnPlayerJoined Self (usr_self)",
+            "2026.09.08 23:15:23 Debug      -  [Behaviour] OnPlayerJoined Other (usr_other)",
+            "2026.09.08 23:15:24 Debug      -  [Behaviour] Initialized PlayerAPI \"Self\" is local",
+        ];
+        for line in lines {
+            if let Some(event) = parse_vrchat_scene_line(line) {
+                tracker.on_event(&event);
+            }
+        }
+        tracker.settle_if_quiet();
+        let snapshot = SceneSnapshotProvider::snapshot(&tracker);
+        assert_eq!(snapshot.status(), SceneStatus::Ready);
+        assert_eq!(snapshot.participant_count(), Some(2));
+
+        let primary = FakeProvider::start(vec![translation_success("translated text")]);
+        let scene: Arc<dyn SceneSnapshotProvider> = Arc::new(tracker);
+        let mut pipeline = pipeline(Some(stage_with_scene(
+            primary.config("primary-test-key"),
+            None,
+            scene,
+        )));
+        let completed = complete_one_utterance(&mut pipeline);
+        assert_eq!(completed.chatbox_text(), Some("translated text"));
+
+        let requests = primary.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            user_message(&requests[0]),
+            "<scene>\nPeople: 2\n</scene>\n\n<input>\nen:1024\n</input>"
+        );
     }
 }
