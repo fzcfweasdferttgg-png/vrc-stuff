@@ -1,23 +1,35 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use hex_vrc::domain::AudioChunk;
 use hex_vrc::model_catalog::{ModelDefinition, prepare};
 use hex_vrc::model_download::ModelProvider;
 use hex_vrc::osc_chatbox::{
     Channel, ChatboxEvent, ChatboxPaginator, PAGE_INTERVAL, SystemClock, UdpOscSender,
 };
 use hex_vrc::paths::AppPaths;
+use hex_vrc::peer_capture::{
+    PeerCaptureAdapter, PeerCaptureHelperFactory, PeerCaptureStarted, PeerCaptureTarget,
+    PeerRunEnd, PeerSampleEncoding,
+};
+use hex_vrc::peer_native::{
+    NativePeerFactory, NativeProcessSnapshotPort, detect_platform_support, peer_helper_path,
+};
+use hex_vrc::peer_pipeline::{PeerPipeline, PeerTranscript, load as load_peer_pipeline};
+use hex_vrc::peer_resolver::{PeerResolver, ProcessSnapshotPort};
 use hex_vrc::prompt::{InputChannel, PromptSet};
 use hex_vrc::resample::resample;
 use hex_vrc::secret::SecretsFile;
 use hex_vrc::self_pipeline::{
-    PipelineError, TranslationStage, UtteranceTranscript, default_vad_path, load as load_pipeline,
+    PipelineError, SpeechTranscriber, TranslationStage, UtteranceTranscript, default_vad_path,
+    load as load_pipeline,
 };
 use hex_vrc::settings::SettingsStore;
 use hex_vrc::transcribe::{BackendSelection, GgufModel};
 use hex_vrc::translate::{ProviderConfig, TranslationProtocol, Translator};
+use hex_vrc::vad_runtime::FrameEngine;
 use hex_vrc::wav::decode_mono_path;
 use serde::Deserialize;
 use transcribe_cpp::CancelToken;
@@ -39,6 +51,13 @@ enum Command {
         use_vad: bool,
         translate: bool,
         osc_address: Option<SocketAddr>,
+    },
+    PeerTranscribe {
+        model: PathBuf,
+        language: String,
+        backend: BackendSelection,
+        duration: Duration,
+        helper: Option<PathBuf>,
     },
 }
 
@@ -69,6 +88,7 @@ fn parse_command(arguments: &[String]) -> Result<Command, String> {
         [command, format] if command == "status" && format == "--json" => Ok(Command::StatusJson),
         [command, ..] if command == "prepare" => parse_prepare(&arguments[1..]),
         [command, ..] if command == "transcribe" => parse_transcribe(&arguments[1..]),
+        [command, ..] if command == "peer-transcribe" => parse_peer_transcribe(&arguments[1..]),
         _ => Err(format!("unsupported arguments: {}", arguments.join(" "))),
     }
 }
@@ -161,12 +181,7 @@ fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
             }
         }
     }
-    let backend = match backend {
-        "cpu" if device.is_none() => BackendSelection::Cpu,
-        "cpu" => return Err("--device requires --backend vulkan".into()),
-        "vulkan" => BackendSelection::Vulkan { device_id: device },
-        _ => return Err("backend must be cpu or vulkan".into()),
-    };
+    let backend = parse_backend(backend, device)?;
     Ok(Command::Transcribe {
         model: model.ok_or("--model is required")?,
         input: input.ok_or("one WAV input is required")?,
@@ -175,6 +190,89 @@ fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
         use_vad,
         translate,
         osc_address,
+    })
+}
+
+/// Default bounded capture duration for `peer-transcribe`.
+const DEFAULT_PEER_DURATION_SECONDS: u64 = 10;
+
+/// Upper bound for `peer-transcribe --duration`; the smoke is always
+/// time-bounded, never an unbounded wait.
+const MAX_PEER_DURATION_SECONDS: u64 = 300;
+
+/// Parse the shared `--backend`/`--device` pair. CPU is the baseline;
+/// Vulkan takes an optional persistent PCI device id, and a device without
+/// Vulkan is a usage error rather than a silent CPU fallback.
+fn parse_backend(backend: &str, device: Option<String>) -> Result<BackendSelection, String> {
+    match backend {
+        "cpu" if device.is_none() => Ok(BackendSelection::Cpu),
+        "cpu" => Err("--device requires --backend vulkan".into()),
+        "vulkan" => Ok(BackendSelection::Vulkan { device_id: device }),
+        _ => Err("backend must be cpu or vulkan".into()),
+    }
+}
+
+/// Parse the bounded peer capture duration: whole seconds within
+/// `1..=MAX_PEER_DURATION_SECONDS`.
+fn parse_peer_duration(value: &str) -> Result<Duration, String> {
+    let seconds: u64 = value
+        .parse()
+        .map_err(|_| format!("--duration is not a whole number of seconds: {value}"))?;
+    if !(1..=MAX_PEER_DURATION_SECONDS).contains(&seconds) {
+        return Err(format!(
+            "--duration must be between 1 and {MAX_PEER_DURATION_SECONDS} seconds"
+        ));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+/// `peer-transcribe`: one bounded VRChat process-capture smoke run that
+/// prints peer source-text JSON. There is no WAV input, no translation, and
+/// no OSC: peer output is source text only.
+fn parse_peer_transcribe(arguments: &[String]) -> Result<Command, String> {
+    let mut model = None;
+    let mut language = None;
+    let mut backend = "cpu";
+    let mut device = None;
+    let mut duration = Duration::from_secs(DEFAULT_PEER_DURATION_SECONDS);
+    let mut helper = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--model" => {
+                model = Some(PathBuf::from(required_value(arguments, index, "--model")?));
+                index += 2;
+            }
+            "--language" => {
+                language = Some(required_value(arguments, index, "--language")?.to_owned());
+                index += 2;
+            }
+            "--backend" => {
+                backend = required_value(arguments, index, "--backend")?;
+                index += 2;
+            }
+            "--device" => {
+                device = Some(required_value(arguments, index, "--device")?.to_owned());
+                index += 2;
+            }
+            "--duration" => {
+                duration = parse_peer_duration(required_value(arguments, index, "--duration")?)?;
+                index += 2;
+            }
+            "--helper" => {
+                helper = Some(PathBuf::from(required_value(arguments, index, "--helper")?));
+                index += 2;
+            }
+            value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
+            value => return Err(format!("unexpected positional argument: {value}")),
+        }
+    }
+    Ok(Command::PeerTranscribe {
+        model: model.ok_or("--model is required")?,
+        language: language.ok_or("--language is required")?,
+        backend: parse_backend(backend, device)?,
+        duration,
+        helper,
     })
 }
 
@@ -348,8 +446,305 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        Command::PeerTranscribe {
+            model,
+            language,
+            backend,
+            duration,
+            helper,
+        } => {
+            run_peer_transcribe(&model, &language, backend, duration, helper.as_deref())?;
+        }
     }
     Ok(())
+}
+
+/// Pause between nonblocking capture polls.
+const PEER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Most pipeline error strings kept for the envelope; further failures are
+/// counted so a persistently failing stage cannot grow the JSON without
+/// bound.
+const MAX_PIPELINE_ERRORS: usize = 8;
+
+/// Longest diagnostic string placed in the envelope. Helper, VAD, and ASR
+/// messages never carry audio, transcripts, or credentials; the bound keeps
+/// a broken helper from growing the JSON without limit.
+const MAX_ERROR_CHARS: usize = 300;
+
+/// Everything one bounded peer smoke run produced. Completed transcripts
+/// are immutable: capture, run-end, and pipeline failures are recorded
+/// beside them and never discard or rewrite them.
+#[derive(Default)]
+struct PeerSmokeResult {
+    started: Option<PeerCaptureStarted>,
+    transcripts: Vec<PeerTranscript>,
+    run_end: Option<PeerRunEnd>,
+    capture_error: Option<String>,
+    pipeline_errors: Vec<String>,
+    suppressed_pipeline_errors: u64,
+    dropped_chunks: u64,
+}
+
+impl PeerSmokeResult {
+    fn record_pipeline_error(&mut self, error: String) {
+        if self.pipeline_errors.len() < MAX_PIPELINE_ERRORS {
+            self.pipeline_errors.push(error);
+        } else {
+            self.suppressed_pipeline_errors += 1;
+        }
+    }
+
+    /// A source failure is an error; a target exit is a normal end of
+    /// capture and stays a successful run.
+    fn has_errors(&self) -> bool {
+        self.capture_error.is_some()
+            || !self.pipeline_errors.is_empty()
+            || matches!(self.run_end, Some(PeerRunEnd::SourceFailure { .. }))
+    }
+
+    /// Error summary for the nonzero exit. Carries diagnostics only, never
+    /// transcript text.
+    fn error_summary(&self) -> String {
+        let mut summary = Vec::new();
+        if let Some(error) = &self.capture_error {
+            summary.push(format!("capture failed: {error}"));
+        }
+        if let Some(PeerRunEnd::SourceFailure { reason, .. }) = &self.run_end {
+            summary.push(format!("capture source failed: {reason}"));
+        }
+        summary.extend(
+            self.pipeline_errors
+                .iter()
+                .map(|error| format!("pipeline failed: {error}")),
+        );
+        if self.suppressed_pipeline_errors > 0 {
+            summary.push(format!(
+                "{} further pipeline error(s)",
+                self.suppressed_pipeline_errors
+            ));
+        }
+        summary.join("; ")
+    }
+}
+
+/// Composition root for `peer-transcribe`: resolve the portable helper
+/// (unless overridden for development), load the verified VAD and GGUF ASR
+/// through the existing peer pipeline loader, wire the native snapshot port
+/// and helper factory into the capture adapter, then run the bounded
+/// capture. The completed envelope is printed even when capture or the
+/// pipeline failed; the command exits nonzero afterward.
+fn run_peer_transcribe(
+    model: &Path,
+    language: &str,
+    backend: BackendSelection,
+    duration: Duration,
+    helper: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = AppPaths::discover()?;
+    let helper_path = helper
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| peer_helper_path(&paths.native_dir));
+    let vad_path = default_vad_path(&paths.models_dir);
+    // Load the pipeline before capture starts: audio is never captured for
+    // a model that cannot transcribe it.
+    let mut pipeline = load_peer_pipeline(&vad_path, model, backend, language)?;
+    let resolver = PeerResolver::new(
+        NativeProcessSnapshotPort::new(helper_path.clone()),
+        detect_platform_support(),
+    );
+    let mut adapter = PeerCaptureAdapter::new(resolver, NativePeerFactory::new(helper_path));
+    let result = run_peer_smoke(&mut adapter, &mut pipeline, duration);
+    println!("{}", peer_smoke_envelope(&result, duration, language));
+    if result.has_errors() {
+        return Err(result.error_summary().into());
+    }
+    Ok(())
+}
+
+/// One bounded peer capture -> VAD -> ASR smoke run: start capture, poll
+/// nonblocking until the run ends or the duration elapses, stop and reap
+/// the helper, flush the pipeline, and collect every completed transcript.
+/// Pure orchestration over the existing adapters — chunk assembly, epoch
+/// rules, gating, and transcription stay in the application modules.
+fn run_peer_smoke<P, F, E, T>(
+    adapter: &mut PeerCaptureAdapter<P, F>,
+    pipeline: &mut PeerPipeline<E, T>,
+    duration: Duration,
+) -> PeerSmokeResult
+where
+    P: ProcessSnapshotPort,
+    F: PeerCaptureHelperFactory,
+    E: FrameEngine,
+    T: SpeechTranscriber,
+{
+    let mut result = PeerSmokeResult::default();
+    match adapter.start(PeerCaptureTarget::VrchatProcess) {
+        Ok(started) => result.started = Some(started),
+        Err(error) => {
+            result.capture_error = Some(error.to_string());
+            return result;
+        }
+    }
+    let deadline = Instant::now() + duration;
+    loop {
+        let poll = adapter.poll();
+        for chunk in poll.chunks {
+            push_peer_chunk(pipeline, chunk, &mut result);
+        }
+        if poll.run_end.is_some() {
+            result.run_end = poll.run_end;
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(PEER_POLL_INTERVAL);
+    }
+    // Drain what arrived between the last poll and the stop, then stop and
+    // reap the helper. Queued chunks are never discarded silently.
+    let poll = adapter.poll();
+    for chunk in poll.chunks {
+        push_peer_chunk(pipeline, chunk, &mut result);
+    }
+    if poll.run_end.is_some() {
+        result.run_end = poll.run_end;
+    }
+    adapter.stop();
+    for chunk in adapter.take() {
+        push_peer_chunk(pipeline, chunk, &mut result);
+    }
+    result.dropped_chunks = adapter.dropped_chunks();
+    match pipeline.flush() {
+        Ok(mut transcripts) => result.transcripts.append(&mut transcripts),
+        Err(mut error) => {
+            result.transcripts.append(&mut error.completed);
+            result.record_pipeline_error(error.error);
+        }
+    }
+    result
+}
+
+fn push_peer_chunk<E: FrameEngine, T: SpeechTranscriber>(
+    pipeline: &mut PeerPipeline<E, T>,
+    chunk: AudioChunk,
+    result: &mut PeerSmokeResult,
+) {
+    match pipeline.push_chunk(chunk) {
+        Ok(mut transcripts) => result.transcripts.append(&mut transcripts),
+        Err(mut error) => {
+            // Completed utterances survive the failure and are emitted
+            // before the error is reported.
+            result.transcripts.append(&mut error.completed);
+            result.record_pipeline_error(error.error);
+        }
+    }
+}
+
+/// Render the immutable peer smoke envelope: completed source-text
+/// transcripts plus the capture identity/epoch and sanitized errors. Peer
+/// output is source text only — never translation, OSC, or overlay routing.
+fn peer_smoke_envelope(
+    result: &PeerSmokeResult,
+    duration: Duration,
+    language: &str,
+) -> serde_json::Value {
+    let capture = result.started.as_ref().map(|started| {
+        serde_json::json!({
+            "instanceId": started.identity.instance_id,
+            "pid": started.identity.pid,
+            "executable": started.identity.executable_identity,
+            "epoch": started.epoch,
+            "sampleRate": started.format.sample_rate,
+            "channels": started.format.channels,
+            "sampleFormat": sample_encoding_name(started.format.encoding),
+        })
+    });
+    let utterances: Vec<_> = result
+        .transcripts
+        .iter()
+        .map(|transcript| peer_transcript_json(transcript, language))
+        .collect();
+    let mut envelope = serde_json::json!({
+        "schema": "hex-vrc-peer-pipeline-v1",
+        "requestedDurationSeconds": duration.as_secs(),
+        "capture": capture,
+        "runEnd": result.run_end.as_ref().map(peer_run_end_json),
+        "droppedChunks": result.dropped_chunks,
+        "utterances": utterances,
+    });
+    if let Some(object) = envelope.as_object_mut() {
+        if let Some(error) = &result.capture_error {
+            object.insert(
+                "captureError".into(),
+                serde_json::json!(sanitize_error(error)),
+            );
+        }
+        if !result.pipeline_errors.is_empty() {
+            let mut joined = result.pipeline_errors.join("; ");
+            if result.suppressed_pipeline_errors > 0 {
+                joined.push_str(&format!(
+                    "; {} further pipeline error(s)",
+                    result.suppressed_pipeline_errors
+                ));
+            }
+            object.insert(
+                "pipelineError".into(),
+                serde_json::json!(sanitize_error(&joined)),
+            );
+        }
+    }
+    envelope
+}
+
+fn peer_transcript_json(transcript: &PeerTranscript, language: &str) -> serde_json::Value {
+    let report = &transcript.report;
+    serde_json::json!({
+        "id": transcript.utterance_id,
+        "captureEpoch": transcript.capture_epoch,
+        "text": report.text,
+        "detectedLanguage": report.detected_language,
+        "requestedLanguage": language,
+        "audioSeconds": report.audio_seconds,
+        "decodeSeconds": report.decode_seconds,
+        "realTimeFactor": report.real_time_factor,
+    })
+}
+
+fn peer_run_end_json(end: &PeerRunEnd) -> serde_json::Value {
+    match end {
+        PeerRunEnd::TargetExited { instance_id } => serde_json::json!({
+            "kind": "target-exited",
+            "instanceId": instance_id,
+        }),
+        PeerRunEnd::SourceFailure {
+            instance_id,
+            reason,
+        } => serde_json::json!({
+            "kind": "source-failure",
+            "instanceId": instance_id,
+            "reason": sanitize_error(reason),
+        }),
+    }
+}
+
+/// Bound one diagnostic string for the envelope; truncation is marked so a
+/// shortened message is never mistaken for the complete one.
+fn sanitize_error(message: &str) -> String {
+    let mut chars = message.chars();
+    let bounded: String = chars.by_ref().take(MAX_ERROR_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{bounded}…")
+    } else {
+        bounded
+    }
+}
+
+fn sample_encoding_name(encoding: PeerSampleEncoding) -> &'static str {
+    match encoding {
+        PeerSampleEncoding::F32 => "f32le",
+        PeerSampleEncoding::I16 => "s16le",
+    }
 }
 
 /// Publish every Chatbox-eligible utterance through the real OSC paginator.
@@ -732,7 +1127,7 @@ fn language_name(code: &str) -> String {
 
 fn print_usage() {
     println!(
-        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] [--translate] [--osc [--osc-address <addr>]] <wav>\n\n--translate opts into the self-pipeline translation stage (requires --vad).\nPrimary/backup providers come from translation.providers in the portable\nsettings.json and API keys from secrets.json; keys are never CLI arguments.\n--osc publishes Chatbox-eligible self text to VRChat (default 127.0.0.1:9000).",
+        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] [--translate] [--osc [--osc-address <addr>]] <wav>\n  hex-vrc peer-transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--duration <seconds>] [--helper <path>]\n\n--translate opts into the self-pipeline translation stage (requires --vad).\nPrimary/backup providers come from translation.providers in the portable\nsettings.json and API keys from secrets.json; keys are never CLI arguments.\n--osc publishes Chatbox-eligible self text to VRChat (default 127.0.0.1:9000).\npeer-transcribe captures VRChat process audio through the native peer capture\nhelper for a bounded duration (default 10 s, max 300 s) and prints peer\nsource-text JSON. Peer output is never translated and never sent to OSC.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -743,11 +1138,18 @@ mod tests {
 
     use super::*;
     use hex_vrc::osc_chatbox::CHATBOX_INPUT_ADDRESS;
+    use hex_vrc::peer_capture::{
+        PeerCaptureStartError, PeerFrame, PeerHelperEvent, PeerStreamFormat, ScriptedHelper,
+        ScriptedHelperFactory, ScriptedStart,
+    };
+    use hex_vrc::peer_resolver::{PlatformSupport, ProcessSnapshot, ScriptedSnapshots};
     use hex_vrc::secret::SecretString;
     use hex_vrc::self_pipeline::UtteranceTranslation;
     use hex_vrc::transcribe::TranscriptionReport;
     use hex_vrc::translate::TranslationError;
+    use hex_vrc::vad_runtime::{VadError, VadGating, VadGatingConfig};
     use rosc::{OscPacket, OscType};
+    use std::collections::VecDeque;
 
     #[test]
     fn valid_commands_and_invalid_usage_are_distinguished() {
@@ -1241,5 +1643,397 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("no providers"));
+    }
+
+    const PEER_TEST_FRAME: usize = 512;
+
+    type TestAdapter = PeerCaptureAdapter<ScriptedSnapshots, ScriptedHelperFactory>;
+    type TestPipeline<T> = PeerPipeline<FakePeerEngine, T>;
+
+    /// VAD frame engine driven by a per-frame probability script, like the
+    /// peer pipeline's own fixtures.
+    struct FakePeerEngine {
+        script: VecDeque<Result<f32, VadError>>,
+    }
+
+    impl FakePeerEngine {
+        fn scripted(probabilities: &[f32]) -> Self {
+            Self {
+                script: probabilities.iter().map(|&p| Ok(p)).collect(),
+            }
+        }
+    }
+
+    impl FrameEngine for FakePeerEngine {
+        fn frame_samples(&self) -> usize {
+            PEER_TEST_FRAME
+        }
+
+        fn score_frame(&mut self, frame: &[f32]) -> Result<f32, VadError> {
+            assert_eq!(frame.len(), PEER_TEST_FRAME, "engines see exact frames");
+            self.script.pop_front().unwrap_or(Ok(0.0))
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    /// ASR stub that encodes the sample count in the text.
+    struct StubPeerTranscriber;
+
+    impl SpeechTranscriber for StubPeerTranscriber {
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: &str,
+            _cancelled: &CancelToken,
+        ) -> Result<TranscriptionReport, String> {
+            Ok(TranscriptionReport {
+                text: format!("{language}:{}", samples.len()),
+                detected_language: Some(language.into()),
+                audio_seconds: samples.len() as f64 / 16_000.0,
+                decode_seconds: 0.0,
+                real_time_factor: 0.0,
+            })
+        }
+    }
+
+    /// ASR stub that fails the first transcription and then recovers.
+    struct FailFirstPeerTranscriber {
+        calls: usize,
+    }
+
+    impl SpeechTranscriber for FailFirstPeerTranscriber {
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: &str,
+            cancelled: &CancelToken,
+        ) -> Result<TranscriptionReport, String> {
+            self.calls += 1;
+            if self.calls == 1 {
+                return Err("asr boom".into());
+            }
+            StubPeerTranscriber.transcribe(samples, language, cancelled)
+        }
+    }
+
+    fn vrchat_snapshot(pid: u32, ticks: u64) -> ProcessSnapshot {
+        ProcessSnapshot::current_user(pid, None, r"C:\Games\VRChat\VRChat.exe", ticks)
+    }
+
+    /// 16 kHz mono f32, so scripted helper audio passes the resampler
+    /// unchanged and the VAD frame accounting stays exact.
+    fn mono_16khz() -> PeerStreamFormat {
+        PeerStreamFormat {
+            sample_rate: 16_000,
+            channels: 1,
+            encoding: PeerSampleEncoding::F32,
+        }
+    }
+
+    fn mono_frame(samples: &[f32]) -> PeerHelperEvent {
+        PeerHelperEvent::Frame(PeerFrame {
+            data: samples
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect(),
+        })
+    }
+
+    fn ok_start(events: Vec<PeerHelperEvent>) -> Result<ScriptedStart, PeerCaptureStartError> {
+        Ok(ScriptedStart::new(ScriptedHelper::new(events)).with_format(mono_16khz()))
+    }
+
+    fn peer_smoke_fixture<T: SpeechTranscriber>(
+        tables: Vec<Vec<ProcessSnapshot>>,
+        helpers: Vec<Result<ScriptedStart, PeerCaptureStartError>>,
+        probabilities: &[f32],
+        transcriber: T,
+    ) -> (TestAdapter, TestPipeline<T>) {
+        let resolver =
+            PeerResolver::new(ScriptedSnapshots::new(tables), PlatformSupport::Supported);
+        let adapter = PeerCaptureAdapter::new(resolver, ScriptedHelperFactory::new(helpers));
+        let gating = VadGating::new(
+            FakePeerEngine::scripted(probabilities),
+            VadGatingConfig::peer_capture(),
+        )
+        .unwrap();
+        let pipeline = PeerPipeline::new(gating, transcriber, "en");
+        (adapter, pipeline)
+    }
+
+    #[test]
+    fn peer_transcribe_parses_defaults_and_full_options() {
+        let parsed = parse_command(&[
+            "peer-transcribe".into(),
+            "--model".into(),
+            "model.gguf".into(),
+            "--language".into(),
+            "en".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Command::PeerTranscribe {
+                model: PathBuf::from("model.gguf"),
+                language: "en".into(),
+                backend: BackendSelection::Cpu,
+                duration: Duration::from_secs(10),
+                helper: None,
+            }
+        );
+        let parsed = parse_command(&[
+            "peer-transcribe".into(),
+            "--model".into(),
+            "model.gguf".into(),
+            "--language".into(),
+            "ko".into(),
+            "--backend".into(),
+            "vulkan".into(),
+            "--device".into(),
+            "0000:01:00.0".into(),
+            "--duration".into(),
+            "45".into(),
+            "--helper".into(),
+            "dev-helper.exe".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Command::PeerTranscribe {
+                model: PathBuf::from("model.gguf"),
+                language: "ko".into(),
+                backend: BackendSelection::Vulkan {
+                    device_id: Some("0000:01:00.0".into()),
+                },
+                duration: Duration::from_secs(45),
+                helper: Some(PathBuf::from("dev-helper.exe")),
+            }
+        );
+    }
+
+    #[test]
+    fn peer_transcribe_validates_usage() {
+        let base = ["peer-transcribe", "--model", "m.gguf", "--language", "en"];
+        let with = |extra: &[&str]| {
+            base.iter()
+                .chain(extra.iter())
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        // The bounded duration accepts 1..=300 whole seconds only.
+        assert!(parse_command(&with(&["--duration", "1"])).is_ok());
+        assert!(parse_command(&with(&["--duration", "300"])).is_ok());
+        for bad in ["0", "301", "ten", "1.5", "-3"] {
+            assert!(
+                parse_command(&with(&["--duration", bad])).is_err(),
+                "duration {bad} must be rejected"
+            );
+        }
+        // Required options.
+        assert!(
+            parse_command(&["peer-transcribe".into(), "--language".into(), "en".into(),]).is_err()
+        );
+        assert!(
+            parse_command(&["peer-transcribe".into(), "--model".into(), "m.gguf".into(),]).is_err()
+        );
+        // --device requires Vulkan, as on the self command.
+        assert!(parse_command(&with(&["--device", "0000:01:00.0"])).is_err());
+        // Unknown options and positional arguments are rejected; peer
+        // output has no translation or OSC switches.
+        assert!(parse_command(&with(&["--translate"])).is_err());
+        assert!(parse_command(&with(&["--osc"])).is_err());
+        assert!(parse_command(&with(&["input.wav"])).is_err());
+    }
+
+    #[test]
+    fn peer_smoke_captures_transcribes_and_stops_the_helper() {
+        let helper = ScriptedHelper::new(vec![
+            mono_frame(&[0.5; 1536]),
+            PeerHelperEvent::TargetExited,
+        ]);
+        let probe = helper.probe();
+        let (mut adapter, mut pipeline) = peer_smoke_fixture(
+            vec![vec![vrchat_snapshot(100, 5)]],
+            vec![Ok(ScriptedStart::new(helper).with_format(mono_16khz()))],
+            &[0.9, 0.9, 0.9],
+            StubPeerTranscriber,
+        );
+        let result = run_peer_smoke(&mut adapter, &mut pipeline, Duration::from_secs(60));
+        let started = result.started.as_ref().unwrap();
+        assert_eq!(started.epoch, 1);
+        assert_eq!(started.identity.instance_id, "100:5");
+        assert_eq!(result.transcripts.len(), 1);
+        assert_eq!(result.transcripts[0].utterance_id, 1);
+        assert_eq!(result.transcripts[0].capture_epoch, 1);
+        assert_eq!(result.transcripts[0].report.text, "en:1536");
+        assert_eq!(
+            result.run_end,
+            Some(PeerRunEnd::TargetExited {
+                instance_id: "100:5".into(),
+            })
+        );
+        assert!(!result.has_errors());
+        assert_eq!(result.dropped_chunks, 0);
+        // The helper was stopped by the run, never left behind.
+        assert!(probe.stopped());
+
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en");
+        assert_eq!(envelope["schema"], "hex-vrc-peer-pipeline-v1");
+        assert_eq!(envelope["requestedDurationSeconds"], 60);
+        assert_eq!(envelope["capture"]["instanceId"], "100:5");
+        assert_eq!(envelope["capture"]["epoch"], 1);
+        assert_eq!(envelope["capture"]["sampleRate"], 16_000);
+        assert_eq!(envelope["capture"]["sampleFormat"], "f32le");
+        assert_eq!(envelope["runEnd"]["kind"], "target-exited");
+        assert_eq!(envelope["utterances"][0]["text"], "en:1536");
+        assert_eq!(envelope["utterances"][0]["captureEpoch"], 1);
+        assert!(envelope.get("captureError").is_none());
+        assert!(envelope.get("pipelineError").is_none());
+    }
+
+    #[test]
+    fn peer_smoke_reports_capture_start_failure_with_an_empty_envelope() {
+        let (mut adapter, mut pipeline) =
+            peer_smoke_fixture(vec![vec![]], vec![], &[], StubPeerTranscriber);
+        let result = run_peer_smoke(&mut adapter, &mut pipeline, Duration::from_secs(60));
+        assert!(result.started.is_none());
+        assert!(result.transcripts.is_empty());
+        let error = result.capture_error.as_deref().unwrap();
+        assert!(
+            error.contains("VRChat is not running"),
+            "unexpected: {error}"
+        );
+        assert!(result.has_errors());
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en");
+        assert_eq!(envelope["capture"], serde_json::Value::Null);
+        assert!(
+            envelope["captureError"]
+                .as_str()
+                .unwrap()
+                .contains("VRChat is not running")
+        );
+        assert_eq!(envelope["utterances"], serde_json::json!([]));
+        assert!(!result.error_summary().is_empty());
+    }
+
+    #[test]
+    fn peer_smoke_preserves_completed_transcripts_on_a_source_failure() {
+        let (mut adapter, mut pipeline) = peer_smoke_fixture(
+            vec![vec![vrchat_snapshot(100, 5)]],
+            vec![ok_start(vec![
+                mono_frame(&[0.5; 1536]),
+                PeerHelperEvent::SourceFailure("wasapi glitch".into()),
+            ])],
+            &[0.9, 0.9, 0.9],
+            StubPeerTranscriber,
+        );
+        let result = run_peer_smoke(&mut adapter, &mut pipeline, Duration::from_secs(60));
+        // The utterance sealed by the flush after the failure survives.
+        assert_eq!(result.transcripts.len(), 1);
+        assert_eq!(result.transcripts[0].report.text, "en:1536");
+        match &result.run_end {
+            Some(PeerRunEnd::SourceFailure {
+                instance_id,
+                reason,
+            }) => {
+                assert_eq!(instance_id, "100:5");
+                assert!(reason.contains("wasapi glitch"));
+            }
+            other => panic!("expected a source failure, got {other:?}"),
+        }
+        assert!(result.has_errors());
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en");
+        assert_eq!(envelope["runEnd"]["kind"], "source-failure");
+        assert_eq!(envelope["utterances"][0]["text"], "en:1536");
+        // The exit summary carries diagnostics, never transcript text.
+        assert!(!result.error_summary().contains("en:1536"));
+    }
+
+    #[test]
+    fn peer_smoke_preserves_completed_transcripts_on_pipeline_failure() {
+        let (mut adapter, mut pipeline) = peer_smoke_fixture(
+            vec![vec![vrchat_snapshot(100, 5)]],
+            vec![ok_start(vec![
+                mono_frame(&[0.5; 1536]),
+                PeerHelperEvent::Discontinuity,
+                mono_frame(&[0.5; 1536]),
+                PeerHelperEvent::TargetExited,
+            ])],
+            &[0.9; 6],
+            FailFirstPeerTranscriber { calls: 0 },
+        );
+        let result = run_peer_smoke(&mut adapter, &mut pipeline, Duration::from_secs(60));
+        // Utterance 1's seal failed on the first ASR call, but the
+        // discontinuity chunk was still processed and utterance 2 completed
+        // at the flush.
+        assert_eq!(result.transcripts.len(), 1);
+        assert_eq!(result.transcripts[0].utterance_id, 2);
+        assert_eq!(result.transcripts[0].report.text, "en:1536");
+        assert_eq!(result.pipeline_errors.len(), 1);
+        assert!(result.pipeline_errors[0].contains("ASR failed for utterance 1"));
+        assert!(result.has_errors());
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(60), "en");
+        assert!(
+            envelope["pipelineError"]
+                .as_str()
+                .unwrap()
+                .contains("ASR failed for utterance 1")
+        );
+        assert_eq!(envelope["utterances"][0]["text"], "en:1536");
+    }
+
+    #[test]
+    fn peer_smoke_is_bounded_when_capture_stays_idle() {
+        let (mut adapter, mut pipeline) = peer_smoke_fixture(
+            vec![vec![vrchat_snapshot(100, 5)]],
+            vec![ok_start(vec![])],
+            &[],
+            StubPeerTranscriber,
+        );
+        let started = Instant::now();
+        let result = run_peer_smoke(&mut adapter, &mut pipeline, Duration::from_millis(120));
+        let elapsed = started.elapsed();
+        assert!(result.started.is_some());
+        assert_eq!(result.run_end, None);
+        assert!(result.transcripts.is_empty());
+        assert!(!result.has_errors());
+        // The wait is bounded by the requested duration, never unbounded.
+        assert!(elapsed >= Duration::from_millis(120));
+        assert!(elapsed < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn peer_envelope_bounds_and_marks_truncated_errors() {
+        let long = "x".repeat(MAX_ERROR_CHARS * 3);
+        let result = PeerSmokeResult {
+            capture_error: Some(long.clone()),
+            run_end: Some(PeerRunEnd::SourceFailure {
+                instance_id: "100:5".into(),
+                reason: long,
+            }),
+            ..PeerSmokeResult::default()
+        };
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(10), "en");
+        let capture_error = envelope["captureError"].as_str().unwrap();
+        assert_eq!(capture_error.chars().count(), MAX_ERROR_CHARS + 1);
+        assert!(capture_error.ends_with('…'));
+        let reason = envelope["runEnd"]["reason"].as_str().unwrap();
+        assert_eq!(reason.chars().count(), MAX_ERROR_CHARS + 1);
+        assert!(reason.ends_with('…'));
+    }
+
+    #[test]
+    fn peer_envelope_counts_suppressed_pipeline_errors() {
+        let mut result = PeerSmokeResult::default();
+        for index in 0..(MAX_PIPELINE_ERRORS + 3) {
+            result.record_pipeline_error(format!("failure {index}"));
+        }
+        let envelope = peer_smoke_envelope(&result, Duration::from_secs(10), "en");
+        let pipeline_error = envelope["pipelineError"].as_str().unwrap();
+        assert!(pipeline_error.contains("failure 0"));
+        assert!(pipeline_error.contains("failure 7"));
+        assert!(!pipeline_error.contains("failure 8"));
+        assert!(pipeline_error.contains("3 further pipeline error(s)"));
     }
 }
