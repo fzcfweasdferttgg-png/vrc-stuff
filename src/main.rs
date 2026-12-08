@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use hex_vrc::domain::AudioChunk;
+use hex_vrc::logging::Logging;
 use hex_vrc::model_catalog::{ModelDefinition, prepare};
 use hex_vrc::model_download::ModelProvider;
 use hex_vrc::osc_chatbox::{
@@ -296,6 +297,61 @@ fn required_value<'a>(
         .ok_or_else(|| format!("{option} requires a value"))
 }
 
+/// Process logging for the runtime commands (`transcribe`,
+/// `peer-transcribe`): the existing bounded JSON logger writing to the
+/// portable `logs/` directory at the persisted `logging.mode`. Best-effort
+/// by design — a failure to initialize is a concise stderr warning and never
+/// prevents an otherwise valid run, and log records go only to the file and
+/// stderr, so the stdout JSON envelope is never interleaved. Status and the
+/// other commands keep no logger. Dropping the guard flushes and shuts the
+/// logger down, a bounded teardown.
+struct RuntimeLogging {
+    logging: Option<Logging>,
+}
+
+impl RuntimeLogging {
+    /// Discover the portable paths and start logging; any failure along the
+    /// way degrades to no logger with a stderr warning.
+    fn start() -> Self {
+        let paths = match AppPaths::discover() {
+            Ok(paths) => paths,
+            Err(error) => {
+                eprintln!("hex-vrc: logging is unavailable: {error}");
+                return Self { logging: None };
+            }
+        };
+        Self::start_at(&paths)
+    }
+
+    /// Start logging under already-discovered portable paths, reading the
+    /// persisted `logging.mode` from the resilient settings store. The mode
+    /// defaults to `normal` when settings are absent or unreadable.
+    fn start_at(paths: &AppPaths) -> Self {
+        let mode = SettingsStore::load(&paths.settings_file)
+            .settings()
+            .logging
+            .mode;
+        match Logging::init(&paths.logs_dir, mode) {
+            Ok(logging) => Self {
+                logging: Some(logging),
+            },
+            Err(error) => {
+                eprintln!("hex-vrc: logging could not be initialized: {error}");
+                Self { logging: None }
+            }
+        }
+    }
+}
+
+impl Drop for RuntimeLogging {
+    fn drop(&mut self) {
+        if let Some(logging) = &self.logging {
+            logging.flush();
+            logging.shutdown();
+        }
+    }
+}
+
 fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Command::Help => print_usage(),
@@ -361,6 +417,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             translate,
             osc_address,
         } => {
+            let _logging = RuntimeLogging::start();
             let decoded = decode_mono_path(&input)?;
             let source_rate = decoded.sample_rate;
             let samples = resample(&decoded.samples, source_rate)
@@ -373,6 +430,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     &paths,
                     &language,
                     false,
+                    &peer_helper_path(&paths.native_dir),
                     default_vrchat_log_directory(),
                 )?;
                 let mut pipeline = load_pipeline(
@@ -470,6 +528,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             helper,
             translate,
         } => {
+            let _logging = RuntimeLogging::start();
             run_peer_transcribe(
                 &model,
                 &language,
@@ -583,6 +642,7 @@ fn run_peer_transcribe(
         &paths,
         language,
         true,
+        &helper_path,
         default_vrchat_log_directory(),
     )?;
     let mut pipeline = load_peer_pipeline(&vad_path, model, backend, language, translation)?;
@@ -1080,15 +1140,21 @@ fn load_peer_translation_stage(
 /// configured, no scene tailer starts, and no VRChat log is ever read. With
 /// translation enabled the scene provider is attached to the stage; scene
 /// discovery is best-effort, so a tailer that cannot start leaves the stage
-/// without a `People: N` count instead of failing translation. The returned
-/// worker must be shut down before the command tears down (its `Drop` is the
-/// backstop).
+/// without a `People: N` count instead of failing translation. The scene
+/// worker's process snapshots come from `helper`, the same resolved helper
+/// the capture adapter uses, so a custom `peer-transcribe --helper` is
+/// honored by scene discovery too; the self pipeline passes the portable
+/// default. `log_directory` is `None` when no home directory could be
+/// determined — the scene then stays unavailable rather than reading a
+/// guessed, current-directory-relative path. The returned worker must be
+/// shut down before the command tears down (its `Drop` is the backstop).
 fn opt_in_translation(
     translate: bool,
     paths: &AppPaths,
     source_language: &str,
     peer: bool,
-    log_directory: PathBuf,
+    helper: &Path,
+    log_directory: Option<PathBuf>,
 ) -> Result<(Option<TranslationStage>, Option<SceneLogWorker>), String> {
     if !translate {
         return Ok((None, None));
@@ -1098,8 +1164,14 @@ fn opt_in_translation(
     } else {
         load_translation_stage(paths, source_language)?
     };
+    let Some(log_directory) = log_directory else {
+        log::warn!(
+            "the VRChat scene log directory is unavailable: no home directory could be determined"
+        );
+        return Ok((Some(stage), None));
+    };
     let config = SceneLogConfig::new(log_directory);
-    let snapshots = NativeProcessSnapshotPort::new(peer_helper_path(&paths.native_dir));
+    let snapshots = scene_snapshot_port(helper);
     let (stage, worker) = match SceneLogWorker::start(config, snapshots) {
         Ok(worker) => {
             let stage = stage.with_scene_provider(worker.provider());
@@ -1111,6 +1183,14 @@ fn opt_in_translation(
         }
     };
     Ok((Some(stage), worker))
+}
+
+/// The scene provider's process snapshot port, built from the same resolved
+/// helper path the capture adapter uses: a custom `peer-transcribe --helper`
+/// is honored by scene discovery, and the self pipeline's portable default
+/// is unchanged.
+fn scene_snapshot_port(helper: &Path) -> NativeProcessSnapshotPort {
+    NativeProcessSnapshotPort::new(helper.to_path_buf())
 }
 
 /// Validate one provider slot. An invalid slot is reported in `problems` and
@@ -1811,9 +1891,17 @@ mod tests {
         let paths = portable_paths(&root);
         let log_directory = root.0.join("vrchat-logs");
         std::fs::create_dir_all(&log_directory).unwrap();
+        let helper = root.0.join("helper.exe");
         for peer in [false, true] {
-            let (stage, worker) =
-                opt_in_translation(false, &paths, "ko", peer, log_directory.clone()).unwrap();
+            let (stage, worker) = opt_in_translation(
+                false,
+                &paths,
+                "ko",
+                peer,
+                &helper,
+                Some(log_directory.clone()),
+            )
+            .unwrap();
             // Without --translate there is no stage and no scene worker, so
             // no VRChat log is ever read.
             assert!(stage.is_none());
@@ -1857,7 +1945,9 @@ mod tests {
         let log_directory = root.0.join("vrchat-logs");
         std::fs::create_dir_all(&log_directory).unwrap();
 
-        let (stage, worker) = opt_in_translation(true, &paths, "en", false, log_directory).unwrap();
+        let helper = root.0.join("helper.exe");
+        let (stage, worker) =
+            opt_in_translation(true, &paths, "en", false, &helper, Some(log_directory)).unwrap();
         let stage = stage.unwrap();
         let mut worker = worker.unwrap();
         // Stop the tailer before driving the tracker, so its polls cannot
@@ -1881,6 +1971,115 @@ mod tests {
             requests[0].body["messages"][1]["content"].as_str().unwrap(),
             "<scene>\nPeople: 2\n</scene>\n\n<input>\nhello from self\n</input>"
         );
+    }
+
+    /// Write the minimal translation settings/secrets so an opt-in stage
+    /// builds; the provider URL is never contacted by these tests.
+    fn write_translation_settings(paths: &AppPaths) {
+        std::fs::create_dir_all(paths.settings_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.settings_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "translation": {
+                    "self_target_language": "en",
+                    "peer_target_language": "ru",
+                    "providers": {
+                        "primary": {
+                            "protocol": "openai",
+                            "base_url": "https://primary.invalid",
+                            "model": "primary-model",
+                            "secret": "translation_primary"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &paths.secrets_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 1,
+                "values": {"translation_primary": "sk-test"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_scene_snapshot_port_uses_the_same_resolved_helper_as_capture() {
+        // Regression: the scene provider's snapshot port must be built from
+        // the resolved peer `--helper`, not re-derived as the portable
+        // default, so capture and scene discovery share one helper.
+        let root = TestRoot::new("scene-helper");
+        let paths = portable_paths(&root);
+        let custom = root.0.join("custom-helper.exe");
+        let scene = scene_snapshot_port(&custom);
+        let capture = NativeProcessSnapshotPort::new(custom.clone());
+        let factory = NativePeerFactory::new(custom.clone());
+        assert_eq!(scene.helper_path(), custom.as_path());
+        assert_eq!(capture.helper_path(), custom.as_path());
+        assert_eq!(factory.helper_path(), custom.as_path());
+        // The portable default stays the native-tree helper.
+        let default = peer_helper_path(&paths.native_dir);
+        assert_eq!(
+            scene_snapshot_port(&default).helper_path(),
+            default.as_path()
+        );
+    }
+
+    #[test]
+    fn an_opted_in_peer_scene_uses_the_custom_helper_and_starts() {
+        let root = TestRoot::new("scene-custom-helper");
+        let paths = portable_paths(&root);
+        write_translation_settings(&paths);
+        let log_directory = root.0.join("vrchat-logs");
+        std::fs::create_dir_all(&log_directory).unwrap();
+        let custom = root.0.join("custom-helper.exe");
+        let (stage, worker) =
+            opt_in_translation(true, &paths, "en", true, &custom, Some(log_directory)).unwrap();
+        assert!(stage.is_some());
+        let mut worker = worker.unwrap();
+        worker.shutdown();
+    }
+
+    #[test]
+    fn a_missing_home_leaves_the_scene_unavailable_but_translation_intact() {
+        let root = TestRoot::new("scene-no-home");
+        let paths = portable_paths(&root);
+        write_translation_settings(&paths);
+        let helper = root.0.join("helper.exe");
+        // No home directory: no guessed log path, no scene worker, but the
+        // translation stage itself is unaffected.
+        let (stage, worker) = opt_in_translation(true, &paths, "en", false, &helper, None).unwrap();
+        assert!(stage.is_some());
+        assert!(worker.is_none());
+    }
+
+    #[test]
+    fn runtime_logging_writes_to_the_portable_logs_dir_at_the_persisted_mode() {
+        let root = TestRoot::new("runtime-logging");
+        let paths = portable_paths(&root);
+        std::fs::create_dir_all(paths.settings_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.settings_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "logging": {"mode": "debug"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let logging = RuntimeLogging::start_at(&paths);
+        // Debug mode is persisted, so a debug record must reach the file.
+        log::debug!("hex-vrc-runtime-logging-marker");
+        // Bounded teardown: flush and shut down before reading the file.
+        drop(logging);
+        let contents = std::fs::read_dir(&paths.logs_dir)
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect::<String>();
+        assert!(contents.contains("hex-vrc-runtime-logging-marker"));
     }
 
     const PEER_TEST_FRAME: usize = 512;

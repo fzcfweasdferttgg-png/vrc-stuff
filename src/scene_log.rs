@@ -77,31 +77,58 @@ pub const DEFAULT_MAX_LINE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_LINES_PER_READ: usize = 65_536;
 
 /// How often the worker thread checks for cancellation while sleeping
-/// between polls, so shutdown latency stays bounded by this granularity plus
-/// one bounded read.
+/// between polls. Shutdown latency stays bounded by this granularity plus
+/// one in-flight poll: one process-snapshot call (the native snapshot port's
+/// `list-processes` timeout, 5 s), one directory scan, and one bounded read.
 const SHUTDOWN_POLL_GRANULARITY: Duration = Duration::from_millis(50);
 
 /// Seconds between the FILETIME epoch (1601-01-01) and the Unix epoch.
 const FILETIME_UNIX_EPOCH_OFFSET_S: f64 = 11_644_473_600.0;
 
 /// VRChat's own log directory (`%USERPROFILE%\AppData\LocalLow\VRChat\VRChat`),
-/// read-only. Mirrors PuriPuly's `default_vrchat_log_directory`.
-pub fn default_vrchat_log_directory() -> PathBuf {
-    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
-        return PathBuf::from(profile)
-            .join("AppData")
+/// read-only. Mirrors PuriPuly's `default_vrchat_log_directory`: a non-empty
+/// `USERPROFILE`, then `Path.home()`'s Windows fallback `HOMEDRIVE` +
+/// `HOMEPATH`. When no home directory can be determined there is no default
+/// log directory: `None`, never a guessed current-directory-relative path
+/// (PuriPuly's `Path.home()` would raise there; hex-vrc degrades the scene
+/// instead of reading from the process working directory).
+pub fn default_vrchat_log_directory() -> Option<PathBuf> {
+    vrchat_log_directory(home_directory_from(
+        std::env::var_os("USERPROFILE").as_deref(),
+        std::env::var_os("HOMEDRIVE").as_deref(),
+        std::env::var_os("HOMEPATH").as_deref(),
+    ))
+}
+
+/// PuriPuly's `Path.home()` fallback on Windows, as a pure mapping so tests
+/// never touch the process environment: a non-empty `USERPROFILE` wins (the
+/// same non-empty check PuriPuly applies before calling `Path.home()`), then
+/// `HOMEDRIVE` + `HOMEPATH` concatenated exactly like Python's
+/// `os.environ.get("HOMEDRIVE", "") + HOMEPATH`. An empty `HOMEPATH` is no
+/// home at all, so a missing or empty environment yields `None` rather than
+/// a relative path.
+fn home_directory_from(
+    userprofile: Option<&std::ffi::OsStr>,
+    homedrive: Option<&std::ffi::OsStr>,
+    homepath: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(profile) = userprofile.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(profile));
+    }
+    let homepath = homepath.filter(|value| !value.is_empty())?;
+    let mut home = homedrive.map_or_else(std::ffi::OsString::new, std::ffi::OsStr::to_os_string);
+    home.push(homepath);
+    Some(PathBuf::from(home))
+}
+
+/// `AppData\LocalLow\VRChat\VRChat` under a resolved home directory.
+fn vrchat_log_directory(home: Option<PathBuf>) -> Option<PathBuf> {
+    home.map(|home| {
+        home.join("AppData")
             .join("LocalLow")
             .join("VRChat")
-            .join("VRChat");
-    }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .unwrap_or_default();
-    PathBuf::from(home)
-        .join("AppData")
-        .join("LocalLow")
-        .join("VRChat")
-        .join("VRChat")
+            .join("VRChat")
+    })
 }
 
 /// Parse a VRChat log file name (`output_log_YYYY-MM-DD_HH-MM-SS.txt`) into
@@ -897,8 +924,10 @@ fn wall_seconds() -> f64 {
 /// Owned worker thread driving a [`SceneLogService`]. The tracker is shared
 /// with consumers (the translation stage) through [`Self::provider`];
 /// [`Self::shutdown`] cancels and joins the thread. Shutdown latency is
-/// bounded by the cancel-check granularity plus one bounded read; dropping
-/// the worker shuts it down as well.
+/// bounded by the cancel-check granularity plus one in-flight poll — one
+/// process-snapshot call (the native snapshot port's `list-processes`
+/// timeout, 5 s), one directory scan, and one bounded read; dropping the
+/// worker shuts it down as well.
 pub struct SceneLogWorker {
     tracker: SharedSceneTracker,
     cancel: Arc<AtomicBool>,
@@ -965,8 +994,10 @@ impl SceneLogWorker {
     }
 
     /// Cancel the worker and join its thread. Bounded: the loop checks the
-    /// cancel flag at least every [`SHUTDOWN_POLL_GRANULARITY`] and every
-    /// read is byte/line bounded.
+    /// cancel flag at least every [`SHUTDOWN_POLL_GRANULARITY`], and one
+    /// in-flight poll adds one process-snapshot call (the native snapshot
+    /// port's `list-processes` timeout, 5 s), one directory scan, and one
+    /// byte/line-bounded read.
     pub fn shutdown(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
@@ -1103,6 +1134,78 @@ mod tests {
             }
         }
         lines.join("\n") + "\n"
+    }
+
+    // default_vrchat_log_directory's home fallback: pure mappings, never the
+    // process environment.
+
+    #[test]
+    fn a_non_empty_userprofile_wins() {
+        let home = home_directory_from(
+            Some(std::ffi::OsStr::new(r"C:\Users\bob")),
+            Some(std::ffi::OsStr::new("D:")),
+            Some(std::ffi::OsStr::new(r"\Users\other")),
+        );
+        assert_eq!(home, Some(PathBuf::from(r"C:\Users\bob")));
+    }
+
+    #[test]
+    fn an_empty_userprofile_falls_back_to_homedrive_and_homepath() {
+        // PuriPuly checks USERPROFILE for non-emptiness before Path.home();
+        // an empty value must not become a current-directory-relative path.
+        let home = home_directory_from(
+            Some(std::ffi::OsStr::new("")),
+            Some(std::ffi::OsStr::new("C:")),
+            Some(std::ffi::OsStr::new(r"\Users\bob")),
+        );
+        assert_eq!(home, Some(PathBuf::from(r"C:\Users\bob")));
+        let home = home_directory_from(
+            None,
+            Some(std::ffi::OsStr::new("C:")),
+            Some(std::ffi::OsStr::new(r"\Users\bob")),
+        );
+        assert_eq!(home, Some(PathBuf::from(r"C:\Users\bob")));
+    }
+
+    #[test]
+    fn homedrive_defaults_to_empty_like_pythons_get() {
+        // Python: os.environ.get("HOMEDRIVE", "") + HOMEPATH.
+        let home = home_directory_from(None, None, Some(std::ffi::OsStr::new(r"\Users\bob")));
+        assert_eq!(home, Some(PathBuf::from(r"\Users\bob")));
+    }
+
+    #[test]
+    fn no_home_means_no_log_directory_never_a_relative_guess() {
+        for (userprofile, homedrive, homepath) in [
+            (None, None, None),
+            (Some(""), None, None),
+            (Some(""), Some("C:"), None),
+            (None, Some("C:"), Some("")),
+            (None, None, Some("")),
+        ] {
+            let home = home_directory_from(
+                userprofile.map(std::ffi::OsStr::new),
+                homedrive.map(std::ffi::OsStr::new),
+                homepath.map(std::ffi::OsStr::new),
+            );
+            assert_eq!(home, None, "({userprofile:?}, {homedrive:?}, {homepath:?})");
+            assert_eq!(
+                vrchat_log_directory(home),
+                None,
+                "no home must not produce a current-directory-relative AppData path"
+            );
+        }
+    }
+
+    #[test]
+    fn the_log_directory_is_appdata_locallow_under_the_home() {
+        let directory = vrchat_log_directory(Some(PathBuf::from(r"C:\Users\bob")));
+        assert_eq!(
+            directory,
+            Some(PathBuf::from(
+                r"C:\Users\bob\AppData\LocalLow\VRChat\VRChat"
+            ))
+        );
     }
 
     // log_start_time parity with PuriPuly's test_vrchat_scene_tailer.py.

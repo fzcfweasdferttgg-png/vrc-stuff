@@ -592,6 +592,12 @@ impl NativeProcessSnapshotPort {
         }
     }
 
+    /// The helper executable this port launches, for diagnostics and for
+    /// verifying that capture and scene discovery share one resolved helper.
+    pub fn helper_path(&self) -> &Path {
+        &self.command.program
+    }
+
     #[cfg(test)]
     fn with_command(command: HelperCommand, timeout: Duration) -> Self {
         Self { command, timeout }
@@ -1101,6 +1107,12 @@ impl NativePeerFactory {
             stop_timeout: STOP_TIMEOUT,
             event_capacity: EVENT_CHANNEL_CAPACITY,
         }
+    }
+
+    /// The helper executable this factory launches, for diagnostics and for
+    /// verifying that capture and scene discovery share one resolved helper.
+    pub fn helper_path(&self) -> &Path {
+        &self.command.program
     }
 
     #[cfg(test)]
