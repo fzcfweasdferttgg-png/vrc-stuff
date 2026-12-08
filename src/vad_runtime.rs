@@ -489,9 +489,18 @@ impl<E: FrameEngine> VadGating<E> {
     /// Full reset: engine stream, pre-roll ring, carry, and all gating
     /// state. Call on capture discontinuity; no `SpeechEnd` is emitted.
     pub fn reset(&mut self) {
+        self.reset_continuing();
+        self.carry.clear();
+    }
+
+    /// Reset the engine and gating state but keep the unscored partial-frame
+    /// carry, for a seal after which the same audio stream continues (peer
+    /// rollover). The engine reset also returns its frame tracker to frame
+    /// 0, which stays consistent: the preserved carry is unscored, so it is
+    /// scored as frame 0 of the fresh stream.
+    fn reset_continuing(&mut self) {
         self.engine.reset();
         self.ring.clear();
-        self.carry.clear();
         self.in_speech = false;
         self.utterance_id = None;
         self.silence_run = 0;
@@ -509,6 +518,22 @@ impl<E: FrameEngine> VadGating<E> {
             reason,
         });
         self.reset();
+        event
+    }
+
+    /// Seal the active utterance as [`SpeechEndReason::DeliveryDeadline`]
+    /// for a continuing stream (peer rollover): the engine and gating state
+    /// reset like [`Self::seal_active`], but the unscored partial-frame
+    /// carry is preserved so audio already pushed is scored into the next
+    /// utterance instead of being dropped. Returns `None` when no utterance
+    /// is active; the reset happens either way.
+    pub fn seal_active_continuing(&mut self) -> Option<VadEvent> {
+        let event = self.utterance_id.map(|utterance_id| VadEvent::SpeechEnd {
+            utterance_id,
+            trailing_silence_ms: self.trailing_silence_ms(),
+            reason: SpeechEndReason::DeliveryDeadline,
+        });
+        self.reset_continuing();
         event
     }
 
@@ -987,6 +1012,57 @@ mod tests {
         assert!(!gating.in_speech());
         assert_eq!(gating.engine().resets, 1);
         assert_eq!(gating.seal_active(SpeechEndReason::DeliveryDeadline), None);
+    }
+
+    #[test]
+    fn a_continuing_seal_keeps_the_carry_while_a_full_seal_drops_it() {
+        let script = [0.9, 0.9, 0.9, 0.9, 0.9, 0.9];
+        let mut audio = frame(0.5);
+        audio.extend(frame(0.5));
+        audio.extend(frame(0.5));
+        audio.extend([0.7; 200]); // an unscored partial frame in the carry
+
+        let mut gating = VadGating::new(
+            FakeEngine::scripted(&script),
+            VadGatingConfig::peer_capture(),
+        )
+        .unwrap();
+        let events = gating.push_samples(&audio).unwrap();
+        assert!(matches!(&events[0], VadEvent::SpeechStart { .. }));
+        assert!(gating.in_speech());
+
+        let end = gating.seal_active_continuing();
+        assert_eq!(
+            end,
+            Some(VadEvent::SpeechEnd {
+                utterance_id: 1,
+                trailing_silence_ms: 0,
+                reason: SpeechEndReason::DeliveryDeadline,
+            })
+        );
+        assert!(!gating.in_speech());
+        assert_eq!(gating.engine().resets, 1);
+
+        // The carried 200 samples are still pending: 312 more complete the
+        // frame, which is scored as frame 0 of the fresh engine stream.
+        gating.push_samples(&[0.8; 312]).unwrap();
+        assert_eq!(gating.engine().scored, 4);
+
+        // A full seal drops the carry: the same audio leaves nothing
+        // pending, so 312 samples score no frame.
+        let mut gating = VadGating::new(
+            FakeEngine::scripted(&script),
+            VadGatingConfig::peer_capture(),
+        )
+        .unwrap();
+        gating.push_samples(&audio).unwrap();
+        assert!(
+            gating
+                .seal_active(SpeechEndReason::DeliveryDeadline)
+                .is_some()
+        );
+        gating.push_samples(&[0.8; 312]).unwrap();
+        assert_eq!(gating.engine().scored, 3);
     }
 
     #[test]
