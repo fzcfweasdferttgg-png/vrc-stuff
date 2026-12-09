@@ -777,13 +777,17 @@ pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
             source: source(Some(&which))?,
             language: (*code).to_owned(),
         }),
-        ["ui-language", code] => match UiLanguage::from_locale(code) {
-            language @ (UiLanguage::English
-            | UiLanguage::Korean
-            | UiLanguage::Japanese
-            | UiLanguage::SimplifiedChinese
-            | UiLanguage::Russian) => Ok(UiIntent::SetUiLanguage(language)),
-        },
+        ["ui-language", code] => {
+            let language = match code.to_ascii_lowercase().as_str() {
+                "en" => UiLanguage::English,
+                "ko" => UiLanguage::Korean,
+                "ja" => UiLanguage::Japanese,
+                "zh-cn" => UiLanguage::SimplifiedChinese,
+                "ru" => UiLanguage::Russian,
+                _ => return Err(format!("unsupported UI locale: {code}")),
+            };
+            Ok(UiIntent::SetUiLanguage(language))
+        }
         ["probe", kind] => {
             let kind = match kind.to_ascii_lowercase().as_str() {
                 "system" => ProbeKind::System,
@@ -1085,6 +1089,7 @@ mod tests {
         }
         assert!(parse_command(&["teleport"]).is_err());
         assert!(parse_command(&["self", "maybe"]).is_err());
+        assert!(parse_command(&["ui-language", "koo"]).is_err());
     }
 
     #[test]

@@ -132,10 +132,9 @@ fn probe_executor(paths: AppPaths) -> ProbeExecutor {
                 summary: "the probe completed successfully".to_owned(),
                 report_path: Some(report.to_string_lossy().into_owned()),
             }),
-            Ok(_) => Ok(ProbeReport {
-                summary: "the probe reported a failure; see its output and report".to_owned(),
-                report_path: Some(report.to_string_lossy().into_owned()),
-            }),
+            Ok(_) => Err(format!(
+                "the probe reported a failure; see its output and report at {report:?}"
+            )),
             Err(message) => Err(message),
         }
     })
