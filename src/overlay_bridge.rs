@@ -3301,14 +3301,19 @@ mod tests {
         let mut complete_seen = false;
         let mut diagnostic_stubs = 0_usize;
         assert!(wait_until(Duration::from_secs(5), || {
+            let mut drained_diagnostics = 0;
             for event in bridge.drain_child_events() {
                 match event {
                     OverlayChildEvent::StartupError(_) => startup_seen = true,
                     OverlayChildEvent::ShutdownComplete(_) => complete_seen = true,
-                    OverlayChildEvent::Diagnostic(_) => diagnostic_stubs += 1,
+                    OverlayChildEvent::Diagnostic(_) => drained_diagnostics += 1,
                     _ => {}
                 }
             }
+            // Draining is destructive, so summing across polls measures
+            // delivery timing rather than the buffer bound. The meaningful
+            // invariant is the largest single drain, not the total.
+            diagnostic_stubs = diagnostic_stubs.max(drained_diagnostics);
             startup_seen && complete_seen
         }));
         // The flood is bounded: at most the diagnostic cap is retained and

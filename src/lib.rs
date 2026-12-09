@@ -11,6 +11,7 @@ pub mod model_download;
 pub mod osc_chatbox;
 pub mod overlay_bridge;
 pub mod overlay_presenter;
+pub mod overlay_process;
 pub mod overlay_protocol;
 pub mod paths;
 pub mod peer_capture;

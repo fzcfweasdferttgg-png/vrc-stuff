@@ -100,7 +100,12 @@ The parent-side OpenVR bridge in `src/overlay_bridge.rs` — the authenticated
 loopback WebSocket server, scene mailbox, session health, and bounded
 diagnostics — adapts `core/overlay/bridge.py`, `core/overlay/bridge_mailbox.py`,
 `core/overlay/bridge_session.py`, `core/overlay/bridge_transport.py`, and
-`core/overlay/child_diagnostics.py`. All are likewise covered by
+`core/overlay/child_diagnostics.py`. The OpenVR child process supervision in
+`src/overlay_process.rs` — the per-run launch manifest, executable and
+`openvr_api.dll` identity checks, bounded child-pipe event intake, and the
+graceful-shutdown/terminate/bounded-reap lifecycle — adapts
+`core/overlay/process.py`, `core/overlay/process_adapter.py`, and
+`core/overlay/process_runners.py`. All are likewise covered by
 `AGPL-3.0-or-later`.
 
 ## tungstenite
