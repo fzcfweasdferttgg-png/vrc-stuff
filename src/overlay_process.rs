@@ -1518,6 +1518,18 @@ fn write_manifest(
 /// Monotonic sequence for per-run manifest names and test directories.
 static RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Test-only shared utilities for modules that spawn real child processes.
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// Serialize real-child tests across modules: each spawns a process and
+    /// a bridge, and too many starting at once starve the other
+    /// timing-sensitive tests on the same machine.
+    pub(crate) fn real_child_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -2561,10 +2573,9 @@ mod tests {
 
     /// Serialize the real-child tests: each spawns a process and a bridge,
     /// and nine of them starting at once starves the other timing-sensitive
-    /// tests on the same machine.
+    /// tests on the same machine. Shared with the overlay owner tests.
     fn real_child_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        super::test_support::real_child_lock()
     }
 
     #[test]

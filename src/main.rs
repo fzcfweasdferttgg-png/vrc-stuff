@@ -4,12 +4,15 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use hex_vrc::domain::AudioChunk;
+use hex_vrc::locale::UiLanguage;
 use hex_vrc::logging::Logging;
 use hex_vrc::model_catalog::{ModelDefinition, prepare};
 use hex_vrc::model_download::ModelProvider;
 use hex_vrc::osc_chatbox::{
     Channel, ChatboxEvent, ChatboxPaginator, PAGE_INTERVAL, SystemClock, UdpOscSender,
 };
+use hex_vrc::overlay::{OverlaySink, OverlaySinkConfig};
+use hex_vrc::overlay_process::RealOverlayChildFactory;
 use hex_vrc::paths::AppPaths;
 use hex_vrc::peer_capture::{
     PeerCaptureAdapter, PeerCaptureHelperFactory, PeerCaptureStarted, PeerCaptureTarget,
@@ -54,6 +57,8 @@ enum Command {
         use_vad: bool,
         translate: bool,
         osc_address: Option<SocketAddr>,
+        overlay: bool,
+        overlay_dir: Option<PathBuf>,
     },
     PeerTranscribe {
         model: PathBuf,
@@ -62,6 +67,8 @@ enum Command {
         duration: Duration,
         helper: Option<PathBuf>,
         translate: bool,
+        overlay: bool,
+        overlay_dir: Option<PathBuf>,
     },
     /// Passthrough to the optional external hex-vrc-probe component.
     Probe(ProbeRequest),
@@ -215,6 +222,8 @@ fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
     let mut use_vad = false;
     let mut translate = false;
     let mut osc_address = None;
+    let mut overlay = false;
+    let mut overlay_dir = None;
     let mut device = None;
     let mut index = 0;
     while index < arguments.len() {
@@ -255,6 +264,18 @@ fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
                 osc_address = Some(address);
                 index += 2;
             }
+            "--overlay" => {
+                overlay = true;
+                index += 1;
+            }
+            "--overlay-dir" => {
+                overlay_dir = Some(PathBuf::from(required_value(
+                    arguments,
+                    index,
+                    "--overlay-dir",
+                )?));
+                index += 2;
+            }
             value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
             value => {
                 if input.is_some() {
@@ -266,6 +287,15 @@ fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
         }
     }
     let backend = parse_backend(backend, device)?;
+    // The overlay maps completed pipeline utterances, so like --translate and
+    // --osc it needs the self pipeline; the directory override alone never
+    // spawns a process.
+    if overlay && !use_vad {
+        return Err("--overlay requires --vad (the self pipeline)".into());
+    }
+    if overlay_dir.is_some() && !overlay {
+        return Err("--overlay-dir requires --overlay".into());
+    }
     Ok(Command::Transcribe {
         model: model.ok_or("--model is required")?,
         input: input.ok_or("one WAV input is required")?,
@@ -274,6 +304,8 @@ fn parse_transcribe(arguments: &[String]) -> Result<Command, String> {
         use_vad,
         translate,
         osc_address,
+        overlay,
+        overlay_dir,
     })
 }
 
@@ -322,6 +354,8 @@ fn parse_peer_transcribe(arguments: &[String]) -> Result<Command, String> {
     let mut duration = Duration::from_secs(DEFAULT_PEER_DURATION_SECONDS);
     let mut helper = None;
     let mut translate = false;
+    let mut overlay = false;
+    let mut overlay_dir = None;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -353,9 +387,24 @@ fn parse_peer_transcribe(arguments: &[String]) -> Result<Command, String> {
                 translate = true;
                 index += 1;
             }
+            "--overlay" => {
+                overlay = true;
+                index += 1;
+            }
+            "--overlay-dir" => {
+                overlay_dir = Some(PathBuf::from(required_value(
+                    arguments,
+                    index,
+                    "--overlay-dir",
+                )?));
+                index += 2;
+            }
             value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
             value => return Err(format!("unexpected positional argument: {value}")),
         }
+    }
+    if overlay_dir.is_some() && !overlay {
+        return Err("--overlay-dir requires --overlay".into());
     }
     Ok(Command::PeerTranscribe {
         model: model.ok_or("--model is required")?,
@@ -364,6 +413,8 @@ fn parse_peer_transcribe(arguments: &[String]) -> Result<Command, String> {
         duration,
         helper,
         translate,
+        overlay,
+        overlay_dir,
     })
 }
 
@@ -503,6 +554,8 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             use_vad,
             translate,
             osc_address,
+            overlay,
+            overlay_dir,
         } => {
             let _logging = RuntimeLogging::start();
             let decoded = decode_mono_path(&input)?;
@@ -552,6 +605,21 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     Some(destination) => publish_chatbox(&completed, destination).err(),
                     None => None,
                 };
+                // The overlay opt-in maps the completed utterances after the
+                // final ASR/translation, flushes, and stops before the JSON
+                // envelope is printed; OSC stays independent of it.
+                let overlay_errors = if overlay {
+                    publish_self_overlay(
+                        &completed,
+                        &language,
+                        OverlayOptions {
+                            enabled: overlay,
+                            dir: overlay_dir.as_deref(),
+                        },
+                    )
+                } else {
+                    Vec::new()
+                };
                 let utterances: Vec<_> = completed
                     .iter()
                     .map(|utterance| utterance_json(utterance, &language, translate))
@@ -576,6 +644,15 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                         object.insert("oscError".into(), serde_json::json!(error));
                     }
                     output_errors.push(error);
+                }
+                if !overlay_errors.is_empty() {
+                    if let Some(object) = envelope.as_object_mut() {
+                        object.insert(
+                            "overlayError".into(),
+                            serde_json::json!(overlay_errors.join("; ")),
+                        );
+                    }
+                    output_errors.extend(overlay_errors);
                 }
                 println!("{envelope}");
                 if !output_errors.is_empty() {
@@ -614,6 +691,8 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             duration,
             helper,
             translate,
+            overlay,
+            overlay_dir,
         } => {
             let _logging = RuntimeLogging::start();
             run_peer_transcribe(
@@ -623,6 +702,10 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 helper.as_deref(),
                 translate,
+                OverlayOptions {
+                    enabled: overlay,
+                    dir: overlay_dir.as_deref(),
+                },
             )?;
         }
     }
@@ -704,6 +787,15 @@ impl PeerSmokeResult {
     }
 }
 
+/// The `--overlay` opt-in for one command: the explicit flag plus the
+/// optional development directory override. `enabled == false` means no
+/// overlay process is ever spawned.
+#[derive(Clone, Copy, Debug, Default)]
+struct OverlayOptions<'a> {
+    enabled: bool,
+    dir: Option<&'a Path>,
+}
+
 /// Composition root for `peer-transcribe`: resolve the portable helper
 /// (unless overridden for development), load the verified VAD and GGUF ASR
 /// through the existing peer pipeline loader, wire the native snapshot port
@@ -715,6 +807,12 @@ impl PeerSmokeResult {
 /// machine: without it no translation stage is built and no provider is
 /// contacted. The peer stage shares the self provider/secrets policy but
 /// uses the peer channel and the peer target-language setting.
+///
+/// `--overlay` is the explicit opt-in that starts the OpenVR overlay owner:
+/// completed peer transcripts are mapped into presenter updates after the
+/// final ASR/translation, flushed, and stopped before the envelope is
+/// printed. Overlay failures are reported beside the transcripts, never
+/// instead of them.
 fn run_peer_transcribe(
     model: &Path,
     language: &str,
@@ -722,6 +820,7 @@ fn run_peer_transcribe(
     duration: Duration,
     helper: Option<&Path>,
     translate: bool,
+    overlay: OverlayOptions<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths = AppPaths::discover()?;
     let helper_path = helper
@@ -750,12 +849,30 @@ fn run_peer_transcribe(
     if let Some(worker) = &mut scene_worker {
         worker.shutdown();
     }
-    println!(
-        "{}",
-        peer_smoke_envelope(&result, duration, language, translate)
-    );
-    if result.has_errors() {
-        return Err(result.error_summary().into());
+    let overlay_errors = if overlay.enabled {
+        publish_peer_overlay(&result.transcripts, language, overlay)
+    } else {
+        Vec::new()
+    };
+    let mut envelope = peer_smoke_envelope(&result, duration, language, translate);
+    if !overlay_errors.is_empty()
+        && let Some(object) = envelope.as_object_mut()
+    {
+        object.insert(
+            "overlayError".into(),
+            serde_json::json!(overlay_errors.join("; ")),
+        );
+    }
+    println!("{envelope}");
+    if result.has_errors() || !overlay_errors.is_empty() {
+        let mut summary = result.error_summary();
+        if !overlay_errors.is_empty() {
+            if !summary.is_empty() {
+                summary.push_str("; ");
+            }
+            summary.push_str(&overlay_errors.join("; "));
+        }
+        return Err(summary.into());
     }
     Ok(())
 }
@@ -848,6 +965,80 @@ fn push_peer_chunk<E: FrameEngine, T: SpeechTranscriber>(
             result.record_pipeline_error(error.error);
         }
     }
+}
+
+/// Composition root for the `--overlay` opt-in: start the overlay owner with
+/// the packaged child from the portable `overlay/` directory (or the
+/// development `--overlay-dir` override) and the portable manifest/log
+/// directories. Without the flag this is never called and no overlay process
+/// is spawned.
+fn start_overlay(overlay: OverlayOptions<'_>) -> Result<OverlaySink, String> {
+    let paths = AppPaths::discover()
+        .map_err(|error| format!("the overlay portable paths are unavailable: {error}"))?;
+    let overlay_dir = overlay
+        .dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| paths.overlay_dir.clone());
+    let mut config = OverlaySinkConfig::new(
+        paths.portable_root.join("data_user"),
+        paths.logs_dir.clone(),
+    );
+    config.locale = UiLanguage::system().code().to_string();
+    OverlaySink::start(RealOverlayChildFactory::packaged(&overlay_dir), config)
+        .map_err(|error| error.to_string())
+}
+
+/// Map completed self utterances into the overlay after the final
+/// ASR/translation, then flush and stop the owner before the JSON envelope
+/// is printed. Every failure is returned as a sanitized error string;
+/// completed transcripts are never discarded because the overlay failed.
+fn publish_self_overlay(
+    utterances: &[UtteranceTranscript],
+    language: &str,
+    overlay: OverlayOptions<'_>,
+) -> Vec<String> {
+    let mut sink = match start_overlay(overlay) {
+        Ok(sink) => sink,
+        Err(error) => return vec![error],
+    };
+    let mut errors = Vec::new();
+    for utterance in utterances {
+        if let Err(error) = sink.publish_self_transcript(utterance, language) {
+            errors.push(error.to_string());
+            break;
+        }
+    }
+    if let Err(error) = sink.poll() {
+        errors.push(error.to_string());
+    }
+    errors.extend(sink.shutdown().errors());
+    errors
+}
+
+/// The peer counterpart of [`publish_self_overlay`]: completed peer
+/// transcripts keep their source and translation/error semantics on the
+/// overlay, and peer output still never reaches OSC.
+fn publish_peer_overlay(
+    transcripts: &[PeerTranscript],
+    language: &str,
+    overlay: OverlayOptions<'_>,
+) -> Vec<String> {
+    let mut sink = match start_overlay(overlay) {
+        Ok(sink) => sink,
+        Err(error) => return vec![error],
+    };
+    let mut errors = Vec::new();
+    for transcript in transcripts {
+        if let Err(error) = sink.publish_peer_transcript(transcript, language) {
+            errors.push(error.to_string());
+            break;
+        }
+    }
+    if let Err(error) = sink.poll() {
+        errors.push(error.to_string());
+    }
+    errors.extend(sink.shutdown().errors());
+    errors
 }
 
 /// Render the immutable peer smoke envelope: completed source-text
@@ -1471,7 +1662,7 @@ fn language_name(code: &str) -> String {
 
 fn print_usage() {
     println!(
-        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] [--translate] [--osc [--osc-address <addr>]] <wav>\n  hex-vrc peer-transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--duration <seconds>] [--helper <path>] [--translate]\n  hex-vrc probe [system|capture] [--language <code>] [--duration <seconds>] [--output <report.json>] [--timeout <seconds>]\n\n--translate opts into the translation stage (self pipeline requires --vad).\nPrimary/backup providers come from translation.providers in the portable\nsettings.json and API keys from secrets.json; keys are never CLI arguments.\nWith --translate the VRChat scene (People: N) is read read-only from\nVRChat's own output_log files when available; without it no VRChat log is\nread. --osc publishes Chatbox-eligible self text to VRChat (default 127.0.0.1:9000).\npeer-transcribe captures VRChat process audio through the native peer capture\nhelper for a bounded duration (default 10 s, max 300 s) and prints peer\nsource-text JSON. Peer translation is separately opt-in: without --translate\nno peer text leaves the machine, and with it the peer target language comes\nfrom translation.peer_target_language (default: the Windows system language).\nPeer output is never sent to OSC.\nprobe runs the optional hex-vrc-probe component (found beside the executable\nor under native/probe/) as a supervised child and passes through its JSON\nreport and exit code; the probe is never started automatically, and a missing\nprobe is a clear optional-component error that affects nothing else.",
+        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] [--translate] [--osc [--osc-address <addr>]] [--overlay [--overlay-dir <path>]] <wav>\n  hex-vrc peer-transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--duration <seconds>] [--helper <path>] [--translate] [--overlay [--overlay-dir <path>]]\n  hex-vrc probe [system|capture] [--language <code>] [--duration <seconds>] [--output <report.json>] [--timeout <seconds>]\n\n--translate opts into the translation stage (self pipeline requires --vad).\nPrimary/backup providers come from translation.providers in the portable\nsettings.json and API keys from secrets.json; keys are never CLI arguments.\nWith --translate the VRChat scene (People: N) is read read-only from\nVRChat's own output_log files when available; without it no VRChat log is\nread. --osc publishes Chatbox-eligible self text to VRChat (default 127.0.0.1:9000).\n--overlay opts into the OpenVR overlay: the packaged child under overlay/ is\nstarted, completed transcripts are shown, and the child is stopped before the\nJSON envelope is printed (self requires --vad; --overlay-dir overrides the\noverlay directory for development and requires --overlay). Without --overlay\nno overlay process is spawned.\npeer-transcribe captures VRChat process audio through the native peer capture\nhelper for a bounded duration (default 10 s, max 300 s) and prints peer\nsource-text JSON. Peer translation is separately opt-in: without --translate\nno peer text leaves the machine, and with it the peer target language comes\nfrom translation.peer_target_language (default: the Windows system language).\nPeer output is never sent to OSC.\nprobe runs the optional hex-vrc-probe component (found beside the executable\nor under native/probe/) as a supervised child and passes through its JSON\nreport and exit code; the probe is never started automatically, and a missing\nprobe is a clear optional-component error that affects nothing else.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -2372,6 +2563,8 @@ mod tests {
                 duration: Duration::from_secs(10),
                 helper: None,
                 translate: false,
+                overlay: false,
+                overlay_dir: None,
             }
         );
         let parsed = parse_command(&[
@@ -2389,6 +2582,9 @@ mod tests {
             "--helper".into(),
             "dev-helper.exe".into(),
             "--translate".into(),
+            "--overlay".into(),
+            "--overlay-dir".into(),
+            "dev-overlay".into(),
         ])
         .unwrap();
         assert_eq!(
@@ -2402,8 +2598,90 @@ mod tests {
                 duration: Duration::from_secs(45),
                 helper: Some(PathBuf::from("dev-helper.exe")),
                 translate: true,
+                overlay: true,
+                overlay_dir: Some(PathBuf::from("dev-overlay")),
             }
         );
+    }
+
+    #[test]
+    fn overlay_is_an_explicit_opt_in_on_both_transcribe_commands() {
+        // Self: --overlay needs the self pipeline, works alongside
+        // --translate, and leaves OSC independent.
+        assert!(
+            parse_command(&[
+                "transcribe".into(),
+                "--model".into(),
+                "model.gguf".into(),
+                "--language".into(),
+                "en".into(),
+                "--overlay".into(),
+                "sample.wav".into(),
+            ])
+            .is_err()
+        );
+        let parsed = parse_command(&[
+            "transcribe".into(),
+            "--model".into(),
+            "model.gguf".into(),
+            "--language".into(),
+            "en".into(),
+            "--vad".into(),
+            "--translate".into(),
+            "--osc".into(),
+            "--overlay".into(),
+            "sample.wav".into(),
+        ])
+        .unwrap();
+        match parsed {
+            Command::Transcribe {
+                overlay: true,
+                overlay_dir: None,
+                translate: true,
+                osc_address: Some(_),
+                ..
+            } => {}
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // The directory override alone never spawns an overlay process.
+        for command in ["transcribe", "peer-transcribe"] {
+            let mut arguments = vec![
+                command.to_string(),
+                "--model".into(),
+                "model.gguf".into(),
+                "--language".into(),
+                "en".into(),
+                "--overlay-dir".into(),
+                "dev-overlay".into(),
+            ];
+            if command == "transcribe" {
+                arguments.push("--vad".into());
+                arguments.push("sample.wav".into());
+            }
+            assert!(
+                parse_command(&arguments).is_err(),
+                "--overlay-dir without --overlay must be rejected for {command}"
+            );
+        }
+        // Peer: --overlay is independent of translation.
+        let parsed = parse_command(&[
+            "peer-transcribe".into(),
+            "--model".into(),
+            "model.gguf".into(),
+            "--language".into(),
+            "en".into(),
+            "--overlay".into(),
+        ])
+        .unwrap();
+        match parsed {
+            Command::PeerTranscribe {
+                overlay: true,
+                overlay_dir: None,
+                translate: false,
+                ..
+            } => {}
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]
