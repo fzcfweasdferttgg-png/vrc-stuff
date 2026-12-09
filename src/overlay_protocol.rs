@@ -582,7 +582,9 @@ impl OverlayPresentationSnapshot {
     }
 
     pub fn to_json(&self) -> Result<String, OverlayProtocolError> {
-        serde_json::to_string(self)
+        let mut normalized = self.clone();
+        normalized.normalize();
+        serde_json::to_string(&normalized)
             .map_err(|error| OverlayProtocolError::new(format!("snapshot encode failed: {error}")))
     }
 }
@@ -1224,6 +1226,16 @@ mod tests {
         assert_eq!(
             snapshot.to_json().expect("encode"),
             "{\"revision\":0,\"calibration\":{\"anchor\":\"head_locked\",\"offset_x\":0.0,\"offset_y\":-0.45,\"distance\":1.1,\"text_scale\":1.0,\"background_alpha\":0.24},\"blocks\":[]}"
+        );
+
+        let mut manually_constructed = OverlayPresentationSnapshot::default();
+        manually_constructed.native_fresh_render_generations =
+            Some(NativeFreshRenderGenerations::default());
+        assert!(
+            !manually_constructed
+                .to_json()
+                .expect("encode")
+                .contains("native_fresh_render_generations")
         );
 
         let snapshot = OverlayPresentationSnapshot::from_json(
