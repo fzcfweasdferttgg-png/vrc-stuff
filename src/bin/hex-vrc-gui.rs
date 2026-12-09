@@ -1,0 +1,142 @@
+//! The Rune GUI for Hex VRC, built only with the `gui` Cargo feature
+//! (`required-features`); the normal `hex-vrc` build neither builds this
+//! binary nor compiles the windowing/GPU stack.
+//!
+//! This is the composition root for the window: it discovers the portable
+//! paths, opens the settings store, builds the application session, and wires
+//! the probe executor. All rules stay in `hex_vrc::application`; the window
+//! only renders snapshots and emits intents.
+//!
+//! Usage:
+//!   hex-vrc-gui [--tray] [-- Rune flags such as --snap/--scene/--theme]
+//!   hex-vrc-gui --command "start" [--command "self off"] ...
+//!
+//! `--command` is the headless proof that CLI and GUI share one command set:
+//! each command parses to the same `UiIntent` the window emits, is applied
+//! through the same session, and the resulting snapshot prints as JSON.
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use hex_vrc::application::{self, ProbeKind, ProbeReport, UiSession};
+use hex_vrc::paths::AppPaths;
+use hex_vrc::probe_client::{self, ProbeMode, ProbeRequest};
+use hex_vrc::settings::SettingsStore;
+use hex_vrc::ui::{self, GuiState, ProbeExecutor};
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let mut commands = Vec::new();
+    let mut rune_arguments = Vec::new();
+    let mut tray = false;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--command" => {
+                index += 1;
+                match arguments.get(index) {
+                    Some(command) => commands.push(command.clone()),
+                    None => {
+                        eprintln!("hex-vrc-gui: --command needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--tray" => tray = true,
+            other => rune_arguments.push(other.to_owned()),
+        }
+        index += 1;
+    }
+
+    let paths = match AppPaths::discover() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("hex-vrc-gui: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let store = SettingsStore::load(&paths.settings_file);
+    let session = UiSession::new(store);
+
+    if !commands.is_empty() {
+        return run_commands(session, &commands);
+    }
+
+    let language = session.settings().ui.language;
+    let state = GuiState::new(session).with_probe_executor(probe_executor(paths));
+    let app = rune::App::new(ui::app_spec())
+        .init(move || state)
+        .args(rune_arguments);
+    let handle = app.handle();
+    // The tray is optional: the window works without it, and a platform
+    // without a tray simply returns None.
+    let _tray = tray.then(|| ui::install_tray(&handle, language)).flatten();
+    app.run();
+    ExitCode::SUCCESS
+}
+
+/// Apply CLI commands through the same session the window drives, then print
+/// the published snapshot as JSON. stdout stays machine-readable; per-command
+/// outcomes go to stderr.
+fn run_commands(mut session: UiSession, commands: &[String]) -> ExitCode {
+    let mut failed = false;
+    for command in commands {
+        let words: Vec<&str> = command.split_whitespace().collect();
+        let intent = match application::parse_command(&words) {
+            Ok(intent) => intent,
+            Err(message) => {
+                eprintln!("hex-vrc-gui: {message}");
+                return ExitCode::from(2);
+            }
+        };
+        let outcome = session.apply(intent);
+        match outcome.reason() {
+            Some(reason) => {
+                eprintln!("hex-vrc-gui: {command}: {reason}");
+                failed = true;
+            }
+            None => eprintln!("hex-vrc-gui: {command}: applied"),
+        }
+    }
+    match serde_json::to_string_pretty(&session.snapshot()) {
+        Ok(json) => println!("{json}"),
+        Err(error) => {
+            eprintln!("hex-vrc-gui: the snapshot could not be serialized: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// The real probe executor: supervise the optional `hex-vrc-probe` component
+/// through the existing client and summarize its exit contract. Parsing the
+/// structured JSON report into per-metric snapshot fields is follow-up work;
+/// the report path is published so the Diagnostics view can point at it.
+fn probe_executor(paths: AppPaths) -> ProbeExecutor {
+    Arc::new(move |kind| {
+        let report = paths.logs_dir.join("probe-report.json");
+        let request = ProbeRequest {
+            mode: match kind {
+                ProbeKind::System => ProbeMode::System,
+                ProbeKind::Capture => ProbeMode::Capture,
+            },
+            output: Some(report.clone()),
+            ..ProbeRequest::default()
+        };
+        match probe_client::run(&request, &paths) {
+            Ok(code) if code == ExitCode::SUCCESS => Ok(ProbeReport {
+                summary: "the probe completed successfully".to_owned(),
+                report_path: Some(report.to_string_lossy().into_owned()),
+            }),
+            Ok(_) => Ok(ProbeReport {
+                summary: "the probe reported a failure; see its output and report".to_owned(),
+                report_path: Some(report.to_string_lossy().into_owned()),
+            }),
+            Err(message) => Err(message),
+        }
+    })
+}

@@ -1,0 +1,277 @@
+//! GUI-local state: the published snapshot, the intent outbox, and visual
+//! state only.
+//!
+//! The fields are private to this module on purpose. View modules
+//! (`super::control`, `super::diagnostics`, `super::views`) are siblings, so
+//! the compiler — not convention — keeps them from reaching the session,
+//! settings, or probe worker: they can read the immutable [`UiSnapshot`] and
+//! call [`GuiState::emit`], which only appends to the outbox. [`GuiState::pump`]
+//! (driven by the app `poll`) is the single place queued intents cross into
+//! the application boundary.
+
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use rune::Waker;
+
+use crate::application::{ProbeKind, ProbeReport, ProbeState, UiIntent, UiSession, UiSnapshot};
+
+/// Runs one probe off the UI thread. Injected by the composition root: the
+/// real binary supervises `hex-vrc-probe`, tests use an instant fake.
+pub type ProbeExecutor = Arc<dyn Fn(ProbeKind) -> Result<ProbeReport, String> + Send + Sync>;
+
+/// The window's two verification views. Model catalog and Settings follow
+/// after these prove the snapshot/intent boundary (`docs/gui.md`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Tab {
+    #[default]
+    Control,
+    Diagnostics,
+}
+
+/// Which language menu is open, if any. Purely visual state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Menu {
+    SelfSource,
+    SelfTarget,
+    PeerSource,
+    PeerTarget,
+}
+
+/// The Rune app's state: an application session behind a one-way boundary,
+/// the last published snapshot, queued intents, and local visual state.
+pub struct GuiState {
+    session: UiSession,
+    snapshot: UiSnapshot,
+    outbox: Vec<UiIntent>,
+    tab: Tab,
+    open_menu: Option<Menu>,
+    probe_executor: Option<ProbeExecutor>,
+    probe_rx: Option<Receiver<Result<ProbeReport, String>>>,
+    waker: Option<Waker>,
+}
+
+impl GuiState {
+    /// Wrap an application session built by the composition root.
+    pub fn new(session: UiSession) -> Self {
+        let snapshot = session.snapshot();
+        Self {
+            session,
+            snapshot,
+            outbox: Vec::new(),
+            tab: Tab::Control,
+            open_menu: None,
+            probe_executor: None,
+            probe_rx: None,
+            waker: None,
+        }
+    }
+
+    /// A fresh temporary settings root, unique per call: parallel tests share
+    /// the process, and a shared file would let one test's persisted intents
+    /// leak into another test's fixture.
+    fn fixture_root(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "hex-vrc-gui-{label}-{}-{unique}",
+            std::process::id()
+        ))
+    }
+
+    /// Deterministic seeded state for headless snapshots and tests: both
+    /// source languages chosen, a few transcripts, an error, log lines, and a
+    /// completed system probe. Settings persist into a unique temporary
+    /// directory, never the user's portable root.
+    pub fn fixture() -> Self {
+        let root = Self::fixture_root("fixture");
+        let store = crate::settings::SettingsStore::load(&root.join("settings.json"));
+        let mut session = UiSession::new(store);
+        // Fixtures pin English so snapshots and scripts are independent of the
+        // host's system locale; the locale tests set their own language.
+        session.apply(UiIntent::SetUiLanguage(crate::locale::UiLanguage::English));
+        session.apply(UiIntent::RunProbe {
+            kind: ProbeKind::System,
+        });
+        session.finish_probe(Ok(ProbeReport {
+            summary: "system probe completed: 4 devices, Vulkan available".to_owned(),
+            report_path: Some("logs/probe-report.json".to_owned()),
+        }));
+        session.apply(UiIntent::SetSourceLanguage {
+            source: crate::domain::AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        session.apply(UiIntent::SetSourceLanguage {
+            source: crate::domain::AudioSource::Peer,
+            language: Some("ko".to_owned()),
+        });
+        // The default peer target follows the host's system locale; pin both
+        // targets so fixtures are deterministic everywhere.
+        session.apply(UiIntent::SetTargetLanguage {
+            source: crate::domain::AudioSource::SelfSource,
+            language: "en".to_owned(),
+        });
+        session.apply(UiIntent::SetTargetLanguage {
+            source: crate::domain::AudioSource::Peer,
+            language: "ko".to_owned(),
+        });
+        session.publish_transcript(crate::application::TranscriptEntry {
+            source: crate::domain::AudioSource::SelfSource,
+            text: "Hello everyone, welcome to the stream.".to_owned(),
+            translation: Some("안녕하세요, 스트림에 오신 것을 환영합니다.".to_owned()),
+            target_language: Some("ko".to_owned()),
+            error: None,
+        });
+        session.publish_transcript(crate::application::TranscriptEntry {
+            source: crate::domain::AudioSource::Peer,
+            text: "오늘 같이 게임할 사람 있어요?".to_owned(),
+            translation: Some("Anyone up for a game today?".to_owned()),
+            target_language: Some("en".to_owned()),
+            error: None,
+        });
+        session.publish_error("peer translation timed out; the overlay showed the error");
+        session.publish_log(
+            crate::application::LogLevel::Info,
+            "session opened over the portable root",
+        );
+        session.publish_log(
+            crate::application::LogLevel::Warn,
+            "settings contained a repaired field",
+        );
+        session.publish_log(
+            crate::application::LogLevel::Debug,
+            "snapshot publication is bounded",
+        );
+        Self::new(session)
+    }
+
+    /// A session with no seeded content, over a unique temporary settings
+    /// file; the `empty` scene and tests use it. English is pinned so tests
+    /// are independent of the host's system locale.
+    pub fn bare() -> Self {
+        let root = Self::fixture_root("bare");
+        let store = crate::settings::SettingsStore::load(&root.join("settings.json"));
+        let mut session = UiSession::new(store);
+        session.apply(UiIntent::SetUiLanguage(crate::locale::UiLanguage::English));
+        Self::new(session)
+    }
+
+    /// Inject the probe executor the composition root owns.
+    pub fn with_probe_executor(mut self, executor: ProbeExecutor) -> Self {
+        self.probe_executor = Some(executor);
+        self
+    }
+
+    /// The last published immutable snapshot; the only application data views
+    /// may render.
+    pub fn snapshot(&self) -> &UiSnapshot {
+        &self.snapshot
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    pub fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+    }
+
+    pub fn open_menu(&self) -> Option<Menu> {
+        self.open_menu
+    }
+
+    /// Open `menu`, or close it when it is already open (a Select's toggle).
+    pub fn toggle_menu(&mut self, menu: Menu) {
+        self.open_menu = if self.open_menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
+    }
+
+    pub fn close_menu(&mut self) {
+        self.open_menu = None;
+    }
+
+    /// Queue one intent for the application boundary. This is the only
+    /// mutation a view handler can perform.
+    pub fn emit(&mut self, intent: UiIntent) {
+        self.outbox.push(intent);
+    }
+
+    /// Intents emitted by views but not yet applied; tests assert the
+    /// boundary with this.
+    pub fn pending_intents(&self) -> usize {
+        self.outbox.len()
+    }
+
+    /// Store the app waker so the probe worker can wake a resting window.
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+    }
+
+    /// Drain the outbox through the application boundary, collect a finished
+    /// probe, and start a validated probe on its worker. Returns true when a
+    /// new snapshot was published. Called from the app `poll` only.
+    pub(crate) fn pump(&mut self) -> bool {
+        let mut changed = false;
+        for intent in std::mem::take(&mut self.outbox) {
+            self.session.apply(intent);
+            changed = true;
+        }
+        if let Some(rx) = &self.probe_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.probe_rx = None;
+                    self.session.finish_probe(result);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.probe_rx = None;
+                    self.session
+                        .finish_probe(Err("the probe worker exited without a result".to_owned()));
+                    changed = true;
+                }
+            }
+        }
+        if self.probe_rx.is_none()
+            && let ProbeState::Running { kind } = self.session.snapshot().probe
+        {
+            match &self.probe_executor {
+                Some(executor) => {
+                    let executor = Arc::clone(executor);
+                    let (tx, rx) = mpsc::channel();
+                    let waker = self.waker.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("hex-vrc-gui-probe".to_owned())
+                        .spawn(move || {
+                            let result = executor(kind);
+                            let _ = tx.send(result);
+                            if let Some(waker) = waker {
+                                waker();
+                            }
+                        });
+                    match spawned {
+                        Ok(_) => self.probe_rx = Some(rx),
+                        Err(error) => self.session.finish_probe(Err(format!(
+                            "the probe worker could not start: {error}"
+                        ))),
+                    }
+                }
+                None => {
+                    // No executor is wired (a pure view fixture): settle the
+                    // validated request instead of leaving it running.
+                    self.session
+                        .finish_probe(Err("probe execution is not wired in this build".to_owned()));
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            self.snapshot = self.session.snapshot();
+        }
+        changed
+    }
+}

@@ -1,0 +1,500 @@
+//! Headless verification for the Rune GUI foundation: light/dark PNG
+//! snapshots, accessibility-tree checks, and scripted intent tests that prove
+//! views only emit intents while the application boundary owns every rule.
+//!
+//! Built only with the `gui` feature (`required-features`). GPU snapshot
+//! rendering skips cleanly on machines without a usable adapter; the
+//! element-tree and intent tests need no GPU, microphone, model, network, or
+//! VRChat.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use hex_vrc::application::{
+    IntentOutcome, PipelineState, ProbeKind, ProbeReport, ProbeState, UiIntent, UiSession,
+};
+use hex_vrc::locale::UiLanguage;
+use hex_vrc::settings::SettingsStore;
+use hex_vrc::ui::{self, GuiState, i18n};
+use rune::text::TextSystem;
+use rune::{Env, Runtime};
+use serde_json::Value;
+
+const SIZE: (f32, f32) = (760.0, 600.0);
+const FRAME: f64 = 1.0 / 60.0;
+
+/// A runtime over `state` with the app's real view and poll, dark by default.
+fn runtime(state: GuiState) -> Runtime<GuiState> {
+    let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
+    let mut rt = Runtime::with_text(state, ui::view, SIZE, Env::new(true, 1.0), text);
+    rt.poll = Some(ui::poll);
+    rt.settle_all();
+    rt.frame(0.0);
+    rt
+}
+
+/// The named fixture scene, as `--scene` applies it.
+fn scene(name: &str) -> GuiState {
+    let mut state = GuiState::fixture();
+    let (_, apply) = ui::SCENES
+        .iter()
+        .find(|(scene, _)| *scene == name)
+        .unwrap_or_else(|| panic!("no scene {name}"));
+    apply(&mut state);
+    state
+}
+
+/// Click the center of the element keyed `key`, then run one frame.
+fn click(rt: &mut Runtime<GuiState>, key: &str) {
+    let (x, y) = rt
+        .find(key)
+        .unwrap_or_else(|| panic!("no element keyed {key}"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+}
+
+/// All nodes of an accessibility JSON tree, depth-first.
+fn nodes(tree: &Value) -> Vec<&Value> {
+    fn walk<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+        out.push(node);
+        for child in node["children"].as_array().into_iter().flatten() {
+            walk(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(tree, &mut out);
+    out
+}
+
+/// The node keyed `key`, panicking with the available keys when absent.
+fn node_by_key<'a>(all: &[&'a Value], key: &str) -> &'a Value {
+    all.iter()
+        .copied()
+        .find(|node| node["key"].as_str() == Some(key))
+        .unwrap_or_else(|| {
+            let keys: Vec<&str> = all.iter().filter_map(|node| node["key"].as_str()).collect();
+            panic!(
+                "no accessible element keyed {key}; keys: {}",
+                keys.join(", ")
+            )
+        })
+}
+
+fn has_state(node: &Value, state: &str) -> bool {
+    node["states"]
+        .as_array()
+        .is_some_and(|states| states.iter().any(|value| value.as_str() == Some(state)))
+}
+
+// ---- PNG snapshots -------------------------------------------------------
+
+/// Render `state` offscreen as Hex's snapshot tests do: sRGB blending into a
+/// non-sRGB target. Returns None when no GPU adapter is usable.
+fn render(state: GuiState, dark: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let gpu = rune::render::Gpu::try_new(rune::render::Gpu::instance(), None).ok()?;
+    let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
+    let mut rt = Runtime::with_text(state, ui::view, SIZE, Env::new(dark, 1.0), text);
+    rt.poll = Some(ui::poll);
+    rt.set_srgb_blend(true);
+    rt.settle_all();
+    rt.frame(0.0);
+    let format = rune::render::OFFSCREEN_FORMAT;
+    let mut renderer = rune::render::Renderer::try_new(&gpu.device, format).ok()?;
+    renderer.set_srgb_blend(true);
+    let target =
+        rune::render::Offscreen::with_format(&gpu.device, SIZE.0 as u32, SIZE.1 as u32, format);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &mut rt.text.atlas,
+        &rt.instances,
+        (target.width, target.height),
+    );
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &target.view, rt.clear_color());
+    target.copy(&mut encoder);
+    gpu.queue.submit([encoder.finish()]);
+    Some((target.width, target.height, target.read(&gpu.device)))
+}
+
+fn snapshot_dir() -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/gui-snapshots");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn control_and_diagnostics_render_light_and_dark_pngs() {
+    let dir = snapshot_dir();
+    for scene_name in ["control", "diagnostics"] {
+        let mut renders = Vec::new();
+        for dark in [false, true] {
+            let Some((width, height, pixels)) = render(scene(scene_name), dark) else {
+                eprintln!("no usable GPU adapter; skipping {scene_name} snapshot rendering");
+                return;
+            };
+            let theme = if dark { "dark" } else { "light" };
+            rune::render::write_png(
+                &dir.join(format!("{scene_name}-{theme}.png")),
+                width,
+                height,
+                &pixels,
+            )
+            .unwrap();
+            assert_eq!((width, height), (SIZE.0 as u32, SIZE.1 as u32));
+            assert!(
+                pixels
+                    .chunks(4)
+                    .any(|pixel| pixel[3] != 0 && pixel[..3] != [0, 0, 0]),
+                "{scene_name}-{theme} rendered blank"
+            );
+            renders.push(pixels);
+        }
+        let (light, dark) = (&renders[0], &renders[1]);
+        let differing = light
+            .chunks(4)
+            .zip(dark.chunks(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        let total = light.len() / 4;
+        assert!(
+            differing > total / 4,
+            "{scene_name}: light and dark renders barely differ ({differing}/{total} pixels)"
+        );
+    }
+}
+
+#[test]
+fn every_gui_locale_renders_the_control_window() {
+    let dir = snapshot_dir();
+    for language in [
+        UiLanguage::English,
+        UiLanguage::Korean,
+        UiLanguage::Japanese,
+        UiLanguage::SimplifiedChinese,
+        UiLanguage::Russian,
+    ] {
+        // Apply the locale through the boundary, as the settings intent would.
+        let session_store = SettingsStore::load(&std::env::temp_dir().join(format!(
+            "hex-vrc-gui-locale-{}-{}",
+            language.code(),
+            std::process::id()
+        )));
+        let mut session = UiSession::new(session_store);
+        session.apply(UiIntent::SetUiLanguage(language));
+        session.apply(UiIntent::SetSourceLanguage {
+            source: hex_vrc::domain::AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        session.apply(UiIntent::SetSourceLanguage {
+            source: hex_vrc::domain::AudioSource::Peer,
+            language: Some("ko".to_owned()),
+        });
+        let state = GuiState::new(session);
+        let Some((width, height, pixels)) = render(state, true) else {
+            eprintln!("no usable GPU adapter; skipping locale snapshot rendering");
+            return;
+        };
+        rune::render::write_png(
+            &dir.join(format!("control-{}-dark.png", language.code())),
+            width,
+            height,
+            &pixels,
+        )
+        .unwrap();
+    }
+}
+
+// ---- Accessibility -------------------------------------------------------
+
+#[test]
+fn every_control_has_an_accessible_name() {
+    let rt = runtime(scene("control"));
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    for node in &all {
+        let role = node["role"].as_str().unwrap_or("");
+        let interactive = matches!(
+            role,
+            "button" | "switch" | "tab" | "combo-box" | "list-box-option"
+        ) || node["actions"].as_array().is_some_and(|actions| {
+            actions
+                .iter()
+                .any(|action| action.as_str() == Some("focus"))
+        });
+        if interactive {
+            let name = node["name"].as_str().unwrap_or("");
+            assert!(
+                !name.trim().is_empty(),
+                "an interactive {role} has no accessible name: {node}"
+            );
+        }
+    }
+
+    // The tabs report which view shows.
+    let control_tab = node_by_key(&all, "tab-control");
+    assert_eq!(control_tab["role"].as_str(), Some("tab"));
+    assert_eq!(control_tab["name"].as_str(), Some("Control"));
+    assert!(has_state(control_tab, "selected"));
+    let diagnostics_tab = node_by_key(&all, "tab-diagnostics");
+    assert!(has_state(diagnostics_tab, "unselected"));
+
+    // The pipeline action and state are named.
+    let start_stop = node_by_key(&all, "start-stop");
+    assert_eq!(start_stop["role"].as_str(), Some("button"));
+    assert_eq!(start_stop["name"].as_str(), Some("Start"));
+    let badge = node_by_key(&all, "state-badge");
+    assert_eq!(badge["name"].as_str(), Some("State: Stopped"));
+
+    // Switches say whether they are on.
+    for (key, checked) in [
+        ("self-channel-enabled", true),
+        ("peer-channel-enabled", true),
+        ("translation-enabled", false),
+        ("overlay-enabled", false),
+    ] {
+        let node = node_by_key(&all, key);
+        assert_eq!(node["role"].as_str(), Some("switch"), "{key}");
+        assert_eq!(has_state(node, "checked"), checked, "{key}");
+    }
+
+    // Language selects are named comboboxes showing their value.
+    for (key, value) in [
+        ("self-channel-source-language-trigger", "(en)"),
+        ("peer-channel-source-language-trigger", "(ko)"),
+        ("self-channel-target-language-trigger", "(en)"),
+        ("peer-channel-target-language-trigger", "(ko)"),
+    ] {
+        let node = node_by_key(&all, key);
+        assert_eq!(node["role"].as_str(), Some("combo-box"), "{key}");
+        assert!(
+            node["value"].as_str().unwrap_or("").contains(value),
+            "{key} shows {value}: {node}"
+        );
+    }
+
+    // The Diagnostics view names its probe action and state.
+    let rt = runtime(scene("diagnostics"));
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    let run_probe = node_by_key(&all, "run-probe");
+    assert_eq!(run_probe["role"].as_str(), Some("button"));
+    assert_eq!(run_probe["name"].as_str(), Some("Run probe"));
+    let probe_state = node_by_key(&all, "probe-state");
+    assert_eq!(probe_state["name"].as_str(), Some("Probe: Completed"));
+}
+
+#[test]
+fn the_window_speaks_all_five_gui_locales() {
+    for language in [
+        UiLanguage::English,
+        UiLanguage::Korean,
+        UiLanguage::Japanese,
+        UiLanguage::SimplifiedChinese,
+        UiLanguage::Russian,
+    ] {
+        let mut rt = runtime(GuiState::bare());
+        rt.update(|state, _| state.emit(UiIntent::SetUiLanguage(language)));
+        rt.frame(FRAME);
+        let strings = i18n::strings(language);
+        let tree = rt.accessibility_json();
+        let all = nodes(&tree);
+        assert_eq!(
+            node_by_key(&all, "tab-control")["name"].as_str(),
+            Some(strings.tab_control),
+            "{language:?} control tab"
+        );
+        assert_eq!(
+            node_by_key(&all, "tab-diagnostics")["name"].as_str(),
+            Some(strings.tab_diagnostics),
+            "{language:?} diagnostics tab"
+        );
+        assert_eq!(
+            node_by_key(&all, "start-stop")["name"].as_str(),
+            Some(strings.start),
+            "{language:?} start button"
+        );
+    }
+}
+
+// ---- Scripted intents ----------------------------------------------------
+
+#[test]
+fn views_only_queue_intents_and_poll_applies_them() {
+    // Without the app poll, a press can only queue an intent: the snapshot
+    // must not move. This is the structural proof that views hold no rules.
+    let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
+    let mut rt = Runtime::with_text(scene("control"), ui::view, SIZE, Env::new(true, 1.0), text);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(rt.state.snapshot().pipeline, PipelineState::Stopped);
+
+    let (x, y) = rt.find("start-stop").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.pending_intents(), 1, "the press queued one intent");
+    assert_eq!(
+        rt.state.snapshot().pipeline,
+        PipelineState::Stopped,
+        "the view did not apply it"
+    );
+
+    // Wiring the app poll lets the boundary apply the queued intent.
+    rt.poll = Some(ui::poll);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.pending_intents(), 0);
+    assert_eq!(rt.state.snapshot().pipeline, PipelineState::Running);
+    // The button now offers Stop, from the published snapshot.
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    assert_eq!(
+        node_by_key(&all, "start-stop")["name"].as_str(),
+        Some("Stop")
+    );
+}
+
+#[test]
+fn switches_and_selects_emit_typed_intents() {
+    let mut rt = runtime(scene("control"));
+
+    click(&mut rt, "translation-enabled");
+    assert!(rt.state.snapshot().translation.enabled);
+    click(&mut rt, "overlay-enabled");
+    assert!(rt.state.snapshot().overlay_enabled);
+
+    // Channel toggles are locked while running: stop first.
+    click(&mut rt, "start-stop");
+    assert_eq!(rt.state.snapshot().pipeline, PipelineState::Running);
+    click(&mut rt, "peer-channel-enabled");
+    let outcome = rt.state.snapshot().last_outcome.clone().unwrap();
+    assert!(matches!(outcome, IntentOutcome::Rejected { .. }));
+    assert!(
+        rt.state.snapshot().peer_channel.enabled,
+        "the rejection changed nothing"
+    );
+    click(&mut rt, "start-stop");
+    assert_eq!(rt.state.snapshot().pipeline, PipelineState::Stopped);
+
+    // Open the self source-language select and choose Arabic, the first
+    // registry entry, which is inside the listbox's visible scroll window.
+    click(&mut rt, "self-channel-source-language-trigger");
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    let arabic = all
+        .iter()
+        .copied()
+        .find(|node| {
+            node["role"].as_str() == Some("list-box-option")
+                && node["name"]
+                    .as_str()
+                    .is_some_and(|name| name.contains("Arabic (ar)"))
+        })
+        .expect("the open select lists Arabic");
+    let bounds = arabic["bounds"].as_array().expect("the option has bounds");
+    let (x, y) = (
+        bounds[0].as_f64().unwrap() as f32 + bounds[2].as_f64().unwrap() as f32 / 2.0,
+        bounds[1].as_f64().unwrap() as f32 + bounds[3].as_f64().unwrap() as f32 / 2.0,
+    );
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.snapshot().self_channel.source_language.as_deref(),
+        Some("ar")
+    );
+    assert_eq!(
+        rt.state.open_menu(),
+        None,
+        "the select closed after choosing"
+    );
+}
+
+#[test]
+fn a_rejected_start_explains_itself_in_the_window() {
+    let mut rt = runtime(GuiState::bare());
+    // No source language is selected, so Start must be rejected.
+    click(&mut rt, "start-stop");
+    let snapshot = rt.state.snapshot();
+    assert_eq!(snapshot.pipeline, PipelineState::Stopped);
+    let Some(outcome) = &snapshot.last_outcome else {
+        panic!("the rejection was published");
+    };
+    assert!(matches!(outcome, IntentOutcome::Rejected { .. }));
+    assert!(outcome.reason().unwrap().contains("source language"));
+    // The reason is drawn, not just stored.
+    assert!(rt.find("outcome").is_some());
+}
+
+#[test]
+fn the_probe_runs_through_the_injected_executor() {
+    let executor = Arc::new(|kind: ProbeKind| {
+        Ok(ProbeReport {
+            summary: format!("{kind:?} probe finished"),
+            report_path: Some("logs/probe-report.json".to_owned()),
+        })
+    });
+    let mut state = GuiState::bare().with_probe_executor(executor);
+    state.set_waker(Arc::new(|| {}));
+    let mut rt = runtime(state);
+    click(&mut rt, "tab-diagnostics");
+    click(&mut rt, "run-probe");
+    // The worker is a real thread; pump frames until its result lands.
+    let mut completed = false;
+    for _ in 0..120 {
+        rt.frame(FRAME);
+        if matches!(rt.state.snapshot().probe, ProbeState::Completed { .. }) {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "the probe completed through the executor");
+    let ProbeState::Completed {
+        summary,
+        report_path,
+        ..
+    } = &rt.state.snapshot().probe
+    else {
+        unreachable!()
+    };
+    assert_eq!(summary, "System probe finished");
+    assert_eq!(report_path.as_deref(), Some("logs/probe-report.json"));
+    // The result is on screen.
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    assert_eq!(
+        node_by_key(&all, "probe-state")["name"].as_str(),
+        Some("Probe: Completed")
+    );
+}
+
+#[test]
+fn cli_commands_drive_the_same_boundary_as_the_window() {
+    // Parse a CLI command, feed it through the GUI's emit path, and compare
+    // with applying the parsed intent straight to a session: one rule set.
+    let intent = hex_vrc::application::parse_command(&["source-language", "self", "ko"]).unwrap();
+    assert_eq!(
+        intent,
+        UiIntent::SetSourceLanguage {
+            source: hex_vrc::domain::AudioSource::SelfSource,
+            language: Some("ko".to_owned()),
+        }
+    );
+
+    let mut rt = runtime(GuiState::bare());
+    rt.update(|state, _| state.emit(intent.clone()));
+    rt.frame(FRAME);
+
+    let store = SettingsStore::load(
+        &std::env::temp_dir().join(format!("hex-vrc-gui-cli-share-{}", std::process::id())),
+    );
+    let mut session = UiSession::new(store);
+    // Match the fixture's pinned English so only the command under test can
+    // differ between the two paths.
+    session.apply(UiIntent::SetUiLanguage(UiLanguage::English));
+    session.apply(intent);
+    assert_eq!(rt.state.snapshot(), &session.snapshot());
+}

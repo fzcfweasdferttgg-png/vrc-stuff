@@ -17,6 +17,10 @@ dynamic-backends = ["transcribe-cpp/dynamic-backends"]
 # the normal build neither builds the probe binary nor links the native
 # helper crate.
 probe = ["dep:hex-vrc-peer-capture"]
+# Optional Rune GUI (`hex-vrc-gui`). Off by default so headless CLI builds and
+# core tests never compile the windowing/GPU stack. The GUI renders immutable
+# application snapshots and emits typed intents; see `docs/gui.md`.
+gui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode"]
 
 [dependencies]
 cpal = "0.18"
@@ -28,6 +32,14 @@ jiff = "1.1"
 log = "0.4"
 rosc = { version = "0.11", default-features = false }
 rubato = "5.0.1"
+# Pinned Rune stack from Hex 3.6.1 (`docs/gui.md`): the pre-release native GPU
+# UI, its generic components, and the OpenCode theme, all at the same revision
+# as Hex's coordinated `[patch.crates-io]` set below. `tooling` keeps the
+# headless `--snap`/`--tree`/`--script` verification flags in release builds;
+# debug builds always have them.
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260", features = ["tooling"], optional = true }
+rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260", optional = true }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
@@ -43,10 +55,38 @@ socket2 = { version = "0.6", features = ["all"] }
 [target.'cfg(windows)'.dependencies]
 windows-version = "0.101"
 
+# The crates Rune patches in its own workspace (Rune's README, "Depending on
+# Rune"): a dependency's `[patch]` never reaches the workspace that depends on
+# it, and without these the GUI would build against stock winit, sctk-adwaita,
+# parley_engine, wgpu-hal, naga, and AccessKit backends. This is the complete
+# compatible set from Hex 3.6.1 at the pinned revision; the Linux/macOS-only
+# entries are unused on Windows and only keep the set identical to Hex's.
+# Bump the rev together with the rune pins above.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune.git", rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260" }
+parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260" }
+naga = { git = "https://github.com/anomalyco/rune.git", rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune.git", rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune.git", rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260" }
+
 [[bin]]
 name = "hex-vrc-probe"
 path = "src/bin/hex-vrc-probe.rs"
 required-features = ["probe"]
+
+[[bin]]
+name = "hex-vrc-gui"
+path = "src/bin/hex-vrc-gui.rs"
+required-features = ["gui"]
+
+[[test]]
+name = "gui_shell"
+path = "tests/gui_shell.rs"
+required-features = ["gui"]
 
 [lints.rust]
 unsafe_code = "forbid"

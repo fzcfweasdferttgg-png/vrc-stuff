@@ -1,0 +1,1106 @@
+//! Application command boundary shared by every frontend.
+//!
+//! The Rune GUI, the CLI, and the future local API all drive the application
+//! through the same two types: an immutable [`UiSnapshot`] out and a typed
+//! [`UiIntent`] in. [`UiSession`] is the only place intent validation,
+//! settings transactions, and pipeline state rules live, so a rule can never
+//! drift between frontends. Frontends render the snapshot and emit intents;
+//! they never mutate settings, own workers, or decide routing.
+//!
+//! The session deliberately owns no capture, model, provider, or overlay
+//! lifecycle. Start/Stop and probe execution are validated state transitions
+//! here; the composition root observes the published state and runs the real
+//! adapters, then publishes their results back through the `publish_*`
+//! methods. That keeps the boundary testable with no GUI, microphone, model,
+//! network, SteamVR, or Windows API.
+
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::AudioSource;
+use crate::locale::UiLanguage;
+use crate::settings::{Settings, SettingsStore};
+
+/// Newest transcript entries kept for the Control view; older ones drop off.
+pub const MAX_TRANSCRIPTS: usize = 50;
+/// Newest errors kept for the Control view.
+pub const MAX_ERRORS: usize = 20;
+/// Newest diagnostic log lines kept for the Diagnostics view.
+pub const MAX_LOG_LINES: usize = 100;
+
+/// One selectable language in the adjustable registry.
+///
+/// The registry is data, not a frozen hardcoded list: the initial set reuses
+/// PuriPuly Heart's union of its STT and translation language metadata, and
+/// later model capability metadata extends it without touching intent rules.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LanguageInfo {
+    /// ISO 639-1 code, plus `zh-CN`/`zh-TW` for the Chinese variants.
+    pub code: &'static str,
+    /// English display name, as in PuriPuly Heart's registry.
+    pub name: &'static str,
+}
+
+/// The initial adjustable language registry (PuriPuly Heart's union set).
+pub const SUPPORTED_LANGUAGES: &[LanguageInfo] = &[
+    LanguageInfo {
+        code: "ar",
+        name: "Arabic",
+    },
+    LanguageInfo {
+        code: "bg",
+        name: "Bulgarian",
+    },
+    LanguageInfo {
+        code: "ca",
+        name: "Catalan",
+    },
+    LanguageInfo {
+        code: "cs",
+        name: "Czech",
+    },
+    LanguageInfo {
+        code: "da",
+        name: "Danish",
+    },
+    LanguageInfo {
+        code: "de",
+        name: "German",
+    },
+    LanguageInfo {
+        code: "el",
+        name: "Greek",
+    },
+    LanguageInfo {
+        code: "en",
+        name: "English",
+    },
+    LanguageInfo {
+        code: "es",
+        name: "Spanish",
+    },
+    LanguageInfo {
+        code: "et",
+        name: "Estonian",
+    },
+    LanguageInfo {
+        code: "fi",
+        name: "Finnish",
+    },
+    LanguageInfo {
+        code: "fr",
+        name: "French",
+    },
+    LanguageInfo {
+        code: "hi",
+        name: "Hindi",
+    },
+    LanguageInfo {
+        code: "hu",
+        name: "Hungarian",
+    },
+    LanguageInfo {
+        code: "id",
+        name: "Indonesian",
+    },
+    LanguageInfo {
+        code: "it",
+        name: "Italian",
+    },
+    LanguageInfo {
+        code: "ja",
+        name: "Japanese",
+    },
+    LanguageInfo {
+        code: "ko",
+        name: "Korean",
+    },
+    LanguageInfo {
+        code: "lt",
+        name: "Lithuanian",
+    },
+    LanguageInfo {
+        code: "lv",
+        name: "Latvian",
+    },
+    LanguageInfo {
+        code: "ms",
+        name: "Malay",
+    },
+    LanguageInfo {
+        code: "nl",
+        name: "Dutch",
+    },
+    LanguageInfo {
+        code: "no",
+        name: "Norwegian",
+    },
+    LanguageInfo {
+        code: "pl",
+        name: "Polish",
+    },
+    LanguageInfo {
+        code: "pt",
+        name: "Portuguese",
+    },
+    LanguageInfo {
+        code: "ro",
+        name: "Romanian",
+    },
+    LanguageInfo {
+        code: "ru",
+        name: "Russian",
+    },
+    LanguageInfo {
+        code: "sk",
+        name: "Slovak",
+    },
+    LanguageInfo {
+        code: "sv",
+        name: "Swedish",
+    },
+    LanguageInfo {
+        code: "th",
+        name: "Thai",
+    },
+    LanguageInfo {
+        code: "tr",
+        name: "Turkish",
+    },
+    LanguageInfo {
+        code: "uk",
+        name: "Ukrainian",
+    },
+    LanguageInfo {
+        code: "vi",
+        name: "Vietnamese",
+    },
+    LanguageInfo {
+        code: "zh-CN",
+        name: "Chinese (Simplified)",
+    },
+    LanguageInfo {
+        code: "zh-TW",
+        name: "Chinese (Traditional)",
+    },
+];
+
+/// Normalize a user- or settings-supplied code the way PuriPuly Heart does:
+/// trim, unify separators, and canonicalize the Chinese variants.
+pub fn normalize_language_code(code: &str) -> String {
+    let normalized = code.trim().replace('_', "-");
+    match normalized.to_ascii_lowercase().as_str() {
+        "zh-cn" => "zh-CN".to_owned(),
+        "zh-tw" => "zh-TW".to_owned(),
+        _ => normalized,
+    }
+}
+
+/// The registry entry for `code`, if it is selectable.
+pub fn language_info(code: &str) -> Option<&'static LanguageInfo> {
+    let normalized = normalize_language_code(code);
+    SUPPORTED_LANGUAGES
+        .iter()
+        .find(|info| info.code == normalized)
+}
+
+/// Whether `code` selects a registry language.
+pub fn is_supported_language(code: &str) -> bool {
+    language_info(code).is_some()
+}
+
+/// Whether the pipeline is admitting work.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PipelineState {
+    #[default]
+    Stopped,
+    Running,
+}
+
+/// One speech channel as the Control view renders it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChannelSnapshot {
+    pub enabled: bool,
+    /// Manually selected source language; `None` until one is chosen.
+    pub source_language: Option<String>,
+    /// Selected ASR model id, when one is configured.
+    pub model: Option<String>,
+}
+
+/// Translation stage as the Control view renders it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TranslationSnapshot {
+    pub enabled: bool,
+    pub self_target: String,
+    pub peer_target: String,
+}
+
+/// One completed transcript line in the Control view.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptEntry {
+    pub source: AudioSource,
+    pub text: String,
+    /// Translated text, when translation produced one.
+    pub translation: Option<String>,
+    /// Target language of `translation`.
+    pub target_language: Option<String>,
+    /// Translation failure shown in place of a translation; the untranslated
+    /// text is never silently routed onward.
+    pub error: Option<String>,
+}
+
+/// One error line in the Control view.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UiError {
+    pub message: String,
+}
+
+/// Which diagnostics probe to run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProbeKind {
+    /// Lightweight local diagnostics; no models or VRChat required.
+    System,
+    /// Explicit full peer capture smoke.
+    Capture,
+}
+
+/// Probe execution state in the Diagnostics view.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProbeState {
+    #[default]
+    Idle,
+    /// Validated and waiting for the composition root to execute it.
+    Running {
+        kind: ProbeKind,
+    },
+    Completed {
+        kind: ProbeKind,
+        /// One-line human summary of the structured report.
+        summary: String,
+        /// Portable path of the machine-readable JSON report, when written.
+        report_path: Option<String>,
+    },
+    Failed {
+        kind: ProbeKind,
+        message: String,
+    },
+}
+
+/// Severity of one diagnostic log line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+/// One diagnostic log line in the Diagnostics view. Never a transcript,
+/// credential, or payload; the same privacy rules as file logging apply.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub level: LogLevel,
+    pub message: String,
+}
+
+/// The typed result of applying one [`UiIntent`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IntentOutcome {
+    /// The intent was applied and the settings transaction persisted.
+    Saved { intent: UiIntent },
+    /// The intent was applied; nothing needed persistence.
+    Applied { intent: UiIntent },
+    /// The intent was applied but persisting failed, so the settings were
+    /// rolled back to their previous complete state.
+    Reverted { intent: UiIntent, reason: String },
+    /// The intent failed validation; nothing changed.
+    Rejected { intent: UiIntent, reason: String },
+}
+
+impl IntentOutcome {
+    /// Whether the intent changed application state.
+    pub fn is_applied(&self) -> bool {
+        matches!(self, Self::Saved { .. } | Self::Applied { .. })
+    }
+
+    /// The rejection or rollback reason, when there is one.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Reverted { reason, .. } | Self::Rejected { reason, .. } => Some(reason),
+            Self::Saved { .. } | Self::Applied { .. } => None,
+        }
+    }
+}
+
+/// Everything a frontend may render. Immutable once published: a frontend
+/// clones it and never reaches behind it into settings, workers, or adapters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiSnapshot {
+    /// Monotonic publication counter; a frontend can detect stale frames.
+    pub revision: u64,
+    pub pipeline: PipelineState,
+    pub self_channel: ChannelSnapshot,
+    pub peer_channel: ChannelSnapshot,
+    pub translation: TranslationSnapshot,
+    pub overlay_enabled: bool,
+    pub ui_language: UiLanguage,
+    pub transcripts: Vec<TranscriptEntry>,
+    pub errors: Vec<UiError>,
+    pub probe: ProbeState,
+    pub logs: Vec<LogEntry>,
+    /// Settings-load warning (repaired fields, read-only fallback), if any.
+    pub settings_warning: Option<String>,
+    /// Typed result of the most recently applied intent.
+    pub last_outcome: Option<IntentOutcome>,
+}
+
+/// One typed command from any frontend.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiIntent {
+    SetSelfEnabled(bool),
+    SetPeerEnabled(bool),
+    /// Set or clear (`None`) a channel's manually selected source language.
+    SetSourceLanguage {
+        source: AudioSource,
+        language: Option<String>,
+    },
+    SetTargetLanguage {
+        source: AudioSource,
+        language: String,
+    },
+    SetTranslationEnabled(bool),
+    SetOverlayEnabled(bool),
+    SetUiLanguage(UiLanguage),
+    Start,
+    Stop,
+    RunProbe {
+        kind: ProbeKind,
+    },
+    ClearTranscripts,
+}
+
+/// The application command processor: the single owner of intent validation,
+/// settings transactions, and pipeline/probe state rules.
+pub struct UiSession {
+    store: SettingsStore,
+    settings: Settings,
+    self_enabled: bool,
+    peer_enabled: bool,
+    pipeline: PipelineState,
+    transcripts: VecDeque<TranscriptEntry>,
+    errors: VecDeque<UiError>,
+    probe: ProbeState,
+    logs: VecDeque<LogEntry>,
+    revision: u64,
+    last_outcome: Option<IntentOutcome>,
+}
+
+impl UiSession {
+    /// Open a session over an injected settings store. The store is built by
+    /// the composition root (real portable paths in the app, a temporary
+    /// directory in tests); the session never discovers paths itself.
+    pub fn new(store: SettingsStore) -> Self {
+        let settings = store.settings().clone();
+        Self {
+            store,
+            settings,
+            self_enabled: true,
+            peer_enabled: true,
+            pipeline: PipelineState::Stopped,
+            transcripts: VecDeque::new(),
+            errors: VecDeque::new(),
+            probe: ProbeState::Idle,
+            logs: VecDeque::new(),
+            revision: 0,
+            last_outcome: None,
+        }
+    }
+
+    /// Publish the current immutable snapshot.
+    pub fn snapshot(&self) -> UiSnapshot {
+        UiSnapshot {
+            revision: self.revision,
+            pipeline: self.pipeline,
+            self_channel: channel_snapshot(
+                &self.settings.transcription.self_channel,
+                self.self_enabled,
+            ),
+            peer_channel: channel_snapshot(
+                &self.settings.transcription.peer_channel,
+                self.peer_enabled,
+            ),
+            translation: TranslationSnapshot {
+                enabled: self.settings.translation.enabled,
+                self_target: self.settings.translation.self_target_language.clone(),
+                peer_target: self.settings.translation.peer_target_language.clone(),
+            },
+            overlay_enabled: self.settings.overlay.enabled,
+            ui_language: self.settings.ui.language,
+            transcripts: self.transcripts.iter().cloned().collect(),
+            errors: self.errors.iter().cloned().collect(),
+            probe: self.probe.clone(),
+            logs: self.logs.iter().cloned().collect(),
+            settings_warning: self.store.warning().map(str::to_owned),
+            last_outcome: self.last_outcome.clone(),
+        }
+    }
+
+    /// The settings this session would persist; read-only for frontends.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Validate one intent, perform its transaction, and record the typed
+    /// result. This is the only mutation entry point for frontends.
+    pub fn apply(&mut self, intent: UiIntent) -> IntentOutcome {
+        let outcome = match &intent {
+            UiIntent::SetSelfEnabled(enabled) => self.set_channel_enabled(true, *enabled, &intent),
+            UiIntent::SetPeerEnabled(enabled) => self.set_channel_enabled(false, *enabled, &intent),
+            UiIntent::SetSourceLanguage { source, language } => {
+                self.set_source_language(*source, language.clone(), &intent)
+            }
+            UiIntent::SetTargetLanguage { source, language } => {
+                self.set_target_language(*source, language, &intent)
+            }
+            UiIntent::SetTranslationEnabled(enabled) => {
+                self.settings.translation.enabled = *enabled;
+                self.persist(intent.clone())
+            }
+            UiIntent::SetOverlayEnabled(enabled) => {
+                self.settings.overlay.enabled = *enabled;
+                self.persist(intent.clone())
+            }
+            UiIntent::SetUiLanguage(language) => {
+                self.settings.ui.language = *language;
+                self.persist(intent.clone())
+            }
+            UiIntent::Start => self.start(&intent),
+            UiIntent::Stop => self.stop(&intent),
+            UiIntent::RunProbe { kind } => self.run_probe(*kind, &intent),
+            UiIntent::ClearTranscripts => {
+                self.transcripts.clear();
+                IntentOutcome::Applied {
+                    intent: intent.clone(),
+                }
+            }
+        };
+        if outcome.is_applied() {
+            self.revision += 1;
+        }
+        self.last_outcome = Some(outcome.clone());
+        outcome
+    }
+
+    fn set_channel_enabled(
+        &mut self,
+        is_self: bool,
+        enabled: bool,
+        intent: &UiIntent,
+    ) -> IntentOutcome {
+        if self.pipeline == PipelineState::Running {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "stop the pipeline before changing channels".to_owned(),
+            };
+        }
+        if is_self {
+            self.self_enabled = enabled;
+        } else {
+            self.peer_enabled = enabled;
+        }
+        IntentOutcome::Applied {
+            intent: intent.clone(),
+        }
+    }
+
+    fn set_source_language(
+        &mut self,
+        source: AudioSource,
+        language: Option<String>,
+        intent: &UiIntent,
+    ) -> IntentOutcome {
+        if self.pipeline == PipelineState::Running {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "stop the pipeline before changing source languages".to_owned(),
+            };
+        }
+        let normalized = match language {
+            Some(code) => match language_info(&code) {
+                Some(info) => Some(info.code.to_owned()),
+                None => {
+                    return IntentOutcome::Rejected {
+                        intent: intent.clone(),
+                        reason: format!("unsupported source language: {code}"),
+                    };
+                }
+            },
+            None => None,
+        };
+        let channel = match source {
+            AudioSource::SelfSource => &mut self.settings.transcription.self_channel,
+            AudioSource::Peer => &mut self.settings.transcription.peer_channel,
+        };
+        channel.language = normalized;
+        self.persist(intent.clone())
+    }
+
+    fn set_target_language(
+        &mut self,
+        source: AudioSource,
+        language: &str,
+        intent: &UiIntent,
+    ) -> IntentOutcome {
+        let Some(info) = language_info(language) else {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: format!("unsupported target language: {language}"),
+            };
+        };
+        match source {
+            AudioSource::SelfSource => {
+                self.settings.translation.self_target_language = info.code.to_owned();
+            }
+            AudioSource::Peer => {
+                self.settings.translation.peer_target_language = info.code.to_owned();
+            }
+        }
+        self.persist(intent.clone())
+    }
+
+    fn start(&mut self, intent: &UiIntent) -> IntentOutcome {
+        if self.pipeline == PipelineState::Running {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "the pipeline is already running".to_owned(),
+            };
+        }
+        if !self.self_enabled && !self.peer_enabled {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "enable the self or peer channel before starting".to_owned(),
+            };
+        }
+        for (enabled, channel, name) in [
+            (
+                self.self_enabled,
+                &self.settings.transcription.self_channel,
+                "self",
+            ),
+            (
+                self.peer_enabled,
+                &self.settings.transcription.peer_channel,
+                "peer",
+            ),
+        ] {
+            if enabled && channel.language.is_none() {
+                return IntentOutcome::Rejected {
+                    intent: intent.clone(),
+                    reason: format!("select a {name} source language before starting"),
+                };
+            }
+        }
+        self.pipeline = PipelineState::Running;
+        IntentOutcome::Applied {
+            intent: intent.clone(),
+        }
+    }
+
+    fn stop(&mut self, intent: &UiIntent) -> IntentOutcome {
+        if self.pipeline == PipelineState::Stopped {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "the pipeline is not running".to_owned(),
+            };
+        }
+        self.pipeline = PipelineState::Stopped;
+        IntentOutcome::Applied {
+            intent: intent.clone(),
+        }
+    }
+
+    fn run_probe(&mut self, kind: ProbeKind, intent: &UiIntent) -> IntentOutcome {
+        if matches!(self.probe, ProbeState::Running { .. }) {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "a probe is already running".to_owned(),
+            };
+        }
+        self.probe = ProbeState::Running { kind };
+        IntentOutcome::Applied {
+            intent: intent.clone(),
+        }
+    }
+
+    /// Persist the working settings, rolling back on failure so a failed save
+    /// never leaves the session ahead of the file.
+    fn persist(&mut self, intent: UiIntent) -> IntentOutcome {
+        let previous = self.store.settings().clone();
+        self.store.replace(self.settings.clone());
+        match self.store.save() {
+            Ok(()) => IntentOutcome::Saved { intent },
+            Err(error) => {
+                self.settings = previous.clone();
+                self.store.replace(previous);
+                IntentOutcome::Reverted {
+                    intent,
+                    reason: format!("settings could not be saved: {error}"),
+                }
+            }
+        }
+    }
+
+    /// Publish one completed transcript from the pipeline. Bounded: the
+    /// oldest entry drops when the Control view is full.
+    pub fn publish_transcript(&mut self, entry: TranscriptEntry) {
+        push_bounded(&mut self.transcripts, entry, MAX_TRANSCRIPTS);
+        self.revision += 1;
+    }
+
+    /// Publish one error for the Control view. Bounded like transcripts.
+    pub fn publish_error(&mut self, message: impl Into<String>) {
+        push_bounded(
+            &mut self.errors,
+            UiError {
+                message: message.into(),
+            },
+            MAX_ERRORS,
+        );
+        self.revision += 1;
+    }
+
+    /// Publish one diagnostic log line for the Diagnostics view. Bounded.
+    pub fn publish_log(&mut self, level: LogLevel, message: impl Into<String>) {
+        push_bounded(
+            &mut self.logs,
+            LogEntry {
+                level,
+                message: message.into(),
+            },
+            MAX_LOG_LINES,
+        );
+        self.revision += 1;
+    }
+
+    /// Complete the running probe with the composition root's result. A
+    /// result that arrives with no probe running is ignored, so a late child
+    /// cannot resurrect stale state.
+    pub fn finish_probe(&mut self, result: Result<ProbeReport, String>) {
+        let ProbeState::Running { kind } = self.probe else {
+            return;
+        };
+        self.probe = match result {
+            Ok(report) => ProbeState::Completed {
+                kind,
+                summary: report.summary,
+                report_path: report.report_path,
+            },
+            Err(message) => ProbeState::Failed { kind, message },
+        };
+        self.revision += 1;
+    }
+}
+
+/// The composition root's answer to a executed probe.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProbeReport {
+    pub summary: String,
+    pub report_path: Option<String>,
+}
+
+fn channel_snapshot(
+    channel: &crate::settings::ChannelTranscriptionSettings,
+    enabled: bool,
+) -> ChannelSnapshot {
+    ChannelSnapshot {
+        enabled,
+        source_language: channel.language.clone(),
+        model: channel.model.clone(),
+    }
+}
+
+fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, max: usize) {
+    while queue.len() >= max {
+        queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
+/// Parse one CLI command into the same [`UiIntent`] the GUI emits, so the
+/// command line and the window share one rule set instead of duplicating it.
+///
+/// Grammar: `start`, `stop`, `self on|off`, `peer on|off`, `translation
+/// on|off`, `overlay on|off`, `source-language self|peer CODE|none`,
+/// `target-language self|peer CODE`, `ui-language CODE`, `probe
+/// system|capture`, `clear-transcripts`.
+pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
+    let on_off = |value: Option<&&str>| -> Result<bool, String> {
+        match value.map(|v| v.to_ascii_lowercase()) {
+            Some(v) if v == "on" => Ok(true),
+            Some(v) if v == "off" => Ok(false),
+            _ => Err("expected on or off".to_owned()),
+        }
+    };
+    let source = |value: Option<&&str>| -> Result<AudioSource, String> {
+        match value.map(|v| v.to_ascii_lowercase()) {
+            Some(v) if v == "self" => Ok(AudioSource::SelfSource),
+            Some(v) if v == "peer" => Ok(AudioSource::Peer),
+            _ => Err("expected self or peer".to_owned()),
+        }
+    };
+    match *arguments {
+        ["start"] => Ok(UiIntent::Start),
+        ["stop"] => Ok(UiIntent::Stop),
+        ["self", value] => Ok(UiIntent::SetSelfEnabled(on_off(Some(&value))?)),
+        ["peer", value] => Ok(UiIntent::SetPeerEnabled(on_off(Some(&value))?)),
+        ["translation", value] => Ok(UiIntent::SetTranslationEnabled(on_off(Some(&value))?)),
+        ["overlay", value] => Ok(UiIntent::SetOverlayEnabled(on_off(Some(&value))?)),
+        ["source-language", which, code] => {
+            let language = if code.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some((*code).to_owned())
+            };
+            Ok(UiIntent::SetSourceLanguage {
+                source: source(Some(&which))?,
+                language,
+            })
+        }
+        ["target-language", which, code] => Ok(UiIntent::SetTargetLanguage {
+            source: source(Some(&which))?,
+            language: (*code).to_owned(),
+        }),
+        ["ui-language", code] => match UiLanguage::from_locale(code) {
+            language @ (UiLanguage::English
+            | UiLanguage::Korean
+            | UiLanguage::Japanese
+            | UiLanguage::SimplifiedChinese
+            | UiLanguage::Russian) => Ok(UiIntent::SetUiLanguage(language)),
+        },
+        ["probe", kind] => {
+            let kind = match kind.to_ascii_lowercase().as_str() {
+                "system" => ProbeKind::System,
+                "capture" => ProbeKind::Capture,
+                _ => return Err("expected system or capture".to_owned()),
+            };
+            Ok(UiIntent::RunProbe { kind })
+        }
+        ["clear-transcripts"] => Ok(UiIntent::ClearTranscripts),
+        _ => Err(format!(
+            "unsupported command: {} (expected start, stop, self on|off, peer on|off, \
+             translation on|off, overlay on|off, source-language self|peer CODE|none, \
+             target-language self|peer CODE, ui-language CODE, probe system|capture, \
+             clear-transcripts)",
+            arguments.join(" ")
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::locale::UiLanguage;
+    use std::path::{Path, PathBuf};
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "hex-vrc-application-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn session(label: &str) -> (TestDirectory, UiSession) {
+        let directory = TestDirectory::new(label);
+        let store = SettingsStore::load(&directory.path().join("settings.json"));
+        (directory, UiSession::new(store))
+    }
+
+    #[test]
+    fn language_registry_is_the_puripuly_union_and_normalizes_chinese() {
+        assert_eq!(SUPPORTED_LANGUAGES.len(), 35);
+        assert_eq!(normalize_language_code(" zh_cn "), "zh-CN");
+        assert_eq!(normalize_language_code("ZH-tw"), "zh-TW");
+        assert!(is_supported_language("ko"));
+        assert!(is_supported_language("zh-CN"));
+        assert!(!is_supported_language("tlh"));
+        assert_eq!(language_info("ja").map(|info| info.name), Some("Japanese"));
+    }
+
+    #[test]
+    fn source_language_changes_persist_and_reload() {
+        let (directory, mut session) = session("source-language");
+        let outcome = session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::SelfSource,
+            language: Some("ko".to_owned()),
+        });
+        assert!(matches!(outcome, IntentOutcome::Saved { .. }));
+        let reloaded = SettingsStore::load(&directory.path().join("settings.json"));
+        assert_eq!(
+            reloaded
+                .settings()
+                .transcription
+                .self_channel
+                .language
+                .as_deref(),
+            Some("ko")
+        );
+    }
+
+    #[test]
+    fn unsupported_languages_are_rejected_without_touching_settings() {
+        let (_directory, mut session) = session("reject-language");
+        let before = session.snapshot();
+        let outcome = session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::Peer,
+            language: Some("tlh".to_owned()),
+        });
+        let IntentOutcome::Rejected { reason, .. } = outcome else {
+            panic!("expected rejection");
+        };
+        assert!(reason.contains("tlh"));
+        assert_eq!(session.snapshot().peer_channel, before.peer_channel);
+    }
+
+    #[test]
+    fn start_requires_an_enabled_channel_with_a_source_language() {
+        let (_directory, mut session) = session("start-rules");
+        let outcome = session.apply(UiIntent::Start);
+        let IntentOutcome::Rejected { reason, .. } = outcome else {
+            panic!("expected rejection");
+        };
+        assert!(reason.contains("self source language"));
+        assert_eq!(session.snapshot().pipeline, PipelineState::Stopped);
+
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        session.apply(UiIntent::SetPeerEnabled(false));
+        assert!(matches!(
+            session.apply(UiIntent::Start),
+            IntentOutcome::Applied { .. }
+        ));
+        assert_eq!(session.snapshot().pipeline, PipelineState::Running);
+    }
+
+    #[test]
+    fn start_and_stop_reject_impossible_transitions() {
+        let (_directory, mut session) = session("transitions");
+        assert!(matches!(
+            session.apply(UiIntent::Stop),
+            IntentOutcome::Rejected { .. }
+        ));
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        session.apply(UiIntent::SetPeerEnabled(false));
+        session.apply(UiIntent::Start);
+        assert!(matches!(
+            session.apply(UiIntent::Start),
+            IntentOutcome::Rejected { .. }
+        ));
+        assert!(matches!(
+            session.apply(UiIntent::Stop),
+            IntentOutcome::Applied { .. }
+        ));
+        assert_eq!(session.snapshot().pipeline, PipelineState::Stopped);
+    }
+
+    #[test]
+    fn channels_and_source_languages_are_locked_while_running() {
+        let (_directory, mut session) = session("locked-while-running");
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        session.apply(UiIntent::SetPeerEnabled(false));
+        session.apply(UiIntent::Start);
+        assert!(matches!(
+            session.apply(UiIntent::SetPeerEnabled(true)),
+            IntentOutcome::Rejected { .. }
+        ));
+        assert!(matches!(
+            session.apply(UiIntent::SetSourceLanguage {
+                source: AudioSource::SelfSource,
+                language: Some("ko".to_owned()),
+            }),
+            IntentOutcome::Rejected { .. }
+        ));
+        // Translation and overlay stay adjustable while running; they apply
+        // at the next segment rather than restarting the pipeline.
+        assert!(matches!(
+            session.apply(UiIntent::SetTranslationEnabled(true)),
+            IntentOutcome::Saved { .. }
+        ));
+        assert!(matches!(
+            session.apply(UiIntent::SetOverlayEnabled(true)),
+            IntentOutcome::Saved { .. }
+        ));
+    }
+
+    #[test]
+    fn transcripts_errors_and_logs_are_bounded() {
+        let (_directory, mut session) = session("bounded");
+        for index in 0..(MAX_TRANSCRIPTS + 10) {
+            session.publish_transcript(TranscriptEntry {
+                source: AudioSource::SelfSource,
+                text: format!("line {index}"),
+                translation: None,
+                target_language: None,
+                error: None,
+            });
+        }
+        for index in 0..(MAX_ERRORS + 5) {
+            session.publish_error(format!("error {index}"));
+        }
+        for index in 0..(MAX_LOG_LINES + 5) {
+            session.publish_log(LogLevel::Info, format!("log {index}"));
+        }
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.transcripts.len(), MAX_TRANSCRIPTS);
+        assert_eq!(snapshot.transcripts[0].text, "line 10");
+        assert_eq!(snapshot.errors.len(), MAX_ERRORS);
+        assert_eq!(snapshot.logs.len(), MAX_LOG_LINES);
+    }
+
+    #[test]
+    fn a_probe_runs_once_and_finishes_through_the_published_result() {
+        let (_directory, mut session) = session("probe");
+        assert!(matches!(
+            session.apply(UiIntent::RunProbe {
+                kind: ProbeKind::System
+            }),
+            IntentOutcome::Applied { .. }
+        ));
+        assert!(matches!(
+            session.apply(UiIntent::RunProbe {
+                kind: ProbeKind::Capture
+            }),
+            IntentOutcome::Rejected { .. }
+        ));
+        session.finish_probe(Ok(ProbeReport {
+            summary: "system probe ok".to_owned(),
+            report_path: Some("logs/probe.json".to_owned()),
+        }));
+        let ProbeState::Completed { summary, .. } = session.snapshot().probe else {
+            panic!("expected a completed probe");
+        };
+        assert_eq!(summary, "system probe ok");
+        // A late duplicate result cannot resurrect stale state.
+        session.finish_probe(Err("late".to_owned()));
+        assert!(matches!(
+            session.snapshot().probe,
+            ProbeState::Completed { .. }
+        ));
+    }
+
+    #[test]
+    fn cli_commands_and_gui_intents_share_one_rule_set() {
+        // Every CLI command parses to the intent the GUI emits for the same
+        // action, and applying either produces the same outcome and snapshot.
+        let cases: &[(&[&str], UiIntent)] = &[
+            (&["start"], UiIntent::Start),
+            (&["stop"], UiIntent::Stop),
+            (&["self", "off"], UiIntent::SetSelfEnabled(false)),
+            (&["peer", "on"], UiIntent::SetPeerEnabled(true)),
+            (
+                &["translation", "on"],
+                UiIntent::SetTranslationEnabled(true),
+            ),
+            (&["overlay", "off"], UiIntent::SetOverlayEnabled(false)),
+            (
+                &["source-language", "self", "ko"],
+                UiIntent::SetSourceLanguage {
+                    source: AudioSource::SelfSource,
+                    language: Some("ko".to_owned()),
+                },
+            ),
+            (
+                &["source-language", "peer", "none"],
+                UiIntent::SetSourceLanguage {
+                    source: AudioSource::Peer,
+                    language: None,
+                },
+            ),
+            (
+                &["target-language", "peer", "ja"],
+                UiIntent::SetTargetLanguage {
+                    source: AudioSource::Peer,
+                    language: "ja".to_owned(),
+                },
+            ),
+            (
+                &["ui-language", "ru"],
+                UiIntent::SetUiLanguage(UiLanguage::Russian),
+            ),
+            (
+                &["probe", "system"],
+                UiIntent::RunProbe {
+                    kind: ProbeKind::System,
+                },
+            ),
+            (&["clear-transcripts"], UiIntent::ClearTranscripts),
+        ];
+        for (arguments, expected) in cases {
+            let parsed = parse_command(arguments).unwrap();
+            assert_eq!(&parsed, expected, "CLI parse of {arguments:?}");
+
+            let (_directory_a, mut from_cli) = session("shared-cli");
+            let (_directory_b, mut from_gui) = session("shared-gui");
+            let cli_outcome = from_cli.apply(parsed);
+            let gui_outcome = from_gui.apply(expected.clone());
+            assert_eq!(cli_outcome, gui_outcome, "outcome for {arguments:?}");
+            assert_eq!(
+                from_cli.snapshot(),
+                from_gui.snapshot(),
+                "snapshot for {arguments:?}"
+            );
+        }
+        assert!(parse_command(&["teleport"]).is_err());
+        assert!(parse_command(&["self", "maybe"]).is_err());
+    }
+
+    #[test]
+    fn a_failed_save_reverts_the_settings_transaction() {
+        let directory = TestDirectory::new("revert");
+        let path = directory.path().join("settings.json");
+        // An unreadable settings file makes the store refuse to overwrite it.
+        std::fs::write(&path, b"not json").unwrap();
+        let store = SettingsStore::load(&path);
+        let mut session = UiSession::new(store);
+        let outcome = session.apply(UiIntent::SetOverlayEnabled(true));
+        let IntentOutcome::Reverted { reason, .. } = outcome else {
+            panic!("expected a revert");
+        };
+        assert!(reason.contains("could not be saved"));
+        assert!(!session.snapshot().overlay_enabled);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+    }
+}
