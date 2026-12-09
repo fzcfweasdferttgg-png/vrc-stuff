@@ -42,11 +42,14 @@ use sha2::{Digest, Sha256};
 
 use crate::artifact::verify_file;
 use crate::durable;
+use crate::locale::UiLanguage;
 use crate::logging::Logging;
 use crate::model_catalog::{
     ModelDefinition, ModelId, PreparationAction, SILERO_VAD_62, WHISPER_LARGE_V3_TURBO, prepare,
 };
 use crate::model_download::ModelProvider;
+use crate::overlay::{OverlaySink, OverlaySinkConfig, OverlaySinkError};
+use crate::overlay_process::{OverlayChildFactory, RealOverlayChildFactory};
 use crate::paths::AppPaths;
 use crate::peer_capture::{
     PeerCaptureAdapter, PeerCaptureHelperFactory, PeerCaptureStarted, PeerRunEnd,
@@ -245,6 +248,9 @@ pub struct CaptureOptions {
     pub offline: bool,
     /// Custom ASR GGUF path; skips ASR catalog preparation.
     pub model: Option<PathBuf>,
+    /// Start the packaged OpenVR overlay child and show the captured peer
+    /// transcripts; off by default and never spawned without the flag.
+    pub overlay: bool,
 }
 
 /// What one probe invocation dispatches to.
@@ -304,6 +310,7 @@ fn parse_capture(args: &[String]) -> Result<ProbeCommand, String> {
         backend: BackendSelection::Cpu,
         offline: false,
         model: None,
+        overlay: false,
     };
     let mut backend = "cpu";
     let mut device = None;
@@ -336,6 +343,10 @@ fn parse_capture(args: &[String]) -> Result<ProbeCommand, String> {
             }
             "--offline" => {
                 options.offline = true;
+                index += 1;
+            }
+            "--overlay" => {
+                options.overlay = true;
                 index += 1;
             }
             value => return Err(format!("unknown option for capture: {value}")),
@@ -996,16 +1007,24 @@ fn model_id_str(id: ModelId) -> &'static str {
 /// download unless `--offline`; a `--model` path skips ASR preparation),
 /// then the bounded peer capture smoke. A preparation failure skips capture
 /// rather than capturing audio that cannot be transcribed.
+///
+/// `--overlay` is the explicit opt-in that starts the packaged OpenVR overlay
+/// child from the portable `overlay/` directory after capture, publishes each
+/// final peer transcript, and stops the child before the report is written.
+/// Overlay failures are a sanitized stage error beside the capture metrics,
+/// never a crash and never a lost report.
 fn run_capture_command(paths: &AppPaths, options: &CaptureOptions, builder: &mut ReportBuilder) {
     let (models_stage, vad_path, asr_path) = prepare_models(paths, options);
     let models_ok = models_stage.status == StageStatus::Ok;
     builder.push(models_stage);
     let Some(asr_path) = asr_path else {
         builder.push(Stage::skipped("capture", "model preparation failed"));
+        push_overlay_skip(builder, options, "model preparation failed");
         return;
     };
     if !models_ok {
         builder.push(Stage::skipped("capture", "model preparation failed"));
+        push_overlay_skip(builder, options, "model preparation failed");
         return;
     }
     let started = Instant::now();
@@ -1034,11 +1053,111 @@ fn run_capture_command(paths: &AppPaths, options: &CaptureOptions, builder: &mut
         ))
     })();
     match outcome {
-        Ok(outcome) => builder.push(capture_stage(outcome, options.duration, started.elapsed())),
+        Ok(outcome) => {
+            // The overlay maps the completed transcripts after the final
+            // ASR, then stops before the report is written. It runs whenever
+            // the capture stage ran, so a missing packaged child or a
+            // no-SteamVR host surfaces as a sanitized stage error.
+            let overlay_stage = if options.overlay {
+                Some(run_overlay_stage(
+                    RealOverlayChildFactory::packaged(&paths.overlay_dir),
+                    overlay_config(paths),
+                    &outcome.transcripts,
+                    &options.language,
+                ))
+            } else {
+                None
+            };
+            builder.push(capture_stage(outcome, options.duration, started.elapsed()));
+            if let Some(stage) = overlay_stage {
+                builder.push(stage);
+            }
+        }
         Err(error) => {
             let error = scrub_model_paths(&error, &vad_path, &asr_path, &paths.portable_root);
             builder.push(Stage::failed("capture", started.elapsed(), &error, None));
+            push_overlay_skip(builder, options, "the capture pipeline could not be loaded");
         }
+    }
+}
+
+/// Record a requested overlay stage that could not run because a
+/// prerequisite failed; without `--overlay` nothing is added.
+fn push_overlay_skip(builder: &mut ReportBuilder, options: &CaptureOptions, reason: &str) {
+    if options.overlay {
+        builder.push(Stage::skipped("overlay", reason));
+    }
+}
+
+/// The overlay owner configuration for the probe: portable manifest/log
+/// directories and the system locale, production timeouts.
+fn overlay_config(paths: &AppPaths) -> OverlaySinkConfig {
+    let mut config = OverlaySinkConfig::new(
+        paths.portable_root.join("data_user"),
+        paths.logs_dir.clone(),
+    );
+    config.locale = UiLanguage::system().code().to_string();
+    config
+}
+
+/// Sanitized overlay error for the report: the process failure vocabulary
+/// (`as_str`) never carries paths, unlike the `Display` form, so a missing
+/// packaged child cannot leak an absolute path into the report.
+fn overlay_error_summary(error: &OverlaySinkError) -> String {
+    match error {
+        OverlaySinkError::Process(failure) => failure.as_str().to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Start the overlay owner, publish every final peer transcript, and stop it
+/// before the report is written. Generic over the child factory so tests
+/// drive it with scripted fakes and the fake-overlay-child example. Every
+/// failure is a sanitized stage error; the capture metrics are untouched.
+fn run_overlay_stage<F: OverlayChildFactory>(
+    factory: F,
+    config: OverlaySinkConfig,
+    transcripts: &[PeerTranscript],
+    language: &str,
+) -> Stage {
+    let started = Instant::now();
+    let offered = transcripts.len() as u64;
+    let mut published = 0_u64;
+    let mut restart_used = false;
+    let mut shutdown_clean = false;
+    let mut errors = Vec::new();
+    match OverlaySink::start(factory, config) {
+        Ok(mut sink) => {
+            for transcript in transcripts {
+                match sink.publish_peer_transcript(transcript, language) {
+                    Ok(_) => published += 1,
+                    Err(error) => {
+                        errors.push(overlay_error_summary(&error));
+                        break;
+                    }
+                }
+            }
+            if let Err(error) = sink.poll() {
+                errors.push(overlay_error_summary(&error));
+            }
+            restart_used = sink.status().restart_used;
+            let outcome = sink.shutdown();
+            shutdown_clean = outcome.is_clean();
+            errors.extend(outcome.errors());
+        }
+        Err(error) => errors.push(overlay_error_summary(&error)),
+    }
+    let data = json!({
+        "enabled": true,
+        "offered": offered,
+        "published": published,
+        "restartUsed": restart_used,
+        "shutdownClean": shutdown_clean,
+    });
+    if errors.is_empty() {
+        Stage::ok("overlay", started.elapsed(), data)
+    } else {
+        Stage::failed("overlay", started.elapsed(), &errors.join("; "), Some(data))
     }
 }
 
@@ -1432,7 +1551,7 @@ fn sample_encoding_name(encoding: PeerSampleEncoding) -> &'static str {
 
 fn print_usage() {
     println!(
-        "Hex VRC probe {version}\n\nUsage:\n  hex-vrc-probe [system] [--output <report.json>]\n  hex-vrc-probe capture [--language <code>] [--duration <seconds>] [--backend cpu|vulkan] [--device <pci-id>] [--model <gguf>] [--offline] [--output <report.json>]\n  hex-vrc-probe --version\n\nsystem (the default) writes lightweight local diagnostics: no model downloads\nand no VRChat required. capture is the explicit full peer smoke: exact catalog\nmodel verification (download unless --offline, or use --model) and a bounded\nVRChat process capture (default {default_duration} s, max {max_duration} s) with ASR metrics.\nBoth write one atomic JSON report (default var/probe-report.json) and print\nonly a concise status line; exit codes are 0 (ok), 1 (a stage failed, the\nreport is still written), and 2 (usage). The report contains no usernames,\naccount IDs, serial numbers, secrets, registry data, or absolute paths, and\nnothing is uploaded.\n\nThe subcommands `list-processes` and `capture --pid <pid> --create-time\n<ticks>` are the native peer-capture protocol entry points: the probe spawns\nitself with them, so the child process is the same executable.",
+        "Hex VRC probe {version}\n\nUsage:\n  hex-vrc-probe [system] [--output <report.json>]\n  hex-vrc-probe capture [--language <code>] [--duration <seconds>] [--backend cpu|vulkan] [--device <pci-id>] [--model <gguf>] [--offline] [--overlay] [--output <report.json>]\n  hex-vrc-probe --version\n\nsystem (the default) writes lightweight local diagnostics: no model downloads\nand no VRChat required. capture is the explicit full peer smoke: exact catalog\nmodel verification (download unless --offline, or use --model) and a bounded\nVRChat process capture (default {default_duration} s, max {max_duration} s) with ASR metrics.\n--overlay starts the packaged OpenVR overlay child from overlay/, shows the\ncaptured peer transcripts, and stops it before the report is written; without\nit no overlay process is spawned, and an overlay failure is a sanitized stage\nerror beside the capture metrics, never a lost report.\nBoth write one atomic JSON report (default var/probe-report.json) and print\nonly a concise status line; exit codes are 0 (ok), 1 (a stage failed, the\nreport is still written), and 2 (usage). The report contains no usernames,\naccount IDs, serial numbers, secrets, registry data, or absolute paths, and\nnothing is uploaded.\n\nThe subcommands `list-processes` and `capture --pid <pid> --create-time\n<ticks>` are the native peer-capture protocol entry points: the probe spawns\nitself with them, so the child process is the same executable.",
         version = env!("CARGO_PKG_VERSION"),
         default_duration = DEFAULT_DURATION_SECONDS,
         max_duration = MAX_DURATION_SECONDS,
@@ -1501,6 +1620,7 @@ mod tests {
                 backend: BackendSelection::Cpu,
                 offline: false,
                 model: None,
+                overlay: false,
             })))
         );
         assert!(matches!(
@@ -1526,6 +1646,7 @@ mod tests {
                 backend: BackendSelection::Cpu,
                 offline: false,
                 model: None,
+                overlay: false,
             })
         );
         let parsed = parse_command(&args(&[
@@ -1541,6 +1662,7 @@ mod tests {
             "--model",
             "custom.gguf",
             "--offline",
+            "--overlay",
             "--output",
             "out/report.json",
         ]))
@@ -1556,6 +1678,7 @@ mod tests {
                 },
                 offline: true,
                 model: Some(PathBuf::from("custom.gguf")),
+                overlay: true,
             })
         );
         // The bounded duration accepts 1..=300 whole seconds only.
@@ -2212,6 +2335,230 @@ mod tests {
         assert_eq!(stage.data.unwrap()["runEnd"], Value::Null);
     }
 
+    // --- overlay stage ---
+
+    use crate::overlay_process::{
+        OverlayChildCounters, OverlayChildHandle, OverlayProcessConfig, OverlayProcessFailure,
+        OverlaySpawn,
+    };
+    use crate::overlay_protocol::{OverlayChildMessage, OverlayManifest};
+    use std::io;
+
+    /// A child that already exited with the given code before any event: the
+    /// no-SteamVR startup shape (exit 20, the OpenVR failure family).
+    struct ExitedOverlayHandle(i32);
+
+    impl OverlayChildHandle for ExitedOverlayHandle {
+        fn pid(&self) -> Option<u32> {
+            Some(4242)
+        }
+
+        fn next_event(&mut self, _timeout: Duration) -> Option<OverlayChildMessage> {
+            None
+        }
+
+        fn drain_events(&mut self) -> Vec<OverlayChildMessage> {
+            Vec::new()
+        }
+
+        fn try_exit(&mut self) -> Option<i32> {
+            Some(self.0)
+        }
+
+        fn terminate(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn wait_exit(&mut self, _timeout: Duration) -> Option<i32> {
+            Some(self.0)
+        }
+
+        fn finish_readers(&mut self) -> Result<(), OverlayProcessFailure> {
+            Ok(())
+        }
+
+        fn counters(&self) -> OverlayChildCounters {
+            OverlayChildCounters::default()
+        }
+    }
+
+    struct ExitedOverlayFactory(i32);
+
+    impl OverlayChildFactory for ExitedOverlayFactory {
+        fn prepare(&self, _manifest: &OverlayManifest) -> Result<PathBuf, OverlayProcessFailure> {
+            Ok(PathBuf::from("fake-overlay.exe"))
+        }
+
+        fn spawn(
+            &self,
+            _request: &OverlaySpawn,
+        ) -> Result<Box<dyn OverlayChildHandle + Send>, OverlayProcessFailure> {
+            Ok(Box::new(ExitedOverlayHandle(self.0)))
+        }
+    }
+
+    const ENV_FAKE_OVERLAY: &str = "HEX_VRC_FAKE_OVERLAY_CHILD";
+
+    /// The fake-overlay-child example binary, built by `cargo test` alongside
+    /// the test binaries (same discovery as the overlay owner tests).
+    fn fake_overlay_exe() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let name = format!("fake_overlay_child{}", std::env::consts::EXE_SUFFIX);
+        for ancestor in exe.ancestors().skip(1) {
+            let candidate = ancestor.join("examples").join(&name);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        panic!(
+            "the fake overlay example is not built; run the full `cargo test` (not --lib) so examples are built (test binary: {})",
+            exe.display()
+        );
+    }
+
+    fn peer_transcript(id: u64, epoch: u64, text: &str) -> PeerTranscript {
+        PeerTranscript {
+            utterance_id: id,
+            capture_epoch: epoch,
+            report: TranscriptionReport {
+                text: text.into(),
+                detected_language: Some("en".into()),
+                audio_seconds: 1.0,
+                decode_seconds: 0.5,
+                real_time_factor: 0.5,
+            },
+            translation: None,
+        }
+    }
+
+    fn offline_capture_options(overlay: bool, model: PathBuf) -> CaptureOptions {
+        CaptureOptions {
+            language: "en".into(),
+            duration: Duration::from_secs(1),
+            output: None,
+            backend: BackendSelection::Cpu,
+            offline: true,
+            model: Some(model),
+            overlay,
+        }
+    }
+
+    #[test]
+    fn capture_without_overlay_never_adds_an_overlay_stage() {
+        let root = TestRoot::new("overlay-disabled");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        // Offline preparation fails fast on the missing VAD, so capture is
+        // skipped; without the flag no overlay stage exists at all and no
+        // overlay process is spawned.
+        let options = offline_capture_options(false, root.0.join("custom.gguf"));
+        let mut builder = ReportBuilder::new("capture");
+        run_capture_command(&paths, &options, &mut builder);
+        let report = builder.build(json!({}));
+        let value = serde_json::to_value(&report).unwrap();
+        let names: Vec<&str> = value["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|stage| stage["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["models", "capture"]);
+        assert_eq!(value["stages"][1]["status"], "skipped");
+    }
+
+    #[test]
+    fn overlay_enabled_with_a_failed_model_preparation_skips_the_stage() {
+        let root = TestRoot::new("overlay-skip");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        let options = offline_capture_options(true, root.0.join("custom.gguf"));
+        let mut builder = ReportBuilder::new("capture");
+        run_capture_command(&paths, &options, &mut builder);
+        let report = builder.build(json!({}));
+        let value = serde_json::to_value(&report).unwrap();
+        let stages = value["stages"].as_array().unwrap();
+        let overlay = stages
+            .iter()
+            .find(|stage| stage["name"] == "overlay")
+            .expect("overlay stage");
+        assert_eq!(overlay["status"], "skipped");
+        assert!(
+            overlay["error"]
+                .as_str()
+                .unwrap()
+                .contains("model preparation failed")
+        );
+    }
+
+    #[test]
+    fn overlay_stage_publishes_transcripts_and_stops_the_fake_child() {
+        let _guard = crate::overlay_process::test_support::real_child_lock();
+        let root = TestRoot::new("overlay-live");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        let mut config = overlay_config(&paths);
+        config.process = OverlayProcessConfig {
+            startup_timeout: Duration::from_secs(5),
+            graceful_shutdown_timeout: Duration::from_secs(1),
+            kill_exit_timeout: Duration::from_secs(1),
+        };
+        // The fake child reports the initial revision in its owner status;
+        // keep the acceptance deadline out of this short test's way.
+        config.bridge.acceptance_timeout = Duration::from_secs(30);
+        config.extra_env = vec![(ENV_FAKE_OVERLAY.to_string(), "ready".to_string())];
+        let transcripts = vec![
+            peer_transcript(1, 1, "peer source"),
+            peer_transcript(2, 1, "second peer"),
+        ];
+        let stage = run_overlay_stage(
+            RealOverlayChildFactory::new(fake_overlay_exe()),
+            config,
+            &transcripts,
+            "en",
+        );
+        assert_eq!(stage.status, StageStatus::Ok, "{:?}", stage.error);
+        let data = stage.data.unwrap();
+        assert_eq!(data["enabled"], true);
+        assert_eq!(data["offered"], 2);
+        assert_eq!(data["published"], 2);
+        assert_eq!(data["restartUsed"], false);
+        assert_eq!(data["shutdownClean"], true);
+    }
+
+    #[test]
+    fn overlay_stage_maps_a_no_steamvr_startup_to_the_openvr_failure_family() {
+        let root = TestRoot::new("overlay-no-steamvr");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        // The child exits 20 before any event: the OpenVR startup failure
+        // family, mapped to its stable reason without a crash.
+        let stage = run_overlay_stage(ExitedOverlayFactory(20), overlay_config(&paths), &[], "en");
+        assert_eq!(stage.status, StageStatus::Error);
+        let error = stage.error.unwrap();
+        assert!(error.contains("openvr_init_failed"), "unexpected: {error}");
+        let data = stage.data.unwrap();
+        assert_eq!(data["enabled"], true);
+        assert_eq!(data["published"], 0);
+        assert_eq!(data["shutdownClean"], false);
+    }
+
+    #[test]
+    fn overlay_stage_without_the_packaged_child_fails_cleanly_without_paths() {
+        let root = TestRoot::new("overlay-missing-child");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        let stage = run_overlay_stage(
+            RealOverlayChildFactory::packaged(&paths.overlay_dir),
+            overlay_config(&paths),
+            &[],
+            "en",
+        );
+        assert_eq!(stage.status, StageStatus::Error);
+        let error = stage.error.unwrap();
+        assert!(error.contains("missing_executable"), "unexpected: {error}");
+        // The failure vocabulary never carries the absolute overlay path.
+        assert!(
+            !error.contains(root.0.to_string_lossy().as_ref()),
+            "absolute root leaked: {error}"
+        );
+        assert!(!error.contains(":\\"), "absolute path leaked: {error}");
+    }
+
     // --- privacy ---
 
     /// A failing model destination (for example `InvalidDestination`) embeds
@@ -2234,6 +2581,7 @@ mod tests {
             backend: BackendSelection::Cpu,
             offline: false,
             model: None,
+            overlay: false,
         };
         let (stage, _, asr_path) = prepare_models(&paths, &options);
         assert_eq!(stage.status, StageStatus::Error);
