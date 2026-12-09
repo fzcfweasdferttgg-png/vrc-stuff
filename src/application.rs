@@ -778,12 +778,12 @@ pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
             language: (*code).to_owned(),
         }),
         ["ui-language", code] => {
-            let language = match code.to_ascii_lowercase().as_str() {
-                "en" => UiLanguage::English,
-                "ko" => UiLanguage::Korean,
-                "ja" => UiLanguage::Japanese,
-                "zh-cn" => UiLanguage::SimplifiedChinese,
-                "ru" => UiLanguage::Russian,
+            let language = match code.trim().to_ascii_lowercase().as_str() {
+                "en" | "en-us" => UiLanguage::English,
+                "ko" | "ko-kr" => UiLanguage::Korean,
+                "ja" | "ja-jp" => UiLanguage::Japanese,
+                "zh-cn" | "zh-hans-cn" => UiLanguage::SimplifiedChinese,
+                "ru" | "ru-ru" => UiLanguage::Russian,
                 _ => return Err(format!("unsupported UI locale: {code}")),
             };
             Ok(UiIntent::SetUiLanguage(language))
@@ -1090,6 +1090,10 @@ mod tests {
         assert!(parse_command(&["teleport"]).is_err());
         assert!(parse_command(&["self", "maybe"]).is_err());
         assert!(parse_command(&["ui-language", "koo"]).is_err());
+        assert_eq!(
+            parse_command(&["ui-language", "ru-RU"]).unwrap(),
+            UiIntent::SetUiLanguage(UiLanguage::Russian)
+        );
     }
 
     #[test]
