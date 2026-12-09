@@ -17,8 +17,25 @@
 //! from the forwarded `DEP_TRANSCRIBE_CPP_BIN_DIR` layout-robustly, and
 //! mirrors it into `target/<profile>/portable-runtime/` for later packaging.
 //!
-//! The static posture (`--no-default-features`) produces no shared runtime,
-//! sets no BIN_DIR metadata, and this script does nothing.
+//! Staging is a synchronization, not a plain copy: before anything is copied,
+//! every destination is swept of files matching the transcribe/ggml backend
+//! naming contract that are no longer in the validated set, so a shrunk
+//! native backend set leaves no stale tier DLL behind for the loader to pick
+//! up. The sweep is bounded to that naming contract; unrelated or future DLLs
+//! in the profile directories are never deleted.
+//!
+//! The static posture (`--no-default-features`) produces no shared runtime
+//! and sets no BIN_DIR metadata. It sweeps the same backend naming contract
+//! from all four destinations and drops the portable-runtime mirror, so a
+//! static build never loads DLLs staged by an earlier dynamic build.
+//!
+//! Cargo fingerprints each feature-posture variant of this script
+//! separately, so after a dynamic -> static -> dynamic flip the incoming
+//! variant would be reused as fresh and the swept DLL set would stay
+//! missing. Both postures therefore rewrite a shared
+//! `.hex-vrc-backend-posture` stamp in the profile root (only when the
+//! posture actually changes) and watch it, forcing exactly one re-run per
+//! flip that re-stages or re-sweeps the set.
 
 use std::env;
 use std::fs;
@@ -49,23 +66,19 @@ fn main() {
         return;
     }
     // Static posture: the sys crate emits no runtime metadata, nothing to
-    // stage. Drop a stale portable-runtime mirror from an earlier dynamic
-    // build so later packaging never picks up DLLs this posture did not
-    // produce.
+    // stage. Sweep the backend naming contract from every destination an
+    // earlier dynamic build may have staged into, so the static package is
+    // self-contained and later packaging never picks up DLLs this posture
+    // did not produce.
     let Some(bin_dir) = env::var_os("DEP_TRANSCRIBE_CPP_BIN_DIR") else {
         if let Some(out_dir) = env::var_os("OUT_DIR")
             && let Some(profile_dir) = profile_dir(Path::new(&out_dir))
         {
-            let stale = profile_dir.join("portable-runtime");
-            if stale.is_dir()
-                && let Err(error) = fs::remove_dir_all(&stale)
-            {
-                println!(
-                    "cargo:warning=could not remove stale {} from an earlier \
-                     dynamic build: {error}",
-                    stale.display()
-                );
+            watch_posture_stamp(&profile_dir, "static");
+            for dest in destinations(&profile_dir) {
+                remove_stale_backends(&dest, &[]);
             }
+            drop_empty_mirror(&profile_dir.join("portable-runtime"));
         }
         return;
     };
@@ -90,13 +103,99 @@ fn main() {
     // in the profile root, examples in examples/) and cargo runs test
     // binaries with the profile root on PATH; deps/ covers older cargo
     // layouts. The portable-runtime mirror is the stable packaging input.
-    for dest in [
-        profile_dir.clone(),
+    // Sweep every destination before copying anywhere so no destination is
+    // left mixing a stale backend set with the current one.
+    watch_posture_stamp(&profile_dir, "dynamic-backends");
+    let destinations = destinations(&profile_dir);
+    for dest in &destinations {
+        remove_stale_backends(dest, &dlls);
+    }
+    for dest in &destinations {
+        stage(&dlls, dest);
+    }
+}
+
+/// The four directories that must hold exactly the current backend set:
+/// the profile root (bins, and tests via cargo's PATH), `deps/` (older cargo
+/// test-binary layouts), `examples/`, and the `portable-runtime` packaging
+/// mirror.
+fn destinations(profile_dir: &Path) -> [PathBuf; 4] {
+    [
+        profile_dir.to_path_buf(),
         profile_dir.join("deps"),
         profile_dir.join("examples"),
         profile_dir.join("portable-runtime"),
-    ] {
-        stage(&dlls, &dest);
+    ]
+}
+
+/// Remove files in `dest` that match the backend naming contract but are not
+/// in `keep` (compared by file name, case-insensitively). With an empty
+/// `keep` this clears the whole backend set, which is the static-posture
+/// cleanup. Anything outside the naming contract is left untouched, so
+/// unrelated or future DLLs in the profile directories are never deleted.
+/// A missing destination is fine: nothing was staged there yet.
+fn remove_stale_backends(dest: &Path, keep: &[PathBuf]) {
+    let Ok(entries) = fs::read_dir(dest) else {
+        return;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !is_backend_dll_name(name) || keep.iter().any(|dll| file_name_is(dll, name)) {
+            continue;
+        }
+        if let Err(error) = fs::remove_file(&path) {
+            println!(
+                "cargo:warning=could not remove stale backend DLL {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// Remove the portable-runtime mirror directory once the sweep has emptied
+/// it. `remove_dir` refuses non-empty directories, so foreign files left in
+/// the mirror are never deleted.
+fn drop_empty_mirror(mirror: &Path) {
+    if mirror.is_dir()
+        && let Err(error) = fs::remove_dir(mirror)
+        && error.kind() != std::io::ErrorKind::DirectoryNotEmpty
+    {
+        println!(
+            "cargo:warning=could not remove the empty portable-runtime mirror {}: {error}",
+            mirror.display()
+        );
+    }
+}
+
+/// Cross-posture freshness signal. Cargo fingerprints each feature-posture
+/// variant of this build script separately, so after a dynamic -> static ->
+/// dynamic flip the incoming variant would be considered fresh and skipped
+/// even though the other posture swept (or re-staged) the DLL set. Both
+/// postures watch this shared stamp and rewrite it only when the posture
+/// actually changes, so a flip forces one re-run that restores the correct
+/// state and steady-state builds stay fresh. A directory watch on the
+/// mirror was rejected: NTFS directory mtimes made cargo re-run the script
+/// on every build (verified with a synthetic cargo feature-flip probe).
+fn watch_posture_stamp(profile_dir: &Path, posture: &str) {
+    let stamp = profile_dir.join(".hex-vrc-backend-posture");
+    println!("cargo:rerun-if-changed={}", stamp.display());
+    if fs::read_to_string(&stamp).ok().as_deref() == Some(posture) {
+        return;
+    }
+    if let Err(error) = fs::write(&stamp, posture) {
+        println!(
+            "cargo:warning=could not write the backend posture stamp {}: {error}",
+            stamp.display()
+        );
     }
 }
 
@@ -137,7 +236,7 @@ fn validated_dll_set(bin_dir: &Path) -> Vec<PathBuf> {
             continue;
         }
         assert!(
-            is_expected_dll(name),
+            is_backend_dll_name(name),
             "unexpected DLL in the transcribe.cpp runtime dir {}: {name}; only the \
              CPU/Vulkan backend set may ship, refusing to stage a possible CUDA/ONNX payload",
             bin_dir.display()
@@ -161,7 +260,12 @@ fn validated_dll_set(bin_dir: &Path) -> Vec<PathBuf> {
     dlls
 }
 
-fn is_expected_dll(name: &str) -> bool {
+/// The transcribe/ggml backend naming contract: the required libraries plus
+/// the per-ISA `ggml-cpu-*.dll` tier modules. Manifest validation rejects
+/// anything else in the native runtime dir (no CUDA/ONNX payloads), and the
+/// stale sweep only ever deletes names matching this contract, so unrelated
+/// or future DLLs in the destination directories are never removed.
+fn is_backend_dll_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     REQUIRED_DLLS.contains(&lower.as_str())
         || (lower.starts_with("ggml-cpu-") && lower.ends_with(".dll"))
