@@ -1,4 +1,3 @@
-pub mod application;
 pub mod artifact;
 pub mod asr_runtime;
 pub mod audio;
@@ -36,8 +35,6 @@ pub mod translate;
 pub mod translation_history;
 pub mod translation_providers;
 pub(crate) mod utterance;
-#[cfg(feature = "gui")]
-pub mod ui;
 pub mod vad;
 pub mod vad_runtime;
 pub mod wav;
