@@ -220,12 +220,16 @@ mod tests {
     }
 
     #[test]
-    fn device_enumeration_reports_well_formed_devices_when_backends_initialize() {
-        // Backend availability is host-dependent (a Vulkan driver may be
-        // absent), so only the shape of a successful enumeration is pinned.
-        let Ok(devices) = enumerate_devices() else {
-            return;
-        };
+    fn device_enumeration_reports_at_least_one_cpu_device() {
+        // CPU backend modules ship with every build posture, so backend
+        // initialization and CPU enumeration must succeed on any host; only
+        // Vulkan devices are driver-dependent.
+        let devices = enumerate_devices()
+            .unwrap_or_else(|error| panic!("CPU/Vulkan backend initialization failed: {error}"));
+        assert!(
+            devices.iter().any(|device| device.device_type == "cpu"),
+            "expected at least one CPU device, got {devices:?}"
+        );
         for device in &devices {
             assert!(!device.name.is_empty());
             assert!(!device.kind.is_empty());

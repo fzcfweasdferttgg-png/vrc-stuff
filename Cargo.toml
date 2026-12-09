@@ -7,6 +7,12 @@ license = "MIT AND AGPL-3.0-or-later"
 publish = false
 
 [features]
+# Default posture: transcribe.cpp compute backends (CPU ISA tiers + Vulkan)
+# ship as runtime DLL modules loaded from beside the executable, so one binary
+# runs on any CPU and degrades to CPU-only when no Vulkan loader/driver is
+# present. `--no-default-features` builds the self-contained static posture.
+default = ["dynamic-backends"]
+dynamic-backends = ["transcribe-cpp/dynamic-backends"]
 # Optional single-file diagnostics probe (`hex-vrc-probe`). Off by default:
 # the normal build neither builds the probe binary nor links the native
 # helper crate.
