@@ -472,7 +472,7 @@ fn run_report(
             println!(
                 "hex-vrc-probe: {}; report: {}",
                 if succeeded { "ok" } else { "error" },
-                output.display()
+                display_path(&output)
             );
             if succeeded {
                 ExitCode::SUCCESS
@@ -483,7 +483,7 @@ fn run_report(
         Err(error) => {
             eprintln!(
                 "hex-vrc-probe: the report could not be written to {}: {error}",
-                output.display()
+                display_path(&output)
             );
             ExitCode::FAILURE
         }
@@ -497,10 +497,21 @@ pub fn write_report(path: &Path, report: &ProbeReport) -> std::io::Result<()> {
     durable::atomic_write(path, &bytes)
 }
 
-/// Validate a user-supplied `--output` path. The report is JSON, so the path
-/// must name a `.json` file that is not a directory, not a symlink, and not
-/// one of the portable files the probe must never clobber (settings,
-/// secrets, or the running executable).
+/// Validate a user-supplied `--output` path and return the canonical path the
+/// report is actually written to. The report is JSON, so the path must name a
+/// `.json` file that is not a directory, not a symlink, and not one of the
+/// portable files the probe must never clobber (settings, secrets, or the
+/// running executable).
+///
+/// The overwrite comparison is done on canonical filesystem identities: the
+/// output parent is created as needed and canonicalized (resolving `..`,
+/// symlinks, and junctions), the final file name is joined onto it, and that
+/// identity is compared with the equally canonicalized protected files. A
+/// lexical comparison alone could be bypassed by `--output
+/// var/logs/../data_user/settings.json` or by a junction parent, while the
+/// write would still land on the protected file. Returning the canonical path
+/// guarantees the identity that was checked is the identity that is written,
+/// so a parent trick cannot reappear between validation and the write.
 pub fn validate_output_path(path: &Path, paths: &AppPaths) -> Result<PathBuf, String> {
     let extension = path
         .extension()
@@ -527,11 +538,12 @@ pub fn validate_output_path(path: &Path, paths: &AppPaths) -> Result<PathBuf, St
         }
     }
     let absolute = absolutize(path)?;
+    let canonical = canonical_output(&absolute)?;
     for (label, forbidden) in [
         ("the settings file", &paths.settings_file),
         ("the secrets file", &paths.secrets_file),
     ] {
-        if same_path(&absolute, forbidden) {
+        if same_path(&canonical, &canonical_identity(forbidden)) {
             return Err(format!(
                 "the report path must not overwrite {label}: {}",
                 path.display()
@@ -539,14 +551,108 @@ pub fn validate_output_path(path: &Path, paths: &AppPaths) -> Result<PathBuf, St
         }
     }
     if let Ok(executable) = std::env::current_exe()
-        && same_path(&absolute, &executable)
+        && same_path(&canonical, &canonical_identity(&executable))
     {
         return Err(format!(
             "the report path must not overwrite the running executable: {}",
             path.display()
         ));
     }
-    Ok(path.to_path_buf())
+    Ok(canonical)
+}
+
+/// The canonical write path for the report: create the parent directory as
+/// needed, canonicalize it through the filesystem (which resolves `..`,
+/// symlinks, and junctions and yields the Windows verbatim form), and join the
+/// final file name. The final component itself is never canonicalized, so a
+/// not-yet-existing report file is fine and the symlink refusal above keeps
+/// its meaning.
+fn canonical_output(absolute: &Path) -> Result<PathBuf, String> {
+    let file_name = absolute
+        .file_name()
+        .ok_or_else(|| format!("the report path must name a file: {}", absolute.display()))?;
+    let parent = absolute
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| {
+        format!(
+            "the report directory {} could not be created: {error}",
+            parent.display()
+        )
+    })?;
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
+        format!(
+            "the report directory {} could not be resolved: {error}",
+            parent.display()
+        )
+    })?;
+    Ok(canonical_parent.join(file_name))
+}
+
+/// The canonical identity of a path that may not exist yet: canonicalize the
+/// deepest existing ancestor through the filesystem and join the remaining
+/// components onto it. Protected files may be absent on a fresh installation,
+/// but their identity must still compare equal to a canonical output path
+/// that names them. If any step fails the absolute form is returned, which
+/// degrades to the previous lexical comparison instead of failing validation.
+fn canonical_identity(path: &Path) -> PathBuf {
+    let Ok(absolute) = absolutize(path) else {
+        return path.to_path_buf();
+    };
+    let mut ancestor = absolute.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(&ancestor) {
+            Ok(mut canonical) => {
+                for component in tail.iter().rev() {
+                    canonical.push(component);
+                }
+                return canonical;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // `file_name` is `None` for a root or a `..` component; the
+                // protected paths never contain one, so compare the absolute
+                // form rather than guessing.
+                let Some(name) = ancestor.file_name().map(|name| name.to_os_string()) else {
+                    return absolute;
+                };
+                tail.push(name);
+                if !ancestor.pop() {
+                    return absolute;
+                }
+            }
+            Err(_) => return absolute,
+        }
+    }
+}
+
+/// Human-facing rendering of a path that may be canonical: strip the Windows
+/// verbatim prefix that `fs::canonicalize` adds, purely for display. The
+/// filesystem always sees the canonical form.
+fn display_path(path: &Path) -> String {
+    use std::path::{Component, Prefix};
+
+    let mut components = path.components();
+    if let Some(Component::Prefix(prefix)) = components.next() {
+        let rest = components.as_path();
+        match prefix.kind() {
+            Prefix::VerbatimDisk(letter) => {
+                return format!("{}:{}", char::from(letter), rest.display());
+            }
+            Prefix::VerbatimUNC(server, share) => {
+                return format!(
+                    "\\\\{}\\{}{}",
+                    server.to_string_lossy(),
+                    share.to_string_lossy(),
+                    rest.display()
+                );
+            }
+            Prefix::Verbatim(_) => return rest.display().to_string(),
+            _ => {}
+        }
+    }
+    path.display().to_string()
 }
 
 fn absolutize(path: &Path) -> Result<PathBuf, String> {
@@ -933,9 +1039,10 @@ fn run_capture_command(paths: &AppPaths, options: &CaptureOptions, builder: &mut
     }
 }
 
-/// Replace absolute model paths inside a pipeline-load error with their
-/// portable relative references, so a failure report never leaks an absolute
-/// path (which could contain a user directory).
+/// Replace absolute model paths inside a preparation or pipeline-load error
+/// with their portable relative references, so a failure report never leaks
+/// an absolute path (which could contain a user directory). Preparation
+/// errors such as `InvalidDestination` embed the absolute installed path.
 fn scrub_model_paths(
     message: &str,
     vad_path: &Path,
@@ -954,16 +1061,21 @@ fn scrub_model_paths(
 
 /// Prepare the VAD and ASR models through the exact catalog verification
 /// (and pinned download, unless offline), returning the stage, the VAD path,
-/// and the ASR path when usable.
+/// and the ASR path when usable. Preparation errors go through the same
+/// model-path scrub as pipeline-load errors: download and verification
+/// failures (for example `InvalidDestination`) embed the absolute installed
+/// path, which could contain a user directory.
 fn prepare_models(paths: &AppPaths, options: &CaptureOptions) -> (Stage, PathBuf, Option<PathBuf>) {
     let started = Instant::now();
     let vad_path = default_vad_path(&paths.models_dir);
+    let whisper_path = WHISPER_LARGE_V3_TURBO.installed_path(&paths.models_dir);
     let mut records = Vec::new();
     let mut failed = false;
     match prepare_one(&SILERO_VAD_62, paths, options.offline) {
         Ok(record) => records.push(record),
         Err(error) => {
             failed = true;
+            let error = scrub_model_paths(&error, &vad_path, &whisper_path, &paths.portable_root);
             records.push(json!({
                 "id": model_id_str(SILERO_VAD_62.id),
                 "error": sanitize_error(&error),
@@ -984,10 +1096,12 @@ fn prepare_models(paths: &AppPaths, options: &CaptureOptions) -> (Stage, PathBuf
         None => match prepare_one(&WHISPER_LARGE_V3_TURBO, paths, options.offline) {
             Ok(record) => {
                 records.push(record);
-                Some(WHISPER_LARGE_V3_TURBO.installed_path(&paths.models_dir))
+                Some(whisper_path)
             }
             Err(error) => {
                 failed = true;
+                let error =
+                    scrub_model_paths(&error, &vad_path, &whisper_path, &paths.portable_root);
                 records.push(json!({
                     "id": model_id_str(WHISPER_LARGE_V3_TURBO.id),
                     "error": sanitize_error(&error),
@@ -1525,9 +1639,16 @@ mod tests {
     fn output_paths_must_be_safe_json_files() {
         let root = TestRoot::new("output");
         let paths = AppPaths::under_root(root.0.join("var"));
-        // A fresh nested .json path is accepted.
+        // A fresh nested .json path is accepted, and the returned write path
+        // is its canonical identity (the parent is created as needed).
         let good = root.0.join("nested").join("report.json");
-        assert_eq!(validate_output_path(&good, &paths).unwrap(), good);
+        let canonical = validate_output_path(&good, &paths).unwrap();
+        assert_eq!(
+            canonical,
+            fs::canonicalize(root.0.join("nested"))
+                .unwrap()
+                .join("report.json")
+        );
         // Non-JSON, directories, and portable files are refused.
         assert!(validate_output_path(&root.0.join("report.txt"), &paths).is_err());
         assert!(validate_output_path(&root.0, &paths).is_err());
@@ -1541,6 +1662,109 @@ mod tests {
         if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
             assert!(validate_output_path(&link, &paths).is_err());
         }
+    }
+
+    #[test]
+    fn output_paths_cannot_reach_protected_files_through_dotdot_parents() {
+        let root = TestRoot::new("output-dotdot");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        let data_user = paths.settings_file.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&data_user).unwrap();
+        fs::write(&paths.settings_file, b"settings").unwrap();
+        fs::write(&paths.secrets_file, b"secrets").unwrap();
+        fs::create_dir_all(&paths.logs_dir).unwrap();
+        // A `..` through an existing sibling directory reaches data_user; the
+        // literal string differs from the protected path but the canonical
+        // identity is the same file.
+        for name in ["settings.json", "secrets.json"] {
+            let sneaky = paths.logs_dir.join("..").join("data_user").join(name);
+            assert!(
+                validate_output_path(&sneaky, &paths).is_err(),
+                "{name} must be protected through a .. parent"
+            );
+        }
+        // A `..` through a not-yet-existing directory is refused as well.
+        let sneaky = paths
+            .portable_root
+            .join("fresh")
+            .join("..")
+            .join("data_user")
+            .join("settings.json");
+        assert!(validate_output_path(&sneaky, &paths).is_err());
+        // The protected files are untouched.
+        assert_eq!(fs::read(&paths.settings_file).unwrap(), b"settings");
+        assert_eq!(fs::read(&paths.secrets_file).unwrap(), b"secrets");
+        // A non-protected name through the same `..` parent is accepted, and
+        // the canonical write path lands in the real directory.
+        let accepted = paths
+            .logs_dir
+            .join("..")
+            .join("data_user")
+            .join("report.json");
+        let canonical = validate_output_path(&accepted, &paths).unwrap();
+        assert!(same_path(
+            &canonical,
+            &canonical_identity(&data_user.join("report.json"))
+        ));
+        let mut builder = ReportBuilder::new("system");
+        builder.push(Stage::ok("os", Duration::ZERO, json!({})));
+        let report = builder.build(json!({}));
+        write_report(&canonical, &report).unwrap();
+        assert!(data_user.join("report.json").exists());
+        assert_eq!(fs::read(&paths.settings_file).unwrap(), b"settings");
+    }
+
+    /// Junctions need no special privilege on Windows, but creation can still
+    /// fail on locked-down machines; the test then skips (the `..` test above
+    /// covers the same canonical-identity comparison).
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) -> bool {
+        use std::os::windows::process::CommandExt;
+
+        std::process::Command::new("cmd")
+            .arg("/c")
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+            && fs::symlink_metadata(link).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_paths_cannot_reach_protected_files_through_a_junction_parent() {
+        let root = TestRoot::new("output-junction");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        let data_user = paths.settings_file.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&data_user).unwrap();
+        fs::write(&paths.settings_file, b"settings").unwrap();
+        fs::write(&paths.secrets_file, b"secrets").unwrap();
+        let junction = root.0.join("junction");
+        if !create_junction(&junction, &data_user) {
+            return;
+        }
+        // The final file through a junction is not itself a symlink, so only
+        // the canonical identity comparison catches the overwrite attempt.
+        for name in ["settings.json", "secrets.json"] {
+            assert!(
+                validate_output_path(&junction.join(name), &paths).is_err(),
+                "{name} must be protected through a junction parent"
+            );
+        }
+        assert_eq!(fs::read(&paths.settings_file).unwrap(), b"settings");
+        assert_eq!(fs::read(&paths.secrets_file).unwrap(), b"secrets");
+        // A non-protected report through the junction is accepted and resolves
+        // to the real directory.
+        let accepted = validate_output_path(&junction.join("report.json"), &paths).unwrap();
+        assert!(same_path(
+            &accepted,
+            &canonical_identity(&data_user.join("report.json"))
+        ));
     }
 
     #[test]
@@ -1854,6 +2078,64 @@ mod tests {
     }
 
     // --- privacy ---
+
+    /// A failing model destination (for example `InvalidDestination`) embeds
+    /// the absolute installed path in the error; the preparation records must
+    /// carry the same scrubbed portable reference as pipeline-load errors.
+    /// The destinations are directories, so preparation fails before any
+    /// network access.
+    #[test]
+    fn model_preparation_errors_never_leak_absolute_paths() {
+        let root = TestRoot::new("UserName-prepare-scrub");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        let vad_path = default_vad_path(&paths.models_dir);
+        let whisper_path = WHISPER_LARGE_V3_TURBO.installed_path(&paths.models_dir);
+        fs::create_dir_all(&vad_path).unwrap();
+        fs::create_dir_all(&whisper_path).unwrap();
+        let options = CaptureOptions {
+            language: "en".into(),
+            duration: Duration::from_secs(1),
+            output: None,
+            backend: BackendSelection::Cpu,
+            offline: false,
+            model: None,
+        };
+        let (stage, _, asr_path) = prepare_models(&paths, &options);
+        assert_eq!(stage.status, StageStatus::Error);
+        assert!(asr_path.is_none());
+        let data = stage.data.unwrap();
+        let records = data["models"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        for record in records {
+            let error = record["error"].as_str().unwrap();
+            assert!(
+                error.contains("invalid model destination"),
+                "expected the destination failure: {error}"
+            );
+            assert!(
+                !error.contains(root.0.to_string_lossy().as_ref()),
+                "absolute root leaked: {error}"
+            );
+            assert!(!error.contains("UserName"), "user segment leaked: {error}");
+        }
+        // The scrubbed references are the portable relative paths.
+        assert!(
+            records[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("models/vad/silero-vad-v6.2-F32.gguf"),
+            "relative VAD reference missing: {}",
+            records[0]["error"]
+        );
+        assert!(
+            records[1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("models/asr/whisper-large-v3-turbo-Q8_0.gguf"),
+            "relative ASR reference missing: {}",
+            records[1]["error"]
+        );
+    }
 
     /// Serializing a full report must never leak absolute paths or
     /// user-identifying directory segments.
