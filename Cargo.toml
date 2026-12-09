@@ -21,6 +21,7 @@ probe = ["dep:hex-vrc-peer-capture"]
 [dependencies]
 cpal = "0.18"
 flexi_logger = { version = "0.32", default-features = false, features = ["json"] }
+getrandom = { version = "0.4", features = ["std"] }
 hex-vrc-peer-capture = { path = "native/peer_capture", optional = true }
 hound = "3.5.1"
 jiff = "1.1"
@@ -33,7 +34,11 @@ serde_path_to_error = "0.1"
 sha2 = "0.10"
 sys-locale = "0.3"
 transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "762cd9f9df42975a91a2690012fa12c3f34d2528", default-features = false, features = ["vulkan"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
+
+[dev-dependencies]
+socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-version = "0.101"

@@ -300,6 +300,28 @@ impl OverlayPresenter {
         };
     }
 
+    /// Clear the scene for a detached child while keeping revisions strictly
+    /// increasing (PuriPuly `clear_for_runtime_detach`). Unlike
+    /// [`Self::reset_scene`], the revision keeps rising, so the bridge mailbox
+    /// (which rejects non-increasing revisions) admits the empty scene for a
+    /// live or reconnecting child. Entries, tombstones, queued peer updates,
+    /// and the pacing anchor are cleared; the appearance sequence keeps
+    /// counting, matching PuriPuly leaving `_appearance_seq` untouched.
+    /// Always publishes (PuriPuly bumps the revision unconditionally).
+    pub fn clear_for_detach(&mut self) -> bool {
+        self.entries.clear();
+        self.tombstones.clear();
+        self.pending_peer.clear();
+        self.last_new_occupant_at = None;
+        self.revision += 1;
+        self.snapshot = OverlayPresentationSnapshot {
+            revision: self.revision,
+            calibration: self.config.calibration.clone(),
+            ..OverlayPresentationSnapshot::default()
+        };
+        true
+    }
+
     /// Apply a completed self utterance.
     pub fn apply_self_final(&mut self, update: SelfFinalUpdate, now: f64) -> UpdateReceipt {
         let block_id = Self::self_block_id(update.utterance_id);
@@ -1560,6 +1582,42 @@ mod tests {
         // hidden, so the visible scene stays untouched.
         presenter.apply_peer_final(peer_final(2, 0, "source two", failed()), 13.0);
         assert_eq!(block_ids(&presenter), vec!["peer:0:1"]);
+    }
+
+    #[test]
+    fn clear_for_detach_keeps_revisions_monotonic_for_the_bridge() {
+        let mut presenter = presenter();
+        presenter.apply_self_final(self_final(1, "one", TranslationOutcome::Disabled), 10.0);
+        presenter.apply_self_final(self_final(2, "two", TranslationOutcome::Disabled), 11.0);
+        assert_eq!(presenter.snapshot().revision, 2);
+
+        // A live-child clear must not reuse revision 0: the bridge mailbox
+        // rejects non-increasing revisions, so a revision-0 reset would never
+        // reach the child. `clear_for_detach` bumps the revision instead.
+        assert!(presenter.clear_for_detach());
+        assert_eq!(presenter.snapshot().revision, 3);
+        assert!(presenter.snapshot().blocks.is_empty());
+        assert_eq!(
+            presenter.snapshot().calibration,
+            OverlayPresentationCalibration::default()
+        );
+        assert!(presenter.tombstones.is_empty());
+        assert_eq!(presenter.next_deadline(), None);
+
+        // Appearance sequence keeps counting (PuriPuly leaves
+        // `_appearance_seq` untouched), so a post-clear turn is newer than
+        // every pre-clear turn.
+        let receipt =
+            presenter.apply_self_final(self_final(1, "back", TranslationOutcome::Disabled), 20.0);
+        assert_eq!(receipt.outcome, UpdateOutcome::Applied);
+        assert_eq!(presenter.snapshot().revision, 4);
+        assert_eq!(presenter.snapshot().blocks[0].appearance_seq, 3);
+
+        // Clearing an already-empty scene still republishes (PuriPuly bumps
+        // unconditionally) so a reconnecting child observes the clear.
+        assert!(presenter.clear_for_detach());
+        assert_eq!(presenter.snapshot().revision, 5);
+        assert!(presenter.snapshot().blocks.is_empty());
     }
 
     #[test]

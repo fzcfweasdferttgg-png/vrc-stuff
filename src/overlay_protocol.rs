@@ -102,7 +102,7 @@ pub fn openvr_runtime_dll_matches(bytes: &[u8]) -> bool {
 pub struct OverlayProtocolError(String);
 
 impl OverlayProtocolError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 }

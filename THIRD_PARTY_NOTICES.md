@@ -96,7 +96,39 @@ of its `native/overlay` Rust child. The final-only overlay presenter in
 `src/overlay_presenter.rs` — block identity, text roles, blank suppression,
 the two-block window, TTL/pacing, and revision semantics — adapts the
 final-update paths of `core/overlay/presenter.py` and `core/overlay/state.py`.
-Both are likewise covered by `AGPL-3.0-or-later`.
+The parent-side OpenVR bridge in `src/overlay_bridge.rs` — the authenticated
+loopback WebSocket server, scene mailbox, session health, and bounded
+diagnostics — adapts `core/overlay/bridge.py`, `core/overlay/bridge_mailbox.py`,
+`core/overlay/bridge_session.py`, `core/overlay/bridge_transport.py`, and
+`core/overlay/child_diagnostics.py`. All are likewise covered by
+`AGPL-3.0-or-later`.
+
+## tungstenite
+
+- Project: https://github.com/snapview/tungstenite-rs
+- Version: 0.30.0
+- License: MIT OR Apache-2.0
+
+Used for the blocking loopback WebSocket server (handshake feature only, no
+TLS) of the parent-side OpenVR overlay bridge.
+
+## getrandom
+
+- Project: https://github.com/rust-random/getrandom
+- Version: 0.4.3
+- License: MIT OR Apache-2.0
+
+Used to mint per-launch overlay bridge session tokens and overlay instance
+ids from the OS random source.
+
+## socket2
+
+- Project: https://github.com/rust-lang/socket2
+- Version: 0.6.5
+- License: MIT OR Apache-2.0
+
+Dev-dependency only: sets small socket receive buffers in loopback bridge
+tests so backpressure behavior is deterministic.
 
 The planned VR overlay child process reuses PuriPuly Heart's `native/overlay`
 executable (AGPL-3.0-or-later) unmodified; it is not yet bundled. When
