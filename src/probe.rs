@@ -16,6 +16,18 @@
 //!   VRChat process capture through the peer pipeline, reporting capture
 //!   format/counts/drops/discontinuities and ASR RTF with the intended
 //!   transcript results.
+//! - `capture --full` is the backend-matrix smoke: one bounded capture whose
+//!   VAD-sealed utterance audio is reused (never re-captured) for one loaded
+//!   ASR model per available inference backend — CPU plus every enumerated
+//!   Vulkan GPU, selected by its exact persistent PCI device id when one
+//!   exists. The single structured report carries per-backend utterance
+//!   results, RTF, load/decode timings, and errors; a missing Vulkan driver
+//!   degrades to a CPU-only matrix as data, never a failure by itself.
+//!   `--translate` (full mode only) adds the explicit opt-in peer
+//!   translation of the reference backend's results with the shared
+//!   primary/backup provider policy; with no provider configured the
+//!   translation stage is `skipped` and nothing touches the network. The
+//!   overlay stays the same explicit `--overlay` opt-in as without `--full`.
 //!
 //! Single-file design: the probe links the native helper crate and answers
 //! the helper's `list-processes` and `capture --pid ... --create-time ...`
@@ -31,14 +43,17 @@
 //! the only place intended transcript results appear. Probe stdout carries
 //! one concise status/path line; diagnostics go to the portable JSON log.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use transcribe_cpp::CancelToken;
 
 use crate::artifact::verify_file;
 use crate::durable;
@@ -60,10 +75,18 @@ use crate::peer_pipeline::{PeerPipeline, PeerTranscript};
 use crate::peer_resolver::{
     PeerResolver, ProcessSnapshot, ProcessSnapshotPort, executable_basename, is_vrchat_executable,
 };
-use crate::self_pipeline::{SpeechTranscriber, default_vad_path};
+use crate::prompt::InputChannel;
+use crate::resample::TARGET_SAMPLE_RATE;
+use crate::self_pipeline::{SpeechTranscriber, UtteranceTranslation, default_vad_path};
 use crate::settings::SettingsStore;
-use crate::transcribe::{BackendSelection, enumerate_devices};
-use crate::vad_runtime::FrameEngine;
+use crate::transcribe::{
+    BackendSelection, DeviceSummary, GgufModel, TranscriptionReport, enumerate_devices,
+};
+use crate::translate::TranslationError;
+use crate::translation_providers::{
+    OptionalProviders, build_translation_stage, load_optional_translation_providers,
+};
+use crate::vad_runtime::{FrameEngine, VadGatingConfig, VadModel};
 
 /// Schema identifier of the probe report.
 pub const REPORT_SCHEMA: &str = "hex-vrc-probe-report-v1";
@@ -248,6 +271,12 @@ pub struct CaptureOptions {
     pub offline: bool,
     /// Custom ASR GGUF path; skips ASR catalog preparation.
     pub model: Option<PathBuf>,
+    /// Run the backend matrix (CPU plus every available Vulkan GPU) over one
+    /// shared capture instead of the single `--backend` pipeline.
+    pub full: bool,
+    /// Opt into peer translation of the full mode's reference backend
+    /// results; valid only with `--full`.
+    pub translate: bool,
     /// Start the packaged OpenVR overlay child and show the captured peer
     /// transcripts; off by default and never spawned without the flag.
     pub overlay: bool,
@@ -310,10 +339,13 @@ fn parse_capture(args: &[String]) -> Result<ProbeCommand, String> {
         backend: BackendSelection::Cpu,
         offline: false,
         model: None,
+        full: false,
+        translate: false,
         overlay: false,
     };
     let mut backend = "cpu";
     let mut device = None;
+    let mut backend_selected = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -331,10 +363,12 @@ fn parse_capture(args: &[String]) -> Result<ProbeCommand, String> {
             }
             "--backend" => {
                 backend = required_value(args, index, "--backend")?;
+                backend_selected = true;
                 index += 2;
             }
             "--device" => {
                 device = Some(required_value(args, index, "--device")?.to_owned());
+                backend_selected = true;
                 index += 2;
             }
             "--model" => {
@@ -345,12 +379,32 @@ fn parse_capture(args: &[String]) -> Result<ProbeCommand, String> {
                 options.offline = true;
                 index += 1;
             }
+            "--full" => {
+                options.full = true;
+                index += 1;
+            }
+            "--translate" => {
+                options.translate = true;
+                index += 1;
+            }
             "--overlay" => {
                 options.overlay = true;
                 index += 1;
             }
             value => return Err(format!("unknown option for capture: {value}")),
         }
+    }
+    // The full matrix always covers CPU and every available Vulkan device,
+    // so a single-backend selection contradicts it; translation is the full
+    // report's opt-in and never attaches to the default capture.
+    if options.full && backend_selected {
+        return Err(
+            "--full covers every available backend; --backend/--device cannot be combined with it"
+                .into(),
+        );
+    }
+    if options.translate && !options.full {
+        return Err("--translate requires --full".into());
     }
     options.backend = parse_backend(backend, device)?;
     Ok(ProbeCommand::Capture(options))
@@ -1019,12 +1073,18 @@ fn run_capture_command(paths: &AppPaths, options: &CaptureOptions, builder: &mut
     builder.push(models_stage);
     let Some(asr_path) = asr_path else {
         builder.push(Stage::skipped("capture", "model preparation failed"));
+        push_full_skips(builder, options, "model preparation failed");
         push_overlay_skip(builder, options, "model preparation failed");
         return;
     };
     if !models_ok {
         builder.push(Stage::skipped("capture", "model preparation failed"));
+        push_full_skips(builder, options, "model preparation failed");
         push_overlay_skip(builder, options, "model preparation failed");
+        return;
+    }
+    if options.full {
+        run_full_capture(paths, options, &vad_path, &asr_path, builder);
         return;
     }
     let started = Instant::now();
@@ -1082,6 +1142,627 @@ fn run_capture_command(paths: &AppPaths, options: &CaptureOptions, builder: &mut
             push_overlay_skip(builder, options, "the capture pipeline could not be loaded");
         }
     }
+}
+
+/// In full mode the structured report always carries the backends and
+/// translation stages, so a failed prerequisite skips them rather than
+/// dropping them from the report. Outside full mode nothing is added.
+fn push_full_skips(builder: &mut ReportBuilder, options: &CaptureOptions, reason: &str) {
+    if options.full {
+        builder.push(Stage::skipped("backends", reason));
+        builder.push(Stage::skipped("translation", reason));
+    }
+}
+
+/// The `capture --full` backend matrix: one bounded capture whose VAD-sealed
+/// utterance audio is collected once (never re-captured and never
+/// duplicated), then one loaded model per available inference backend
+/// transcribing the identical utterances, then the optional peer translation
+/// of the reference backend's results. The report gains a `backends` stage
+/// (per-backend results, RTF, load/decode timings, errors) and a
+/// `translation` stage beside the usual capture metrics; a missing Vulkan
+/// driver simply yields a CPU-only matrix as data.
+fn run_full_capture(
+    paths: &AppPaths,
+    options: &CaptureOptions,
+    vad_path: &Path,
+    asr_path: &Path,
+    builder: &mut ReportBuilder,
+) {
+    let started = Instant::now();
+    let collected = Rc::new(RefCell::new(Vec::new()));
+    let outcome = (|| -> Result<CaptureOutcome, String> {
+        // Load the collecting pipeline before capture starts, exactly like
+        // the default path loads its ASR pipeline first. The collector
+        // performs no ASR: the shared VAD gating seals the utterances whose
+        // audio every backend then transcribes, so capture happens once.
+        let vad = VadModel::load_verified(vad_path)?;
+        let gating = vad.open_gating(VadGatingConfig::peer_capture())?;
+        let mut pipeline = PeerPipeline::new(
+            gating,
+            CollectingTranscriber::new(Rc::clone(&collected)),
+            options.language.clone(),
+        );
+        let helper = std::env::current_exe()
+            .map_err(|error| format!("the executable path is unavailable: {error}"))?;
+        let resolver = PeerResolver::new(
+            NativeProcessSnapshotPort::new(helper.clone()),
+            detect_platform_support(),
+        );
+        let mut adapter = PeerCaptureAdapter::new(resolver, NativePeerFactory::new(helper));
+        Ok(run_capture_stage(
+            &mut adapter,
+            &mut pipeline,
+            options.duration,
+        ))
+    })();
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let error = scrub_model_paths(&error, vad_path, asr_path, &paths.portable_root);
+            builder.push(Stage::failed("capture", started.elapsed(), &error, None));
+            push_full_skips(builder, options, "the capture pipeline could not be loaded");
+            push_overlay_skip(builder, options, "the capture pipeline could not be loaded");
+            return;
+        }
+    };
+    // Capture timing ends when capture itself ends; the matrix, translation,
+    // and overlay are reported by their own stages.
+    let capture_elapsed = started.elapsed();
+    let utterances = collect_utterances(&outcome, &collected);
+    // The matrix runs even when capture itself reported errors: whatever
+    // audio was sealed is still comparable across backends, and the capture
+    // stage carries the failure.
+    let matrix_started = Instant::now();
+    let (matrix, vulkan_diagnostics) = backend_matrix(enumerate_devices());
+    let results = run_backend_matrix(&matrix, &utterances, &options.language, |selection| {
+        GgufModel::load(asr_path, selection.clone())
+            .map_err(|error| scrub_model_paths(&error, vad_path, asr_path, &paths.portable_root))
+    });
+    // The reference for translation and the overlay is the first usable
+    // backend — the CPU baseline whenever it produced results.
+    let reference = results
+        .iter()
+        .position(|run| run.status != BackendRunStatus::Error)
+        .map(|index| &results[index]);
+    let (translation_stage, translations) = full_translation_stage(paths, options, reference);
+    let overlay_transcripts = options
+        .overlay
+        .then(|| reference_transcripts(reference, &translations));
+    builder.push(full_capture_stage(
+        &outcome,
+        options.duration,
+        capture_elapsed,
+        &utterances,
+    ));
+    builder.push(backends_stage(
+        results,
+        vulkan_diagnostics,
+        matrix_started.elapsed(),
+    ));
+    builder.push(translation_stage);
+    if let Some(transcripts) = overlay_transcripts {
+        builder.push(run_overlay_stage(
+            RealOverlayChildFactory::packaged(&paths.overlay_dir),
+            overlay_config(paths),
+            &transcripts,
+            &options.language,
+        ));
+    }
+}
+
+/// One VAD-sealed utterance's audio, reused by every backend in the matrix.
+struct CollectedUtterance {
+    id: u64,
+    epoch: u64,
+    samples: Vec<f32>,
+}
+
+/// Zip the sealed stub transcripts (ids and capture epochs) with the
+/// collected utterance audio. The collecting transcriber never fails, so
+/// every sealed utterance has exactly one audio entry in the same order; the
+/// audio is taken out of the shared cell, not copied.
+fn collect_utterances(
+    outcome: &CaptureOutcome,
+    collected: &Rc<RefCell<Vec<Vec<f32>>>>,
+) -> Vec<CollectedUtterance> {
+    let audio = std::mem::take(&mut *collected.borrow_mut());
+    debug_assert_eq!(outcome.transcripts.len(), audio.len());
+    outcome
+        .transcripts
+        .iter()
+        .zip(audio)
+        .map(|(transcript, samples)| CollectedUtterance {
+            id: transcript.utterance_id,
+            epoch: transcript.capture_epoch,
+            samples,
+        })
+        .collect()
+}
+
+/// A transcriber that performs no ASR: it records each sealed utterance's
+/// audio so the full-mode matrix can transcribe the identical utterances
+/// once per backend. The stub report keeps the pipeline's assembly and
+/// epoch rules intact; its empty text is never reported.
+struct CollectingTranscriber {
+    sink: Rc<RefCell<Vec<Vec<f32>>>>,
+}
+
+impl CollectingTranscriber {
+    fn new(sink: Rc<RefCell<Vec<Vec<f32>>>>) -> Self {
+        Self { sink }
+    }
+}
+
+impl SpeechTranscriber for CollectingTranscriber {
+    fn transcribe(
+        &mut self,
+        samples: &[f32],
+        _language: &str,
+        _cancelled: &CancelToken,
+    ) -> Result<TranscriptionReport, String> {
+        self.sink.borrow_mut().push(samples.to_vec());
+        Ok(TranscriptionReport {
+            text: String::new(),
+            detected_language: None,
+            audio_seconds: samples.len() as f64 / f64::from(TARGET_SAMPLE_RATE),
+            decode_seconds: 0.0,
+            real_time_factor: 0.0,
+        })
+    }
+}
+
+/// One backend the full matrix attempts: CPU first, then every enumerated
+/// Vulkan device with its exact persistent PCI device id when one exists.
+#[derive(Clone, Debug, PartialEq)]
+struct MatrixEntry {
+    id: String,
+    selection: BackendSelection,
+    device_name: Option<String>,
+}
+
+fn cpu_entry(device_name: Option<String>) -> MatrixEntry {
+    MatrixEntry {
+        id: "cpu".into(),
+        selection: BackendSelection::Cpu,
+        device_name,
+    }
+}
+
+/// Build the backend matrix from one device enumeration. CPU is always
+/// present; each Vulkan device follows with an exact `device_id` selection
+/// when the enumeration provides one. Duplicate ids collapse to their first
+/// entry and id-less devices collapse to one default-Vulkan entry, so the
+/// same device is never loaded twice. The returned diagnostics record the
+/// enumeration itself: a missing Vulkan driver degrades to a CPU-only
+/// matrix as data, and a failed enumeration yields the CPU-only matrix plus
+/// the sanitized enumeration error.
+fn backend_matrix(devices: Result<Vec<DeviceSummary>, String>) -> (Vec<MatrixEntry>, Value) {
+    let devices = match devices {
+        Ok(devices) => devices,
+        Err(error) => {
+            return (
+                vec![cpu_entry(None)],
+                json!({"enumerationError": sanitize_error(&error)}),
+            );
+        }
+    };
+    let vulkan: Vec<&DeviceSummary> = devices
+        .iter()
+        .filter(|device| device.kind.eq_ignore_ascii_case("vulkan"))
+        .collect();
+    let cpu_name = devices
+        .iter()
+        .find(|device| device.kind.eq_ignore_ascii_case("cpu"))
+        .map(|device| device.name.clone());
+    let mut matrix = vec![cpu_entry(cpu_name)];
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut default_used = false;
+    for device in &vulkan {
+        let selection = match &device.device_id {
+            Some(device_id) => {
+                if !seen_ids.insert(device_id.clone()) {
+                    continue;
+                }
+                BackendSelection::Vulkan {
+                    device_id: Some(device_id.clone()),
+                }
+            }
+            None => {
+                if default_used {
+                    continue;
+                }
+                default_used = true;
+                BackendSelection::Vulkan { device_id: None }
+            }
+        };
+        matrix.push(MatrixEntry {
+            id: match &device.device_id {
+                Some(device_id) => format!("vulkan:{device_id}"),
+                None => "vulkan".into(),
+            },
+            selection,
+            device_name: Some(device.name.clone()),
+        });
+    }
+    let diagnostics = json!({"vulkanDevices": vulkan.len()});
+    (matrix, diagnostics)
+}
+
+/// Per-backend matrix status. `partial` means the model loaded but some
+/// utterances failed while others succeeded; `error` means the model could
+/// not be loaded or every attempted utterance failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum BackendRunStatus {
+    Ok,
+    Partial,
+    Error,
+}
+
+/// One transcribed utterance of one backend.
+#[derive(Clone, Debug, PartialEq)]
+struct UtteranceRun {
+    id: u64,
+    epoch: u64,
+    report: TranscriptionReport,
+}
+
+/// Everything one backend produced in the matrix.
+#[derive(Debug)]
+struct BackendRun {
+    id: String,
+    backend: &'static str,
+    device_id: Option<String>,
+    device_name: Option<String>,
+    status: BackendRunStatus,
+    load: Duration,
+    device: Option<String>,
+    utterances: Vec<UtteranceRun>,
+    errors: Vec<String>,
+    suppressed_errors: u64,
+    load_error: Option<String>,
+}
+
+impl BackendRun {
+    fn new(entry: &MatrixEntry, load: Duration) -> Self {
+        let (backend, device_id) = match &entry.selection {
+            BackendSelection::Cpu => ("cpu", None),
+            BackendSelection::Vulkan { device_id } => ("vulkan", device_id.clone()),
+        };
+        Self {
+            id: entry.id.clone(),
+            backend,
+            device_id,
+            device_name: entry.device_name.clone(),
+            status: BackendRunStatus::Ok,
+            load,
+            device: None,
+            utterances: Vec::new(),
+            errors: Vec::new(),
+            suppressed_errors: 0,
+            load_error: None,
+        }
+    }
+
+    fn load_failed(entry: &MatrixEntry, load: Duration, error: String) -> Self {
+        let mut run = Self::new(entry, load);
+        run.status = BackendRunStatus::Error;
+        run.load_error = Some(error);
+        run
+    }
+
+    fn record_error(&mut self, error: String) {
+        if self.errors.len() < MAX_PIPELINE_ERRORS {
+            self.errors.push(error);
+        } else {
+            self.suppressed_errors += 1;
+        }
+    }
+
+    /// Resolve the final status once every utterance was attempted.
+    fn resolve_status(&mut self, attempted: usize) {
+        let failed = self.errors.len() as u64 + self.suppressed_errors;
+        self.status = if attempted > 0 && self.utterances.is_empty() {
+            BackendRunStatus::Error
+        } else if failed > 0 {
+            BackendRunStatus::Partial
+        } else {
+            BackendRunStatus::Ok
+        };
+    }
+}
+
+/// A matrix model: ASR plus the loaded device description for the report.
+trait BackendModel: SpeechTranscriber {
+    fn device_description(&self) -> String;
+}
+
+impl BackendModel for GgufModel {
+    fn device_description(&self) -> String {
+        self.model_description()
+    }
+}
+
+/// Run one loaded model per matrix entry over the same collected utterances.
+/// Each entry's model is dropped before the next backend loads, so two
+/// models are never resident at once. Generic over the loader so tests drive
+/// the matrix with scripted fakes; production loads one [`GgufModel`] per
+/// entry with the entry's exact selection.
+fn run_backend_matrix<M, L>(
+    matrix: &[MatrixEntry],
+    utterances: &[CollectedUtterance],
+    language: &str,
+    mut load: L,
+) -> Vec<BackendRun>
+where
+    M: BackendModel,
+    L: FnMut(&BackendSelection) -> Result<M, String>,
+{
+    matrix
+        .iter()
+        .map(|entry| {
+            let started = Instant::now();
+            let mut model = match load(&entry.selection) {
+                Ok(model) => model,
+                Err(error) => return BackendRun::load_failed(entry, started.elapsed(), error),
+            };
+            let mut run = BackendRun::new(entry, started.elapsed());
+            run.device = Some(model.device_description());
+            for utterance in utterances {
+                match model.transcribe(&utterance.samples, language, &CancelToken::new()) {
+                    Ok(report) => run.utterances.push(UtteranceRun {
+                        id: utterance.id,
+                        epoch: utterance.epoch,
+                        report,
+                    }),
+                    Err(error) => run.record_error(format!(
+                        "ASR failed for utterance {}: {error}",
+                        utterance.id
+                    )),
+                }
+            }
+            run.resolve_status(utterances.len());
+            run
+        })
+        .collect()
+}
+
+/// Render the backend matrix stage: enumeration diagnostics plus one entry
+/// per attempted backend with its utterance results, RTF, timings, and
+/// errors. The stage fails only when every backend failed; partial
+/// degradation (for example one Vulkan device that would not load) is data.
+fn backends_stage(
+    results: Vec<BackendRun>,
+    vulkan_diagnostics: Value,
+    duration: Duration,
+) -> Stage {
+    let entries: Vec<Value> = results.iter().map(backend_run_json).collect();
+    let failures: Vec<String> = results
+        .iter()
+        .filter(|run| run.status == BackendRunStatus::Error)
+        .map(|run| {
+            let reason = run
+                .load_error
+                .clone()
+                .unwrap_or_else(|| "every utterance failed".into());
+            format!("{}: {}", run.id, sanitize_error(&reason))
+        })
+        .collect();
+    let mut data = vulkan_diagnostics;
+    if let Some(object) = data.as_object_mut() {
+        object.insert("results".into(), json!(entries));
+    }
+    if !results.is_empty() && failures.len() == results.len() {
+        let summary = format!("every backend failed: {}", failures.join("; "));
+        return Stage::failed("backends", duration, &summary, Some(data));
+    }
+    Stage::ok("backends", duration, data)
+}
+
+fn backend_run_json(run: &BackendRun) -> Value {
+    // fold with a positive-zero identity: f64::sum over an empty iterator
+    // yields -0.0, which would serialize as "-0.0" in the report.
+    let total_audio_seconds = run.utterances.iter().fold(0.0, |total, utterance| {
+        total + utterance.report.audio_seconds
+    });
+    let total_decode_seconds = run.utterances.iter().fold(0.0, |total, utterance| {
+        total + utterance.report.decode_seconds
+    });
+    let mean_real_time_factor = if total_audio_seconds > 0.0 {
+        total_decode_seconds / total_audio_seconds
+    } else {
+        0.0
+    };
+    let results: Vec<Value> = run
+        .utterances
+        .iter()
+        .map(|utterance| {
+            let report = &utterance.report;
+            json!({
+                "id": utterance.id,
+                "captureEpoch": utterance.epoch,
+                "text": report.text,
+                "detectedLanguage": report.detected_language,
+                "audioSeconds": report.audio_seconds,
+                "decodeSeconds": report.decode_seconds,
+                "realTimeFactor": report.real_time_factor,
+            })
+        })
+        .collect();
+    let mut value = json!({
+        "id": run.id,
+        "backend": run.backend,
+        "deviceId": run.device_id,
+        "deviceName": run.device_name,
+        "status": run.status,
+        "loadMs": millis(run.load),
+        "device": run.device,
+        "utterances": results,
+        "totalAudioSeconds": total_audio_seconds,
+        "totalDecodeSeconds": total_decode_seconds,
+        "meanRealTimeFactor": mean_real_time_factor,
+    });
+    if let Some(object) = value.as_object_mut() {
+        if let Some(error) = &run.load_error {
+            object.insert("error".into(), json!(sanitize_error(error)));
+        }
+        if !run.errors.is_empty() {
+            let mut joined = run.errors.join("; ");
+            if run.suppressed_errors > 0 {
+                joined.push_str(&format!("; {} further error(s)", run.suppressed_errors));
+            }
+            object.insert("errors".into(), json!(sanitize_error(&joined)));
+        }
+    }
+    value
+}
+
+/// Translations of the reference backend's utterances, keyed by utterance
+/// id; empty when translation did not run.
+type FullTranslations =
+    std::collections::BTreeMap<u64, Result<UtteranceTranslation, TranslationError>>;
+
+/// The full report's translation stage. Peer translation stays the explicit
+/// `--translate` opt-in: without it, or with no provider configured, the
+/// stage is `skipped` and nothing is built that could touch the network.
+/// With a usable provider the reference backend's non-blank utterances are
+/// translated through the shared primary/backup policy; a total provider
+/// failure is a sanitized per-utterance error beside the preserved source
+/// text, never a substituted fallback and never a stage failure.
+fn full_translation_stage(
+    paths: &AppPaths,
+    options: &CaptureOptions,
+    reference: Option<&BackendRun>,
+) -> (Stage, FullTranslations) {
+    let started = Instant::now();
+    let translations = FullTranslations::new();
+    if !options.translate {
+        return (
+            Stage::skipped(
+                "translation",
+                "peer translation was not requested (pass --translate with --full)",
+            ),
+            translations,
+        );
+    }
+    let Some(reference) = reference else {
+        return (
+            Stage::skipped("translation", "no backend produced reference results"),
+            translations,
+        );
+    };
+    let loaded = match load_optional_translation_providers(paths) {
+        Ok(OptionalProviders::NotConfigured) => {
+            return (
+                Stage::skipped("translation", "no translation provider is configured"),
+                translations,
+            );
+        }
+        Ok(OptionalProviders::Unusable(problems)) => {
+            return (
+                Stage::failed(
+                    "translation",
+                    started.elapsed(),
+                    &format!(
+                        "translation providers are configured but none is usable: {}",
+                        problems.join("; ")
+                    ),
+                    None,
+                ),
+                translations,
+            );
+        }
+        Err(error) => {
+            return (
+                Stage::failed("translation", started.elapsed(), &error, None),
+                translations,
+            );
+        }
+        Ok(OptionalProviders::Ready(loaded)) => loaded,
+    };
+    let problems = loaded.problems.clone();
+    let store = SettingsStore::load(&paths.settings_file);
+    let target_language = store.settings().translation.peer_target_language.clone();
+    let stage = build_translation_stage(
+        *loaded,
+        &options.language,
+        &target_language,
+        InputChannel::Peer,
+    );
+    let mut records = Vec::new();
+    let mut translated = 0_u64;
+    let mut failed = 0_u64;
+    let mut translations = translations;
+    for utterance in &reference.utterances {
+        if utterance.report.text.trim().is_empty() {
+            // Blank ASR output never reaches a provider (it could fabricate
+            // an answer) and keeps its source-only result.
+            continue;
+        }
+        let result = stage.translate(&utterance.report.text);
+        let record = match &result {
+            Ok(translation) => {
+                translated += 1;
+                json!({
+                    "id": utterance.id,
+                    "translation": {
+                        "text": translation.text,
+                        "provider": translation.provider.to_string(),
+                        "targetLanguage": translation.target_language,
+                    },
+                })
+            }
+            Err(error) => {
+                failed += 1;
+                json!({
+                    "id": utterance.id,
+                    "translation": null,
+                    "translationError": sanitize_error(&error.to_string()),
+                })
+            }
+        };
+        records.push(record);
+        translations.insert(utterance.id, result);
+    }
+    let mut data = json!({
+        "requested": true,
+        "referenceBackend": reference.id,
+        "translated": translated,
+        "failed": failed,
+        "utterances": records,
+    });
+    if !problems.is_empty()
+        && let Some(object) = data.as_object_mut()
+    {
+        object.insert("problems".into(), json!(problems));
+    }
+    (
+        Stage::ok("translation", started.elapsed(), data),
+        translations,
+    )
+}
+
+/// The reference backend's transcripts with their translations attached, in
+/// the shape the overlay stage publishes. Empty when no backend produced
+/// usable results.
+fn reference_transcripts(
+    reference: Option<&BackendRun>,
+    translations: &FullTranslations,
+) -> Vec<PeerTranscript> {
+    let Some(reference) = reference else {
+        return Vec::new();
+    };
+    reference
+        .utterances
+        .iter()
+        .map(|utterance| PeerTranscript {
+            utterance_id: utterance.id,
+            capture_epoch: utterance.epoch,
+            report: utterance.report.clone(),
+            translation: translations.get(&utterance.id).cloned(),
+        })
+        .collect()
 }
 
 /// Record a requested overlay stage that could not run because a
@@ -1418,11 +2099,9 @@ fn push_chunk<E: FrameEngine, T: SpeechTranscriber>(
     }
 }
 
-/// Render the capture stage: identity, negotiated format, counts, drops,
-/// discontinuities, run end, and the ASR summary with the intended
-/// transcript results. Diagnostics are sanitized and bounded; a source
-/// failure or capture error makes the stage (and report) an error.
-fn capture_stage(outcome: CaptureOutcome, requested: Duration, duration: Duration) -> Stage {
+/// The capture metrics shared by the default and full capture stages:
+/// identity, negotiated format, counts, drops, and run end.
+fn capture_metrics(outcome: &CaptureOutcome, requested: Duration) -> Value {
     let target = outcome.started.as_ref().map(|started| {
         json!({
             "pid": started.identity.pid,
@@ -1460,6 +2139,71 @@ fn capture_stage(outcome: CaptureOutcome, requested: Duration, duration: Duratio
             "reason": sanitize_error(reason),
         }),
     });
+    json!({
+        "requestedDurationSeconds": requested.as_secs(),
+        "target": target,
+        "format": format,
+        "capturedSeconds": captured_seconds,
+        "chunks": outcome.chunks,
+        "discontinuities": outcome.discontinuities,
+        "droppedChunks": outcome.dropped_chunks,
+        "runEnd": run_end,
+    })
+}
+
+/// Bounded pipeline-error summary shared by the capture-family stages.
+fn pipeline_errors_summary(outcome: &CaptureOutcome) -> String {
+    let mut pipeline_errors = outcome.pipeline_errors.join("; ");
+    if outcome.suppressed_pipeline_errors > 0 {
+        pipeline_errors.push_str(&format!(
+            "; {} further pipeline error(s)",
+            outcome.suppressed_pipeline_errors
+        ));
+    }
+    pipeline_errors
+}
+
+/// Insert the sanitized capture/pipeline errors into the stage data and
+/// build the stage error summary, if any. A source failure is an error; a
+/// target exit is a normal end of capture and stays a successful run.
+fn capture_stage_failure(
+    outcome: &CaptureOutcome,
+    data: &mut Value,
+    pipeline_errors: &str,
+) -> Option<String> {
+    if let Some(object) = data.as_object_mut() {
+        if let Some(error) = &outcome.capture_error {
+            object.insert("captureError".into(), json!(sanitize_error(error)));
+        }
+        if !pipeline_errors.is_empty() {
+            object.insert(
+                "pipelineErrors".into(),
+                json!(sanitize_error(pipeline_errors)),
+            );
+        }
+    }
+    if !outcome.has_errors() {
+        return None;
+    }
+    let mut summary = Vec::new();
+    if let Some(error) = &outcome.capture_error {
+        summary.push(format!("capture failed: {error}"));
+    }
+    if let Some(PeerRunEnd::SourceFailure { reason, .. }) = &outcome.run_end {
+        summary.push(format!("capture source failed: {reason}"));
+    }
+    if !pipeline_errors.is_empty() {
+        summary.push(format!("pipeline failed: {pipeline_errors}"));
+    }
+    Some(summary.join("; "))
+}
+
+/// Render the capture stage: identity, negotiated format, counts, drops,
+/// discontinuities, run end, and the ASR summary with the intended
+/// transcript results. Diagnostics are sanitized and bounded; a source
+/// failure or capture error makes the stage (and report) an error.
+fn capture_stage(outcome: CaptureOutcome, requested: Duration, duration: Duration) -> Stage {
+    let mut data = capture_metrics(&outcome, requested);
     // fold with a positive-zero identity: f64::sum over an empty iterator
     // yields -0.0, which would serialize as "-0.0" in the report.
     let total_audio_seconds = outcome.transcripts.iter().fold(0.0, |total, transcript| {
@@ -1489,57 +2233,46 @@ fn capture_stage(outcome: CaptureOutcome, requested: Duration, duration: Duratio
             })
         })
         .collect();
-    let mut pipeline_errors = outcome.pipeline_errors.join("; ");
-    if outcome.suppressed_pipeline_errors > 0 {
-        pipeline_errors.push_str(&format!(
-            "; {} further pipeline error(s)",
-            outcome.suppressed_pipeline_errors
-        ));
+    if let Some(object) = data.as_object_mut() {
+        object.insert(
+            "asr".into(),
+            json!({
+                "utterances": outcome.transcripts.len(),
+                "totalAudioSeconds": total_audio_seconds,
+                "totalDecodeSeconds": total_decode_seconds,
+                "meanRealTimeFactor": mean_real_time_factor,
+                "results": results,
+            }),
+        );
     }
-    let mut data = json!({
-        "requestedDurationSeconds": requested.as_secs(),
-        "target": target,
-        "format": format,
-        "capturedSeconds": captured_seconds,
-        "chunks": outcome.chunks,
-        "discontinuities": outcome.discontinuities,
-        "droppedChunks": outcome.dropped_chunks,
-        "runEnd": run_end,
-        "asr": {
-            "utterances": outcome.transcripts.len(),
-            "totalAudioSeconds": total_audio_seconds,
-            "totalDecodeSeconds": total_decode_seconds,
-            "meanRealTimeFactor": mean_real_time_factor,
-            "results": results,
-        },
+    let pipeline_errors = pipeline_errors_summary(&outcome);
+    match capture_stage_failure(&outcome, &mut data, &pipeline_errors) {
+        Some(error) => Stage::failed("capture", duration, &error, Some(data)),
+        None => Stage::ok("capture", duration, data),
+    }
+}
+
+/// The full mode's capture stage: the same capture metrics as the default
+/// stage plus the collected-utterance totals the matrix consumed. ASR
+/// results live in the backends stage, so this stage carries no transcripts
+/// and the collecting transcriber's stub reports are never serialized.
+fn full_capture_stage(
+    outcome: &CaptureOutcome,
+    requested: Duration,
+    duration: Duration,
+    utterances: &[CollectedUtterance],
+) -> Stage {
+    let mut data = capture_metrics(outcome, requested);
+    let collected_seconds = utterances.iter().fold(0.0, |total, utterance| {
+        total + utterance.samples.len() as f64 / f64::from(TARGET_SAMPLE_RATE)
     });
     if let Some(object) = data.as_object_mut() {
-        if let Some(error) = &outcome.capture_error {
-            object.insert("captureError".into(), json!(sanitize_error(error)));
-        }
-        if !pipeline_errors.is_empty() {
-            object.insert(
-                "pipelineErrors".into(),
-                json!(sanitize_error(&pipeline_errors)),
-            );
-        }
+        object.insert("full".into(), json!(true));
+        object.insert("collectedUtterances".into(), json!(utterances.len()));
+        object.insert("collectedAudioSeconds".into(), json!(collected_seconds));
     }
-    let error = if outcome.has_errors() {
-        let mut summary = Vec::new();
-        if let Some(error) = &outcome.capture_error {
-            summary.push(format!("capture failed: {error}"));
-        }
-        if let Some(PeerRunEnd::SourceFailure { reason, .. }) = &outcome.run_end {
-            summary.push(format!("capture source failed: {reason}"));
-        }
-        if !pipeline_errors.is_empty() {
-            summary.push(format!("pipeline failed: {pipeline_errors}"));
-        }
-        Some(summary.join("; "))
-    } else {
-        None
-    };
-    match error {
+    let pipeline_errors = pipeline_errors_summary(outcome);
+    match capture_stage_failure(outcome, &mut data, &pipeline_errors) {
         Some(error) => Stage::failed("capture", duration, &error, Some(data)),
         None => Stage::ok("capture", duration, data),
     }
@@ -1554,7 +2287,7 @@ fn sample_encoding_name(encoding: PeerSampleEncoding) -> &'static str {
 
 fn print_usage() {
     println!(
-        "Hex VRC probe {version}\n\nUsage:\n  hex-vrc-probe [system] [--output <report.json>]\n  hex-vrc-probe capture [--language <code>] [--duration <seconds>] [--backend cpu|vulkan] [--device <pci-id>] [--model <gguf>] [--offline] [--overlay] [--output <report.json>]\n  hex-vrc-probe --version\n\nsystem (the default) writes lightweight local diagnostics: no model downloads\nand no VRChat required. capture is the explicit full peer smoke: exact catalog\nmodel verification (download unless --offline, or use --model) and a bounded\nVRChat process capture (default {default_duration} s, max {max_duration} s) with ASR metrics.\n--overlay starts the packaged OpenVR overlay child from overlay/, shows the\ncaptured peer transcripts, and stops it before the report is written; without\nit no overlay process is spawned, and an overlay failure is a sanitized stage\nerror beside the capture metrics, never a lost report.\nBoth write one atomic JSON report (default var/probe-report.json) and print\nonly a concise status line; exit codes are 0 (ok), 1 (a stage failed, the\nreport is still written), and 2 (usage). The report contains no usernames,\naccount IDs, serial numbers, secrets, registry data, or absolute paths, and\nnothing is uploaded.\n\nThe subcommands `list-processes` and `capture --pid <pid> --create-time\n<ticks>` are the native peer-capture protocol entry points: the probe spawns\nitself with them, so the child process is the same executable.",
+        "Hex VRC probe {version}\n\nUsage:\n  hex-vrc-probe [system] [--output <report.json>]\n  hex-vrc-probe capture [--language <code>] [--duration <seconds>] [--backend cpu|vulkan] [--device <pci-id>] [--model <gguf>] [--offline] [--full [--translate]] [--overlay] [--output <report.json>]\n  hex-vrc-probe --version\n\nsystem (the default) writes lightweight local diagnostics: no model downloads\nand no VRChat required. capture is the explicit full peer smoke: exact catalog\nmodel verification (download unless --offline, or use --model) and a bounded\nVRChat process capture (default {default_duration} s, max {max_duration} s) with ASR metrics.\n--full replaces the single --backend pipeline with the backend matrix: one\ncapture whose utterance audio is reused for one loaded model per available\ninference backend (CPU plus every enumerated Vulkan GPU, selected by its\nexact PCI device id when one exists), with per-backend results, RTF, timings,\nand errors in one structured report; --backend/--device cannot be combined\nwith it. --translate (full mode only) opts into peer translation of the\nreference backend's results through translation.providers in the portable\nsettings.json and keys from secrets.json; with no provider configured the\ntranslation stage is skipped and nothing touches the network.\n--overlay starts the packaged OpenVR overlay child from overlay/, shows the\ncaptured peer transcripts, and stops it before the report is written; without\nit no overlay process is spawned, and an overlay failure is a sanitized stage\nerror beside the capture metrics, never a lost report.\nBoth write one atomic JSON report (default var/probe-report.json) and print\nonly a concise status line; exit codes are 0 (ok), 1 (a stage failed, the\nreport is still written), and 2 (usage). The report contains no usernames,\naccount IDs, serial numbers, secrets, registry data, or absolute paths, and\nnothing is uploaded.\n\nThe subcommands `list-processes` and `capture --pid <pid> --create-time\n<ticks>` are the native peer-capture protocol entry points: the probe spawns\nitself with them, so the child process is the same executable.",
         version = env!("CARGO_PKG_VERSION"),
         default_duration = DEFAULT_DURATION_SECONDS,
         max_duration = MAX_DURATION_SECONDS,
@@ -1623,6 +2356,8 @@ mod tests {
                 backend: BackendSelection::Cpu,
                 offline: false,
                 model: None,
+                full: false,
+                translate: false,
                 overlay: false,
             })))
         );
@@ -1649,6 +2384,8 @@ mod tests {
                 backend: BackendSelection::Cpu,
                 offline: false,
                 model: None,
+                full: false,
+                translate: false,
                 overlay: false,
             })
         );
@@ -1681,6 +2418,8 @@ mod tests {
                 },
                 offline: true,
                 model: Some(PathBuf::from("custom.gguf")),
+                full: false,
+                translate: false,
                 overlay: true,
             })
         );
@@ -2442,6 +3181,8 @@ mod tests {
             backend: BackendSelection::Cpu,
             offline: true,
             model: Some(model),
+            full: false,
+            translate: false,
             overlay,
         }
     }
@@ -2562,6 +3303,716 @@ mod tests {
         assert!(!error.contains(":\\"), "absolute path leaked: {error}");
     }
 
+    // --- full mode: backend matrix ---
+
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn cpu_device() -> DeviceSummary {
+        DeviceSummary {
+            name: "Test CPU".into(),
+            description: "Test CPU".into(),
+            kind: "cpu".into(),
+            device_type: "cpu".into(),
+            device_id: None,
+            memory_total: 0,
+            memory_free: 0,
+        }
+    }
+
+    fn vulkan_device(name: &str, device_id: Option<&str>) -> DeviceSummary {
+        DeviceSummary {
+            name: name.into(),
+            description: name.into(),
+            kind: "vulkan".into(),
+            device_type: "gpu".into(),
+            device_id: device_id.map(str::to_owned),
+            memory_total: 0,
+            memory_free: 0,
+        }
+    }
+
+    /// A matrix model with scripted per-call transcription failures; every
+    /// other call succeeds with a deterministic report.
+    #[derive(Default)]
+    struct FakeMatrixModel {
+        failures: VecDeque<String>,
+    }
+
+    impl SpeechTranscriber for FakeMatrixModel {
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: &str,
+            _cancelled: &transcribe_cpp::CancelToken,
+        ) -> Result<TranscriptionReport, String> {
+            if let Some(error) = self.failures.pop_front() {
+                return Err(error);
+            }
+            Ok(TranscriptionReport {
+                text: format!("{language}:{}", samples.len()),
+                detected_language: Some(language.into()),
+                audio_seconds: samples.len() as f64 / 16_000.0,
+                decode_seconds: 0.25,
+                real_time_factor: 0.25 / (samples.len() as f64 / 16_000.0),
+            })
+        }
+    }
+
+    impl BackendModel for FakeMatrixModel {
+        fn device_description(&self) -> String {
+            "fake device".into()
+        }
+    }
+
+    fn collected_utterances(ids: &[u64], samples: usize) -> Vec<CollectedUtterance> {
+        ids.iter()
+            .map(|&id| CollectedUtterance {
+                id,
+                epoch: 1,
+                samples: vec![0.5; samples],
+            })
+            .collect()
+    }
+
+    fn full_capture_options(translate: bool) -> CaptureOptions {
+        CaptureOptions {
+            full: true,
+            translate,
+            ..offline_capture_options(false, PathBuf::from("custom.gguf"))
+        }
+    }
+
+    fn reference_run() -> BackendRun {
+        let entry = cpu_entry(None);
+        let mut run = BackendRun::new(&entry, Duration::from_millis(1));
+        run.device = Some("fake cpu".into());
+        run.utterances.push(UtteranceRun {
+            id: 1,
+            epoch: 1,
+            report: TranscriptionReport {
+                text: "hello peer".into(),
+                detected_language: Some("en".into()),
+                audio_seconds: 1.0,
+                decode_seconds: 0.5,
+                real_time_factor: 0.5,
+            },
+        });
+        run
+    }
+
+    #[test]
+    fn full_mode_parsing_rules() {
+        let parsed = parse_command(&args(&["capture", "--full", "--translate"])).unwrap();
+        let ProbeCommand::Capture(options) = parsed else {
+            panic!("expected a capture command");
+        };
+        assert!(options.full);
+        assert!(options.translate);
+        assert_eq!(options.backend, BackendSelection::Cpu);
+        // The full matrix covers every available backend, so a
+        // single-backend selection contradicts it.
+        assert!(parse_command(&args(&["capture", "--full", "--backend", "vulkan"])).is_err());
+        assert!(parse_command(&args(&["capture", "--full", "--backend", "cpu"])).is_err());
+        assert!(parse_command(&args(&["capture", "--full", "--device", "0000:01:00.0"])).is_err());
+        // Translation is the full report's opt-in and never attaches to the
+        // default capture; --full is not a system option.
+        assert!(parse_command(&args(&["capture", "--translate"])).is_err());
+        assert!(parse_command(&args(&["system", "--full"])).is_err());
+    }
+
+    #[test]
+    fn the_backend_matrix_covers_cpu_and_every_vulkan_device_with_exact_ids() {
+        let (matrix, diagnostics) = backend_matrix(Ok(vec![
+            cpu_device(),
+            vulkan_device("GPU A", Some("0000:01:00.0")),
+            vulkan_device("GPU B", Some("0000:02:00.0")),
+        ]));
+        assert_eq!(matrix.len(), 3);
+        assert_eq!(matrix[0].id, "cpu");
+        assert_eq!(matrix[0].selection, BackendSelection::Cpu);
+        assert_eq!(matrix[1].id, "vulkan:0000:01:00.0");
+        assert_eq!(
+            matrix[1].selection,
+            BackendSelection::Vulkan {
+                device_id: Some("0000:01:00.0".into()),
+            }
+        );
+        assert_eq!(
+            matrix[2].selection,
+            BackendSelection::Vulkan {
+                device_id: Some("0000:02:00.0".into()),
+            }
+        );
+        assert_eq!(diagnostics["vulkanDevices"], 2);
+    }
+
+    #[test]
+    fn the_backend_matrix_degrades_to_cpu_only_without_vulkan() {
+        let (matrix, diagnostics) = backend_matrix(Ok(vec![cpu_device()]));
+        assert_eq!(matrix.len(), 1);
+        assert_eq!(matrix[0].selection, BackendSelection::Cpu);
+        assert_eq!(diagnostics["vulkanDevices"], 0);
+        // A failed enumeration is data beside the CPU-only matrix, never a
+        // silent drop of the diagnostic.
+        let (matrix, diagnostics) = backend_matrix(Err("no backend modules".into()));
+        assert_eq!(matrix.len(), 1);
+        assert!(
+            diagnostics["enumerationError"]
+                .as_str()
+                .unwrap()
+                .contains("no backend modules")
+        );
+    }
+
+    #[test]
+    fn the_backend_matrix_never_loads_the_same_device_twice() {
+        let (matrix, _) = backend_matrix(Ok(vec![
+            vulkan_device("GPU A", Some("0000:01:00.0")),
+            vulkan_device("GPU A again", Some("0000:01:00.0")),
+            vulkan_device("id-less A", None),
+            vulkan_device("id-less B", None),
+        ]));
+        let ids: Vec<&str> = matrix.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["cpu", "vulkan:0000:01:00.0", "vulkan"]);
+        assert_eq!(
+            matrix[2].selection,
+            BackendSelection::Vulkan { device_id: None }
+        );
+    }
+
+    #[test]
+    fn the_matrix_runner_passes_each_entrys_exact_selection_to_the_loader() {
+        let (matrix, _) = backend_matrix(Ok(vec![
+            cpu_device(),
+            vulkan_device("GPU A", Some("0000:01:00.0")),
+        ]));
+        let selections = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&selections);
+        let results = run_backend_matrix(
+            &matrix,
+            &collected_utterances(&[1], 1536),
+            "en",
+            move |selection| {
+                recorded.borrow_mut().push(selection.clone());
+                Ok(FakeMatrixModel::default())
+            },
+        );
+        assert_eq!(
+            *selections.borrow(),
+            vec![
+                BackendSelection::Cpu,
+                BackendSelection::Vulkan {
+                    device_id: Some("0000:01:00.0".into()),
+                },
+            ]
+        );
+        assert!(results.iter().all(|run| run.status == BackendRunStatus::Ok));
+        assert_eq!(results[0].utterances[0].report.text, "en:1536");
+        assert_eq!(results[1].device.as_deref(), Some("fake device"));
+    }
+
+    #[test]
+    fn a_missing_gpu_degrades_to_data_beside_the_cpu_results() {
+        let (matrix, diagnostics) = backend_matrix(Ok(vec![
+            cpu_device(),
+            vulkan_device("GPU A", Some("0000:01:00.0")),
+        ]));
+        let results = run_backend_matrix(
+            &matrix,
+            &collected_utterances(&[1, 2], 1536),
+            "en",
+            |selection| match selection {
+                BackendSelection::Cpu => Ok(FakeMatrixModel::default()),
+                BackendSelection::Vulkan { device_id } => Err(format!(
+                    "selected Vulkan device is unavailable: {}",
+                    device_id.as_deref().unwrap_or("default")
+                )),
+            },
+        );
+        assert_eq!(results[0].status, BackendRunStatus::Ok);
+        assert_eq!(results[1].status, BackendRunStatus::Error);
+        let stage = backends_stage(results, diagnostics, Duration::from_millis(3));
+        assert_eq!(stage.status, StageStatus::Ok);
+        let data = stage.data.unwrap();
+        assert_eq!(data["results"][0]["status"], "ok");
+        assert_eq!(data["results"][0]["utterances"][0]["text"], "en:1536");
+        assert_eq!(data["results"][1]["status"], "error");
+        assert!(
+            data["results"][1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("0000:01:00.0")
+        );
+    }
+
+    #[test]
+    fn a_backend_with_some_failed_utterances_is_partial() {
+        let matrix = vec![cpu_entry(None)];
+        let results =
+            run_backend_matrix(&matrix, &collected_utterances(&[1, 2], 1536), "en", |_| {
+                let mut model = FakeMatrixModel::default();
+                model.failures.push_back("decode blew up".into());
+                Ok(model)
+            });
+        assert_eq!(results[0].status, BackendRunStatus::Partial);
+        let stage = backends_stage(results, json!({}), Duration::ZERO);
+        assert_eq!(stage.status, StageStatus::Ok);
+        let data = stage.data.unwrap();
+        assert_eq!(data["results"][0]["status"], "partial");
+        assert!(
+            data["results"][0]["errors"]
+                .as_str()
+                .unwrap()
+                .contains("decode blew up")
+        );
+        assert_eq!(
+            data["results"][0]["utterances"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_backends_stage_fails_only_when_every_backend_failed() {
+        let (matrix, diagnostics) = backend_matrix(Ok(vec![
+            cpu_device(),
+            vulkan_device("GPU A", Some("0000:01:00.0")),
+        ]));
+        let results = run_backend_matrix::<FakeMatrixModel, _>(
+            &matrix,
+            &collected_utterances(&[1], 1536),
+            "en",
+            |_| Err("load exploded".to_string()),
+        );
+        assert!(
+            results
+                .iter()
+                .all(|run| run.status == BackendRunStatus::Error)
+        );
+        let stage = backends_stage(results, diagnostics, Duration::ZERO);
+        assert_eq!(stage.status, StageStatus::Error);
+        assert!(stage.error.unwrap().contains("every backend failed"));
+        // A backend whose every utterance failed is an error too.
+        let results = run_backend_matrix(
+            &matrix[..1],
+            &collected_utterances(&[1], 1536),
+            "en",
+            |_| {
+                let mut model = FakeMatrixModel::default();
+                model.failures.push_back("nope".into());
+                Ok(model)
+            },
+        );
+        assert_eq!(results[0].status, BackendRunStatus::Error);
+    }
+
+    #[test]
+    fn full_capture_collects_utterance_audio_for_the_matrix() {
+        let sink = Rc::new(RefCell::new(Vec::new()));
+        let (mut adapter, mut pipeline) = capture_fixture(
+            vec![vec![vrchat_snapshot(100, 5)]],
+            vec![ok_start(vec![
+                mono_frame(&[0.5; 1536]),
+                PeerHelperEvent::TargetExited,
+            ])],
+            &[0.9, 0.9, 0.9],
+            CollectingTranscriber::new(Rc::clone(&sink)),
+        );
+        let outcome = run_capture_stage(&mut adapter, &mut pipeline, Duration::from_secs(60));
+        let utterances = collect_utterances(&outcome, &sink);
+        assert_eq!(utterances.len(), 1);
+        assert_eq!(utterances[0].id, outcome.transcripts[0].utterance_id);
+        assert_eq!(utterances[0].samples.len(), 1536);
+        let stage = full_capture_stage(
+            &outcome,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            &utterances,
+        );
+        assert_eq!(stage.status, StageStatus::Ok);
+        let data = stage.data.unwrap();
+        assert_eq!(data["full"], true);
+        assert_eq!(data["collectedUtterances"], 1);
+        assert!((data["collectedAudioSeconds"].as_f64().unwrap() - 0.096).abs() < 1e-9);
+        // ASR results live in the backends stage, never beside the metrics.
+        assert!(data.get("asr").is_none());
+    }
+
+    // --- full mode: translation ---
+
+    /// A loopback translation provider serving canned responses, one per
+    /// accepted connection; `finish` reports how many requests arrived.
+    struct TestProvider {
+        url: String,
+        handle: std::thread::JoinHandle<usize>,
+    }
+
+    impl TestProvider {
+        fn start(responses: Vec<(u16, String)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                let mut served = 0;
+                for (status, body) in responses {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    read_http_request(&mut stream);
+                    let reason = if status == 200 { "OK" } else { "ERROR" };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                    served += 1;
+                }
+                served
+            });
+            Self {
+                url: format!("http://{address}"),
+                handle,
+            }
+        }
+
+        fn finish(self) -> usize {
+            self.handle.join().unwrap()
+        }
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "connection closed before request headers");
+            bytes.extend_from_slice(&buffer[..read]);
+            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let headers = std::str::from_utf8(&bytes[..header_end]).unwrap();
+        let content_length = headers
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while bytes.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "connection closed before request body");
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+    }
+
+    fn openai_body(text: &str) -> String {
+        format!(
+            "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":{}}}}}]}}",
+            serde_json::to_string(text).unwrap()
+        )
+    }
+
+    fn copy_dir(source: &Path, target: &Path) {
+        fs::create_dir_all(target).unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let destination = target.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &destination);
+            } else {
+                fs::copy(entry.path(), &destination).unwrap();
+            }
+        }
+    }
+
+    /// Portable paths with the real prompt assets and translation settings
+    /// naming the given loopback providers; the API keys live only in the
+    /// secrets file.
+    fn translation_paths(root: &TestRoot, primary_url: &str, backup_url: Option<&str>) -> AppPaths {
+        let paths = AppPaths::under_root(root.0.join("var"));
+        copy_dir(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join("prompts"),
+            &paths.prompts_dir,
+        );
+        let mut providers = serde_json::json!({
+            "primary": {
+                "protocol": "openai",
+                "base_url": primary_url,
+                "model": "translation-model",
+                "secret": "translation_primary"
+            }
+        });
+        if let Some(backup_url) = backup_url {
+            providers["backup"] = serde_json::json!({
+                "protocol": "openai",
+                "base_url": backup_url,
+                "model": "translation-model",
+                "secret": "translation_backup"
+            });
+        }
+        fs::create_dir_all(paths.settings_file.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.settings_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "translation": {
+                    "peer_target_language": "ru",
+                    "providers": providers,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &paths.secrets_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 1,
+                "values": {
+                    "translation_primary": "sk-probe-primary",
+                    "translation_backup": "sk-probe-backup"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        paths
+    }
+
+    #[test]
+    fn translation_is_skipped_without_the_explicit_opt_in() {
+        let root = TestRoot::new("full-translate-off");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        let reference = reference_run();
+        let (stage, translations) =
+            full_translation_stage(&paths, &full_capture_options(false), Some(&reference));
+        assert_eq!(stage.status, StageStatus::Skipped);
+        assert!(translations.is_empty());
+    }
+
+    #[test]
+    fn translation_is_skipped_without_a_configured_provider_and_never_touches_the_network() {
+        let root = TestRoot::new("full-translate-unconfigured");
+        // No settings, no secrets, and no prompts: reaching prompt loading or
+        // a provider would turn this into an error, so `skipped` proves
+        // nothing was built that could touch the network.
+        let paths = AppPaths::under_root(root.0.join("var"));
+        let reference = reference_run();
+        let (stage, translations) =
+            full_translation_stage(&paths, &full_capture_options(true), Some(&reference));
+        assert_eq!(stage.status, StageStatus::Skipped);
+        assert!(
+            stage
+                .error
+                .unwrap()
+                .contains("no translation provider is configured")
+        );
+        assert!(translations.is_empty());
+    }
+
+    #[test]
+    fn translation_is_skipped_when_no_backend_produced_results() {
+        let root = TestRoot::new("full-translate-no-reference");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        let (stage, translations) =
+            full_translation_stage(&paths, &full_capture_options(true), None);
+        assert_eq!(stage.status, StageStatus::Skipped);
+        assert!(translations.is_empty());
+    }
+
+    #[test]
+    fn configured_peer_translation_lands_in_the_report_without_secrets() {
+        let root = TestRoot::new("full-translate-live");
+        let server = TestProvider::start(vec![(200, openai_body("privet"))]);
+        let paths = translation_paths(&root, &server.url, None);
+        let reference = reference_run();
+        let (stage, translations) =
+            full_translation_stage(&paths, &full_capture_options(true), Some(&reference));
+        assert_eq!(stage.status, StageStatus::Ok, "{:?}", stage.error);
+        let data = stage.data.unwrap();
+        assert_eq!(data["requested"], true);
+        assert_eq!(data["referenceBackend"], "cpu");
+        assert_eq!(data["translated"], 1);
+        assert_eq!(data["failed"], 0);
+        assert_eq!(data["utterances"][0]["translation"]["text"], "privet");
+        assert_eq!(data["utterances"][0]["translation"]["provider"], "primary");
+        assert_eq!(
+            data["utterances"][0]["translation"]["targetLanguage"],
+            "Russian"
+        );
+        assert_eq!(server.finish(), 1);
+        // The overlay-facing transcripts carry the same translation.
+        let transcripts = reference_transcripts(Some(&reference), &translations);
+        assert_eq!(transcripts.len(), 1);
+        assert_eq!(transcripts[0].report.text, "hello peer");
+        let translation = transcripts[0]
+            .translation
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert_eq!(translation.text, "privet");
+        // Neither the API key nor the endpoint appears in the stage.
+        let text = serde_json::to_string(&data).unwrap();
+        assert!(!text.contains("sk-probe-primary"));
+        assert!(!text.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn translation_falls_back_to_the_backup_provider_with_sanitized_errors() {
+        let root = TestRoot::new("full-translate-backup");
+        // The primary's error body echoes the API key; the sanitized error
+        // vocabulary must never carry it into the report.
+        let primary = TestProvider::start(vec![(
+            503,
+            "{\"error\":{\"message\":\"sk-probe-primary\"}}".into(),
+        )]);
+        let backup = TestProvider::start(vec![(200, openai_body("privet"))]);
+        let paths = translation_paths(&root, &primary.url, Some(&backup.url));
+        let reference = reference_run();
+        let (stage, translations) =
+            full_translation_stage(&paths, &full_capture_options(true), Some(&reference));
+        assert_eq!(stage.status, StageStatus::Ok, "{:?}", stage.error);
+        let data = stage.data.unwrap();
+        assert_eq!(data["translated"], 1);
+        assert_eq!(data["utterances"][0]["translation"]["provider"], "backup");
+        assert_eq!(primary.finish(), 1);
+        assert_eq!(backup.finish(), 1);
+        let text = serde_json::to_string(&data).unwrap();
+        assert!(!text.contains("sk-probe-primary"));
+        assert!(!text.contains("sk-probe-backup"));
+        assert_eq!(translations.len(), 1);
+    }
+
+    #[test]
+    fn total_provider_failure_is_a_sanitized_per_utterance_error() {
+        let root = TestRoot::new("full-translate-fail");
+        let primary = TestProvider::start(vec![(500, "boom".into())]);
+        let paths = translation_paths(&root, &primary.url, None);
+        let reference = reference_run();
+        let (stage, translations) =
+            full_translation_stage(&paths, &full_capture_options(true), Some(&reference));
+        // Provider failures are per-utterance data beside the preserved
+        // source text, never a stage failure and never a fallback.
+        assert_eq!(stage.status, StageStatus::Ok, "{:?}", stage.error);
+        let data = stage.data.unwrap();
+        assert_eq!(data["translated"], 0);
+        assert_eq!(data["failed"], 1);
+        assert_eq!(data["utterances"][0]["translation"], Value::Null);
+        let error = data["utterances"][0]["translationError"].as_str().unwrap();
+        assert!(error.contains("HTTP status 500"), "unexpected: {error}");
+        assert!(!error.contains("sk-probe-primary"));
+        let transcripts = reference_transcripts(Some(&reference), &translations);
+        assert_eq!(transcripts[0].report.text, "hello peer");
+        assert!(transcripts[0].translation.as_ref().unwrap().is_err());
+        assert_eq!(primary.finish(), 1);
+    }
+
+    // --- full mode: report structure ---
+
+    #[test]
+    fn full_mode_skips_the_matrix_stages_when_model_preparation_fails() {
+        let root = TestRoot::new("full-skip");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        let mut options = offline_capture_options(true, root.0.join("custom.gguf"));
+        options.full = true;
+        let mut builder = ReportBuilder::new("capture");
+        run_capture_command(&paths, &options, &mut builder);
+        let report = builder.build(json!({}));
+        let value = serde_json::to_value(&report).unwrap();
+        let stages = value["stages"].as_array().unwrap();
+        let names: Vec<&str> = stages
+            .iter()
+            .map(|stage| stage["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["models", "capture", "backends", "translation", "overlay"]
+        );
+        for stage in &stages[1..] {
+            assert_eq!(stage["status"], "skipped");
+        }
+    }
+
+    #[test]
+    fn the_full_report_has_per_backend_metrics_and_translation_status() {
+        let root = TestRoot::new("UserName-full-report");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        let sink = Rc::new(RefCell::new(Vec::new()));
+        let (mut adapter, mut pipeline) = capture_fixture(
+            vec![vec![vrchat_snapshot(100, 5)]],
+            vec![ok_start(vec![
+                mono_frame(&[0.5; 1536]),
+                PeerHelperEvent::TargetExited,
+            ])],
+            &[0.9, 0.9, 0.9],
+            CollectingTranscriber::new(Rc::clone(&sink)),
+        );
+        let outcome = run_capture_stage(&mut adapter, &mut pipeline, Duration::from_secs(60));
+        let utterances = collect_utterances(&outcome, &sink);
+        let (matrix, diagnostics) = backend_matrix(Ok(vec![
+            cpu_device(),
+            vulkan_device("GPU A", Some("0000:01:00.0")),
+        ]));
+        let results = run_backend_matrix(&matrix, &utterances, "en", |selection| match selection {
+            BackendSelection::Cpu => Ok(FakeMatrixModel::default()),
+            BackendSelection::Vulkan { .. } => {
+                Err("selected Vulkan device is unavailable".to_string())
+            }
+        });
+        let reference = results
+            .iter()
+            .position(|run| run.status != BackendRunStatus::Error)
+            .map(|index| &results[index]);
+        let (translation, _) =
+            full_translation_stage(&paths, &full_capture_options(false), reference);
+        let mut builder = ReportBuilder::new("capture");
+        builder.push(full_capture_stage(
+            &outcome,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            &utterances,
+        ));
+        builder.push(backends_stage(results, diagnostics, Duration::ZERO));
+        builder.push(translation);
+        let report = builder.build(log_refs(&paths));
+        assert_eq!(report.status, ReportStatus::Ok);
+        let value = serde_json::to_value(&report).unwrap();
+        let names: Vec<&str> = value["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|stage| stage["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["capture", "backends", "translation"]);
+        let capture = &value["stages"][0]["data"];
+        assert_eq!(capture["full"], true);
+        assert_eq!(capture["collectedUtterances"], 1);
+        assert!(capture.get("asr").is_none());
+        let backends = &value["stages"][1]["data"];
+        assert_eq!(backends["vulkanDevices"], 1);
+        assert_eq!(backends["results"][0]["id"], "cpu");
+        assert_eq!(backends["results"][0]["backend"], "cpu");
+        assert_eq!(backends["results"][0]["status"], "ok");
+        assert!(backends["results"][0]["loadMs"].as_u64().is_some());
+        assert_eq!(backends["results"][0]["utterances"][0]["text"], "en:1536");
+        assert!(
+            backends["results"][0]["meanRealTimeFactor"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert_eq!(backends["results"][1]["id"], "vulkan:0000:01:00.0");
+        assert_eq!(backends["results"][1]["deviceId"], "0000:01:00.0");
+        assert_eq!(backends["results"][1]["status"], "error");
+        assert_eq!(value["stages"][2]["status"], "skipped");
+        // Positive zeros only, and no absolute paths or user segments.
+        let text = serde_json::to_string(&value).unwrap();
+        assert!(!text.contains("-0.0"), "negative zero leaked: {text}");
+        assert!(!text.contains("UserName"), "user segment leaked: {text}");
+        assert!(!text.contains(":\\"), "absolute path leaked: {text}");
+    }
+
     // --- privacy ---
 
     /// A failing model destination (for example `InvalidDestination`) embeds
@@ -2584,6 +4035,8 @@ mod tests {
             backend: BackendSelection::Cpu,
             offline: false,
             model: None,
+            full: false,
+            translate: false,
             overlay: false,
         };
         let (stage, _, asr_path) = prepare_models(&paths, &options);
