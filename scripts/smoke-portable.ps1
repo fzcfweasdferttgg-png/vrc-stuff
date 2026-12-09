@@ -15,7 +15,9 @@
          anywhere, the main executable and the probe import transcribe.dll
          (dynamic-backends posture), ggml-vulkan.dll imports vulkan-1.dll,
          the app-local MSVC CRT runtime DLLs are bundled, and every CRT
-         import of a packaged binary is satisfied by a packaged DLL.
+         import of a packaged binary is satisfied in that binary's OWN
+         directory (Windows never searches the package root for a child in
+         overlay/ or native/peer_capture/).
       3. `hex-vrc status --json` runs in the clean copy and reports the
          expected schema, with portableRoot equal to the clean copy's var.
          Every child runs without HEX_VRC_DATA_DIR: the variable is stripped
@@ -50,8 +52,10 @@
 
     Self-test regressions run on every invocation: hidden files are
     manifested and hash-checked, hidden unlisted files are rejected,
-    non-ASCII filenames round-trip through the UTF-8 manifest, and a foreign
-    HEX_VRC_DATA_DIR is ignored by smoke children.
+    non-ASCII filenames round-trip through the UTF-8 manifest, a foreign
+    HEX_VRC_DATA_DIR is ignored by smoke children, and a synthetic
+    root-only CRT layout fails the directory-aware CRT check while the
+    corrected beside-the-child layout passes (dumpbin-gated).
 
     All child processes run with bounded timeouts; a crash (any exit code
     outside the controlled 0/1/2 set) fails the smoke.
@@ -131,6 +135,10 @@ $script:OverlayNoticeFiles = @(
 # overlay_protocol.rs: manifest contract v16 plus the execution, retry, and
 # speaker-identity capability contracts.
 $script:OverlayExpectedContractVersion = 16
+# The app-local MSVC CRT set every package bundles (see
+# scripts/package-portable.ps1); placement is directory-local because
+# Windows searches a process's own directory, never the package root.
+$script:CrtDlls = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
 
 function Write-Step {
     param([string]$Message)
@@ -325,6 +333,31 @@ function Get-Dependents {
     return $dependencies
 }
 
+# Directory-aware CRT satisfaction: a packaged binary's CRT imports must be
+# satisfied by files in the binary's OWN directory. Windows searches the
+# application's directory first, and a child process in a subdirectory (the
+# overlay child in overlay/, the peer-capture helper in native/peer_capture/)
+# never sees the package root, so a root-only CRT layout leaves those
+# children broken on a machine without the Visual C++ redist. Returns one
+# "<relative binary> -> <dll>" entry per unsatisfied import.
+function Get-UnsatisfiedCrtImports {
+    param([string]$Root, [string]$Dumpbin)
+    $rootPath = (Resolve-Path -LiteralPath $Root).Path
+    $failures = @()
+    $binaries = Get-ChildItem -LiteralPath $rootPath -Recurse -File -Force |
+        Where-Object { $_.Extension -in @('.exe', '.dll') }
+    foreach ($binary in $binaries) {
+        foreach ($dependency in (Get-Dependents -Dumpbin $Dumpbin -Binary $binary.FullName)) {
+            if ($dependency -notmatch '^(msvcp|vcruntime|vccorlib|concrt)140.*\.dll$') { continue }
+            if (-not (Test-Path -LiteralPath (Join-Path $binary.Directory.FullName $dependency) -PathType Leaf)) {
+                $relative = $binary.FullName.Substring($rootPath.Length).TrimStart('\', '/') -replace '\\', '/'
+                $failures += "$relative -> $dependency"
+            }
+        }
+    }
+    return $failures
+}
+
 function Test-ImportPosture {
     param([string]$Root, [string]$Dumpbin)
     # -Force: hidden binaries must be import-checked too.
@@ -374,19 +407,11 @@ function Test-ImportPosture {
     Add-Result 'peer-capture helper imports vcruntime140.dll' `
         ($null -ne $helperDeps -and $helperDeps -contains 'vcruntime140.dll')
 
-    # Every CRT import of a packaged binary must resolve to a packaged DLL:
-    # a CRT import that is only satisfied by the build machine's installed
-    # redist would break the package on a clean machine.
-    $unsatisfiedCrt = @()
-    foreach ($binaryName in $dependencyMap.Keys) {
-        foreach ($dependency in $dependencyMap[$binaryName]) {
-            if ($dependency -match '^(msvcp|vcruntime|vccorlib|concrt)140.*\.dll$' -and
-                -not $dependencyMap.ContainsKey($dependency)) {
-                $unsatisfiedCrt += "$binaryName -> $dependency"
-            }
-        }
-    }
-    Add-Result 'CRT imports of packaged binaries are satisfied in the package' `
+    # Every CRT import must be satisfied in the binary's own directory (see
+    # Get-UnsatisfiedCrtImports): a CRT import only satisfied by the build
+    # machine's installed redist would break the package on a clean machine.
+    $unsatisfiedCrt = @(Get-UnsatisfiedCrtImports -Root $Root -Dumpbin $Dumpbin)
+    Add-Result 'CRT imports of packaged binaries are satisfied beside each binary' `
         ($unsatisfiedCrt.Count -eq 0) ($unsatisfiedCrt -join ', ')
 }
 
@@ -563,6 +588,15 @@ function Test-OverlayChild {
     Add-Result "$Label`: overlay licenses and NOTICE ship" ($missingNotices.Count -eq 0) `
         ("missing: [{0}]" -f ($missingNotices -join ', '))
 
+    # The child is its own process and imports all three CRT DLLs: Windows
+    # searches overlay/, not the package root, so the CRT must sit beside the
+    # child (directory-local rule; the dumpbin-based per-binary check in
+    # Test-ImportPosture enforces the same for every binary).
+    $missingCrt = @($script:CrtDlls | Where-Object {
+        -not (Test-Path -LiteralPath (Join-Path $overlayDir $_) -PathType Leaf) })
+    Add-Result "$Label`: overlay child has the app-local CRT beside it" ($missingCrt.Count -eq 0) `
+        ("missing: [{0}]" -f ($missingCrt -join ', '))
+
     $childExe = Join-Path $overlayDir 'PuriPulyHeartOverlay.exe'
     $version = Invoke-Native -FilePath $childExe -Arguments @('--version') `
         -TimeoutMs $script:StatusTimeoutMs
@@ -732,6 +766,37 @@ function Test-IntegrityRegressions {
         ($report.Missing -join ', '), ($report.Mismatched -join ', '), ($report.Unlisted -join ', '))
 }
 
+# Directory-aware CRT regression on a synthetic layout built from real
+# packaged binaries: a root-only CRT layout must FAIL the check for a child
+# in a subdirectory, and the corrected layout (the same CRT beside the
+# child) must pass. Uses the peer-capture helper as the subdirectory child
+# because it imports vcruntime140.dll and ships in every package. Gated on
+# dumpbin like the import posture checks.
+function Test-CrtLayoutRegression {
+    param([string]$WorkDir, [string]$PackageRoot, [string]$Dumpbin)
+    $helperSource = Join-Path $PackageRoot 'native\peer_capture\hex-vrc-peer-capture.exe'
+    if (-not (Test-Path -LiteralPath $helperSource -PathType Leaf)) {
+        Fail "the packaged peer-capture helper is missing: $helperSource"
+    }
+    $layout = Join-Path $WorkDir 'crt-layout'
+    $subDir = Join-Path $layout 'sub'
+    New-Item -ItemType Directory -Path $subDir -Force | Out-Null
+    # Root-only CRT: the subdirectory child must be reported unsatisfied.
+    foreach ($dll in $script:CrtDlls) {
+        Copy-Item -LiteralPath (Join-Path $PackageRoot $dll) -Destination $layout
+    }
+    Copy-Item -LiteralPath $helperSource -Destination $subDir
+    $rootOnly = @(Get-UnsatisfiedCrtImports -Root $layout -Dumpbin $Dumpbin)
+    $expectedFailure = 'sub/hex-vrc-peer-capture.exe -> vcruntime140.dll'
+    Add-Result 'self-test: root-only CRT layout fails for a subdirectory child' `
+        ($rootOnly -contains $expectedFailure) ($rootOnly -join ', ')
+    # Corrected layout: the same CRT beside the child satisfies the import.
+    Copy-Item -LiteralPath (Join-Path $PackageRoot 'vcruntime140.dll') -Destination $subDir
+    $corrected = @(Get-UnsatisfiedCrtImports -Root $layout -Dumpbin $Dumpbin)
+    Add-Result 'self-test: CRT beside the child passes the directory-aware check' `
+        ($corrected.Count -eq 0) ($corrected -join ', ')
+}
+
 # ---------------------------------------------------------------------------
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
@@ -782,8 +847,11 @@ $dumpbin = Find-Dumpbin -Override $DumpbinPath
 if ($dumpbin) {
     Write-Step "Checking import posture with $dumpbin"
     Test-ImportPosture -Root $baseline -Dumpbin $dumpbin
+    Write-Step 'Running the directory-aware CRT layout regression'
+    Test-CrtLayoutRegression -WorkDir (Join-Path $SmokeRoot 'self-tests') `
+        -PackageRoot $PackageDir -Dumpbin $dumpbin
 } else {
-    Write-Host '  [SKIP] dumpbin not found; import posture checks skipped'
+    Write-Host '  [SKIP] dumpbin not found; import posture and CRT layout regression checks skipped'
 }
 
 $tinyWav = Join-Path $SmokeRoot 'tiny.wav'

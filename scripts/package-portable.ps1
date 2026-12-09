@@ -45,6 +45,14 @@
     the Visual Studio license terms and listed in the bundled Redist.txt, so
     no CRT license text is fabricated.
 
+    CRT placement is directory-local: Windows searches a process's own
+    directory, never the package root, so each child process gets the CRT it
+    imports beside its own executable — the peer-capture helper gets
+    vcruntime140.dll in native/peer_capture/, and the overlay child (which
+    imports all three) gets the full set in overlay/. The overlay source
+    package allowlist is unchanged; those copies come from the same validated
+    Visual Studio redist folder as the root set.
+
     With -IncludeProbe the optional hex-vrc-probe.exe diagnostics component is
     added beside the main executable (where probe_client.rs looks for it).
 
@@ -507,6 +515,10 @@ Copy-Item -LiteralPath (Join-Path $vadAssets 'NOTICE.md') -Destination $vadDest
 $helperDest = Join-Path $OutputDir 'native/peer_capture'
 New-Item -ItemType Directory -Path $helperDest -Force | Out-Null
 Copy-Item -LiteralPath $helperExe -Destination $helperDest
+# The helper is its own process and imports vcruntime140.dll: Windows
+# searches ITS directory, not the package root, so the same validated CRT
+# file ships beside it (directory-local CRT rule).
+Copy-Item -LiteralPath (Join-Path $crtDir 'vcruntime140.dll') -Destination $helperDest
 
 foreach ($notice in $noticeFiles) {
     Copy-Item -LiteralPath (Join-Path $repoRoot $notice) -Destination $OutputDir
@@ -521,6 +533,13 @@ Copy-Item -LiteralPath (Join-Path $transcribeCppSource 'THIRD-PARTY-LICENSES.md'
 if ($IncludeOverlay) {
     Write-Step 'Copying the validated overlay child into overlay/'
     Copy-OverlayChild -Source $OverlaySource -PackageRoot $OutputDir
+    # The overlay child is its own process and imports all three CRT DLLs:
+    # Windows searches overlay/, not the package root, so the same validated
+    # CRT files ship beside it. The overlay source allowlist is unchanged;
+    # these copies come from the Visual Studio redist like the root set.
+    foreach ($dll in $script:CrtDlls) {
+        Copy-Item -LiteralPath (Join-Path $crtDir $dll) -Destination (Join-Path $OutputDir 'overlay')
+    }
 }
 
 Write-Step 'Sweeping the package for forbidden content'
@@ -537,6 +556,8 @@ Write-Output "Package:  $OutputDir"
 Write-Output "Files:    $manifestLines (plus SHA256SUMS.txt)"
 Write-Output "Bytes:    $totalBytes"
 Write-Output "Manifest: $manifestPath"
-Write-Output 'CRT:      app-local MSVC runtime bundled (msvcp140/vcruntime140/vcruntime140_1 + Microsoft Redist.txt notice)'
+$crtLocations = @('root', 'native/peer_capture')
+if ($IncludeOverlay) { $crtLocations += 'overlay' }
+Write-Output "CRT:      app-local MSVC runtime beside each binary ($($crtLocations -join ', ')) + Microsoft Redist.txt notice"
 Write-Output "Probe:    $(if ($IncludeProbe) { 'included' } else { 'not included' })"
 Write-Output "Overlay:  $(if ($IncludeOverlay) { 'included (overlay/, pinned SHA-256 validated)' } else { 'not included' })"
