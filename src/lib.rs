@@ -13,6 +13,9 @@ pub mod peer_capture;
 pub mod peer_native;
 pub mod peer_pipeline;
 pub mod peer_resolver;
+#[cfg(feature = "probe")]
+pub mod probe;
+pub mod probe_client;
 pub mod prompt;
 pub mod resample;
 pub mod runtime;

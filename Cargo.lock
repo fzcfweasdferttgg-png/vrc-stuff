@@ -381,6 +381,7 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "flexi_logger",
+ "hex-vrc-peer-capture",
  "hound",
  "jiff",
  "log",
@@ -394,6 +395,16 @@ dependencies = [
  "transcribe-cpp",
  "ureq",
  "windows-version",
+]
+
+[[package]]
+name = "hex-vrc-peer-capture"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

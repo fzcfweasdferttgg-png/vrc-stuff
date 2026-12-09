@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use transcribe_cpp::{
-    Backend, BackendMask, CancelToken, Feature, Model, ModelOptions, RunOptions, Session,
-    TimestampKind, devices, init_backends_with,
+    Backend, BackendMask, CancelToken, DeviceType, Feature, Model, ModelOptions, RunOptions,
+    Session, TimestampKind, devices, init_backends_with,
 };
 
 use crate::resample::TARGET_SAMPLE_RATE;
@@ -15,6 +15,49 @@ use crate::resample::TARGET_SAMPLE_RATE;
 pub enum BackendSelection {
     Cpu,
     Vulkan { device_id: Option<String> },
+}
+
+/// One enumerated compute device, for diagnostics and status reporting.
+/// Registry indices are deliberately omitted: they are not stable across
+/// processes, and [`DeviceSummary::device_id`] is the persistent identity.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSummary {
+    pub name: String,
+    pub description: String,
+    pub kind: String,
+    pub device_type: String,
+    pub device_id: Option<String>,
+    pub memory_total: u64,
+    pub memory_free: u64,
+}
+
+/// Enumerate the registered compute devices (CPU and, when a driver is
+/// present, Vulkan) through the safe transcribe.cpp device API. Backend
+/// registration completes once before enumeration; a machine without a
+/// Vulkan driver simply reports no Vulkan devices.
+pub fn enumerate_devices() -> Result<Vec<DeviceSummary>, String> {
+    ensure_backends()?;
+    Ok(devices().into_iter().map(device_summary).collect())
+}
+
+fn device_summary(device: transcribe_cpp::Device) -> DeviceSummary {
+    let device_type = match device.device_type {
+        DeviceType::Cpu => "cpu",
+        DeviceType::Gpu => "gpu",
+        DeviceType::Igpu => "igpu",
+        DeviceType::Accel => "accel",
+        DeviceType::Unknown => "unknown",
+    };
+    DeviceSummary {
+        name: device.name,
+        description: device.description,
+        kind: device.kind,
+        device_type: device_type.into(),
+        device_id: device.device_id,
+        memory_total: device.memory_total,
+        memory_free: device.memory_free,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -174,5 +217,19 @@ mod tests {
         assert!(validate_samples(&[]).is_err());
         assert!(validate_samples(&[0.0, f32::INFINITY]).is_err());
         assert!(validate_samples(&[0.0, 0.1]).is_ok());
+    }
+
+    #[test]
+    fn device_enumeration_reports_well_formed_devices_when_backends_initialize() {
+        // Backend availability is host-dependent (a Vulkan driver may be
+        // absent), so only the shape of a successful enumeration is pinned.
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        for device in &devices {
+            assert!(!device.name.is_empty());
+            assert!(!device.kind.is_empty());
+            assert!(!device.device_type.is_empty());
+        }
     }
 }

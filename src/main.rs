@@ -20,6 +20,7 @@ use hex_vrc::peer_native::{
 };
 use hex_vrc::peer_pipeline::{PeerPipeline, PeerTranscript, load as load_peer_pipeline};
 use hex_vrc::peer_resolver::{PeerResolver, ProcessSnapshotPort};
+use hex_vrc::probe_client::{self, ProbeMode, ProbeRequest};
 use hex_vrc::prompt::{InputChannel, PromptSet};
 use hex_vrc::resample::resample;
 use hex_vrc::scene_log::{SceneLogConfig, SceneLogWorker, default_vrchat_log_directory};
@@ -62,6 +63,8 @@ enum Command {
         helper: Option<PathBuf>,
         translate: bool,
     },
+    /// Passthrough to the optional external hex-vrc-probe component.
+    Probe(ProbeRequest),
 }
 
 fn main() -> ExitCode {
@@ -74,8 +77,31 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(command) {
-        Ok(()) => ExitCode::SUCCESS,
+    match command {
+        Command::Probe(request) => run_probe_passthrough(&request),
+        command => match run(command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("hex-vrc: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+/// Run the optional external probe and pass through its exit code. A missing
+/// probe or a failed supervision is a clear error that affects nothing else;
+/// the probe is never started except by this explicit command.
+fn run_probe_passthrough(request: &ProbeRequest) -> ExitCode {
+    let paths = match AppPaths::discover() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("hex-vrc: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match probe_client::run(request, &paths) {
+        Ok(code) => code,
         Err(error) => {
             eprintln!("hex-vrc: {error}");
             ExitCode::FAILURE
@@ -92,8 +118,63 @@ fn parse_command(arguments: &[String]) -> Result<Command, String> {
         [command, ..] if command == "prepare" => parse_prepare(&arguments[1..]),
         [command, ..] if command == "transcribe" => parse_transcribe(&arguments[1..]),
         [command, ..] if command == "peer-transcribe" => parse_peer_transcribe(&arguments[1..]),
+        [command, ..] if command == "probe" => parse_probe(&arguments[1..]),
         _ => Err(format!("unsupported arguments: {}", arguments.join(" "))),
     }
+}
+
+/// `probe [system|capture]`: typed passthrough to the optional external
+/// hex-vrc-probe component. Only the argument shape is parsed here; option
+/// values are forwarded verbatim and validated by the probe itself, so its
+/// JSON report and exit-code contract pass through unchanged.
+fn parse_probe(arguments: &[String]) -> Result<Command, String> {
+    let mut request = ProbeRequest::default();
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "system" if index == 0 => {
+                request.mode = ProbeMode::System;
+                index += 1;
+            }
+            "capture" if index == 0 => {
+                request.mode = ProbeMode::Capture;
+                index += 1;
+            }
+            "--language" => {
+                request.language = Some(required_value(arguments, index, "--language")?.to_owned());
+                index += 2;
+            }
+            "--duration" => {
+                let value = required_value(arguments, index, "--duration")?;
+                request.duration = Some(parse_whole_seconds(value, "--duration")?);
+                index += 2;
+            }
+            "--output" => {
+                request.output = Some(PathBuf::from(required_value(arguments, index, "--output")?));
+                index += 2;
+            }
+            "--timeout" => {
+                let value = required_value(arguments, index, "--timeout")?;
+                let seconds = parse_whole_seconds(value, "--timeout")?;
+                if seconds == 0 || seconds > probe_client::MAX_TIMEOUT.as_secs() {
+                    return Err(format!(
+                        "--timeout must be between 1 and {} seconds",
+                        probe_client::MAX_TIMEOUT.as_secs()
+                    ));
+                }
+                request.timeout = Duration::from_secs(seconds);
+                index += 2;
+            }
+            value => return Err(format!("unknown probe option: {value}")),
+        }
+    }
+    Ok(Command::Probe(request))
+}
+
+fn parse_whole_seconds(value: &str, option: &str) -> Result<u64, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{option} is not a whole number of seconds: {value}"))
 }
 
 fn parse_prepare(arguments: &[String]) -> Result<Command, String> {
@@ -356,6 +437,12 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Command::Help => print_usage(),
         Command::Version => println!("{}", env!("CARGO_PKG_VERSION")),
+        // The probe passthrough returns the child's exit code and is
+        // dispatched in main() before run(); reaching this arm is a
+        // composition error, not a user error.
+        Command::Probe(_) => {
+            return Err("the probe passthrough is dispatched before run".into());
+        }
         Command::StatusJson => {
             let paths = AppPaths::discover()?;
             println!(
@@ -1363,7 +1450,7 @@ fn language_name(code: &str) -> String {
 
 fn print_usage() {
     println!(
-        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] [--translate] [--osc [--osc-address <addr>]] <wav>\n  hex-vrc peer-transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--duration <seconds>] [--helper <path>] [--translate]\n\n--translate opts into the translation stage (self pipeline requires --vad).\nPrimary/backup providers come from translation.providers in the portable\nsettings.json and API keys from secrets.json; keys are never CLI arguments.\nWith --translate the VRChat scene (People: N) is read read-only from\nVRChat's own output_log files when available; without it no VRChat log is\nread. --osc publishes Chatbox-eligible self text to VRChat (default 127.0.0.1:9000).\npeer-transcribe captures VRChat process audio through the native peer capture\nhelper for a bounded duration (default 10 s, max 300 s) and prints peer\nsource-text JSON. Peer translation is separately opt-in: without --translate\nno peer text leaves the machine, and with it the peer target language comes\nfrom translation.peer_target_language (default: the Windows system language).\nPeer output is never sent to OSC.",
+        "Hex VRC {}\n\nUsage:\n  hex-vrc status --json\n  hex-vrc --version\n  hex-vrc prepare <model-id> [--source huggingface|modelscope]\n  hex-vrc transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--vad] [--translate] [--osc [--osc-address <addr>]] <wav>\n  hex-vrc peer-transcribe --model <gguf> --language <code> [--backend cpu|vulkan] [--device <pci-id>] [--duration <seconds>] [--helper <path>] [--translate]\n  hex-vrc probe [system|capture] [--language <code>] [--duration <seconds>] [--output <report.json>] [--timeout <seconds>]\n\n--translate opts into the translation stage (self pipeline requires --vad).\nPrimary/backup providers come from translation.providers in the portable\nsettings.json and API keys from secrets.json; keys are never CLI arguments.\nWith --translate the VRChat scene (People: N) is read read-only from\nVRChat's own output_log files when available; without it no VRChat log is\nread. --osc publishes Chatbox-eligible self text to VRChat (default 127.0.0.1:9000).\npeer-transcribe captures VRChat process audio through the native peer capture\nhelper for a bounded duration (default 10 s, max 300 s) and prints peer\nsource-text JSON. Peer translation is separately opt-in: without --translate\nno peer text leaves the machine, and with it the peer target language comes\nfrom translation.peer_target_language (default: the Windows system language).\nPeer output is never sent to OSC.\nprobe runs the optional hex-vrc-probe component (found beside the executable\nor under native/probe/) as a supervised child and passes through its JSON\nreport and exit code; the probe is never started automatically, and a missing\nprobe is a clear optional-component error that affects nothing else.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -1419,6 +1506,49 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn probe_passthrough_parses_mode_and_typed_options() {
+        assert_eq!(
+            parse_command(&["probe".into()]),
+            Ok(Command::Probe(ProbeRequest::default()))
+        );
+        assert_eq!(
+            parse_command(&["probe".into(), "system".into()]),
+            Ok(Command::Probe(ProbeRequest::default()))
+        );
+        let parsed = parse_command(&[
+            "probe".into(),
+            "capture".into(),
+            "--language".into(),
+            "ko".into(),
+            "--duration".into(),
+            "45".into(),
+            "--output".into(),
+            "out/report.json".into(),
+            "--timeout".into(),
+            "120".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Command::Probe(ProbeRequest {
+                mode: ProbeMode::Capture,
+                language: Some("ko".into()),
+                duration: Some(45),
+                output: Some(PathBuf::from("out/report.json")),
+                timeout: Duration::from_secs(120),
+            })
+        );
+        // Values are forwarded verbatim (the probe validates them), but the
+        // argument shape itself is checked here.
+        assert!(parse_command(&["probe".into(), "--duration".into(), "abc".into()]).is_err());
+        assert!(parse_command(&["probe".into(), "--timeout".into(), "0".into()]).is_err());
+        assert!(parse_command(&["probe".into(), "--timeout".into(), "999999".into()]).is_err());
+        assert!(parse_command(&["probe".into(), "--bogus".into()]).is_err());
+        assert!(parse_command(&["probe".into(), "system".into(), "extra".into()]).is_err());
+        assert!(parse_command(&["probe".into(), "capture".into(), "capture".into()]).is_err());
     }
 
     #[test]

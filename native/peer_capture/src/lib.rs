@@ -18,13 +18,20 @@
 //! diagnostics go to stderr only.
 //!
 //! Unlike the main hex-vrc crate, this crate permits `unsafe`: it is the
-//! native boundary. Unsafe code is confined to [`capture`] and the Win32 part
-//! of [`processes`]; the protocol, session, and identity logic are safe and
-//! unit-tested without audio hardware.
+//! native boundary. Unsafe code is confined to [`capture`], the Win32 part of
+//! [`processes`], and the Win32 part of [`host`]; the protocol, session, and
+//! identity logic are safe and unit-tested without audio hardware.
+//!
+//! [`runner::run_cli`] is the public entry point shared by the standalone
+//! binary and the optional single-file `hex-vrc-probe` build, which
+//! dispatches its own `list-processes`/`capture` child invocations to it.
+//! [`host`] holds the safe best-effort host queries (file versions, physical
+//! memory) that the safe main crate cannot perform itself.
 
 pub mod cli;
 pub mod envelope;
 pub mod frame;
+pub mod host;
 pub mod messages;
 pub mod processes;
 pub mod protocol;
@@ -32,3 +39,9 @@ pub mod session;
 
 #[cfg(windows)]
 pub mod capture;
+
+#[cfg(windows)]
+pub mod runner;
+
+#[cfg(windows)]
+pub use runner::run_cli;

@@ -1,0 +1,1895 @@
+//! Optional single-file diagnostics probe (`hex-vrc-probe`), built only with
+//! the `probe` Cargo feature. It produces one atomic machine-readable JSON
+//! report on arbitrary Windows machines so a user can share structured
+//! metrics without a debugger.
+//!
+//! Two commands:
+//!
+//! - `system` (the default) is lightweight local diagnostics: executable
+//!   provenance, OS/compute information, Vulkan/device availability through
+//!   the safe transcribe.cpp API, a process-table snapshot (which also
+//!   exercises the single-file helper dispatch), SteamVR runtime component
+//!   versions, and installed-model presence. No model downloads and no
+//!   VRChat are required.
+//! - `capture` is the explicit full peer smoke: exact catalog model
+//!   verification/download (unless `--offline` or `--model`), then a bounded
+//!   VRChat process capture through the peer pipeline, reporting capture
+//!   format/counts/drops/discontinuities and ASR RTF with the intended
+//!   transcript results.
+//!
+//! Single-file design: the probe links the native helper crate and answers
+//! the helper's `list-processes` and `capture --pid ... --create-time ...`
+//! subcommands itself by dispatching to [`hex_vrc_peer_capture::run_cli`], so
+//! the child process the capture adapters spawn is the same `current_exe`.
+//! The unsafe native boundary stays inside the native crate; this module is
+//! safe Rust.
+//!
+//! Privacy contract: the report never contains usernames, account IDs,
+//! serial numbers, secrets, registry data, or absolute paths (portable
+//! references are relative to the `var` root), nothing is uploaded, and
+//! transcripts are never written to diagnostic logs — the capture report is
+//! the only place intended transcript results appear. Probe stdout carries
+//! one concise status/path line; diagnostics go to the portable JSON log.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::artifact::verify_file;
+use crate::durable;
+use crate::logging::Logging;
+use crate::model_catalog::{
+    ModelDefinition, ModelId, PreparationAction, SILERO_VAD_62, WHISPER_LARGE_V3_TURBO, prepare,
+};
+use crate::model_download::ModelProvider;
+use crate::paths::AppPaths;
+use crate::peer_capture::{
+    PeerCaptureAdapter, PeerCaptureHelperFactory, PeerCaptureStarted, PeerRunEnd,
+    PeerSampleEncoding,
+};
+use crate::peer_native::{NativePeerFactory, NativeProcessSnapshotPort, detect_platform_support};
+use crate::peer_pipeline::{PeerPipeline, PeerTranscript};
+use crate::peer_resolver::{
+    PeerResolver, ProcessSnapshot, ProcessSnapshotPort, executable_basename, is_vrchat_executable,
+};
+use crate::self_pipeline::{SpeechTranscriber, default_vad_path};
+use crate::settings::SettingsStore;
+use crate::transcribe::{BackendSelection, enumerate_devices};
+use crate::vad_runtime::FrameEngine;
+
+/// Schema identifier of the probe report.
+pub const REPORT_SCHEMA: &str = "hex-vrc-probe-report-v1";
+
+/// Default report file name inside the portable `var` root.
+const DEFAULT_REPORT_NAME: &str = "probe-report.json";
+
+/// Default ASR language for the capture smoke; overridable with `--language`.
+const DEFAULT_LANGUAGE: &str = "en";
+
+/// Default and maximum bounded capture duration for `capture`.
+const DEFAULT_DURATION_SECONDS: u64 = 10;
+const MAX_DURATION_SECONDS: u64 = 300;
+
+/// Pause between nonblocking capture polls.
+const PEER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Longest diagnostic string placed in the report; truncation is marked.
+const MAX_ERROR_CHARS: usize = 300;
+
+/// Most pipeline error strings kept in the capture stage; further failures
+/// are counted so a persistently failing stage cannot grow the JSON.
+const MAX_PIPELINE_ERRORS: usize = 8;
+
+/// SteamVR runtime components discovered by image name in the process table.
+const STEAMVR_IMAGES: [&str; 3] = ["vrserver.exe", "vrcompositor.exe", "vrmonitor.exe"];
+
+/// Most SteamVR component rows kept in the report.
+const MAX_STEAMVR_COMPONENTS: usize = 8;
+
+/// Overall report status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportStatus {
+    Ok,
+    Error,
+}
+
+/// Per-stage status. `skipped` marks an optional stage that was not run
+/// because a prerequisite failed; absence (for example SteamVR not running)
+/// is data inside an `ok` stage, never an error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StageStatus {
+    Ok,
+    Error,
+    Skipped,
+}
+
+/// One timed stage of the report.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stage {
+    pub name: &'static str,
+    pub status: StageStatus,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl Stage {
+    fn ok(name: &'static str, duration: Duration, data: Value) -> Self {
+        Self {
+            name,
+            status: StageStatus::Ok,
+            duration_ms: millis(duration),
+            error: None,
+            data: Some(data),
+        }
+    }
+
+    fn failed(name: &'static str, duration: Duration, error: &str, data: Option<Value>) -> Self {
+        Self {
+            name,
+            status: StageStatus::Error,
+            duration_ms: millis(duration),
+            error: Some(sanitize_error(error)),
+            data,
+        }
+    }
+
+    fn skipped(name: &'static str, reason: &str) -> Self {
+        Self {
+            name,
+            status: StageStatus::Skipped,
+            duration_ms: 0,
+            error: Some(sanitize_error(reason)),
+            data: None,
+        }
+    }
+}
+
+/// The atomic machine-readable probe report.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeReport {
+    pub schema: &'static str,
+    pub status: ReportStatus,
+    pub command: &'static str,
+    pub started_at: String,
+    pub finished_at: String,
+    pub duration_ms: u64,
+    pub stages: Vec<Stage>,
+    /// Portable log references relative to the `var` root.
+    pub logs: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Accumulates timed stages and computes the overall status.
+pub struct ReportBuilder {
+    command: &'static str,
+    started_at: jiff::Timestamp,
+    started: Instant,
+    stages: Vec<Stage>,
+}
+
+impl ReportBuilder {
+    pub fn new(command: &'static str) -> Self {
+        Self {
+            command,
+            started_at: jiff::Timestamp::now(),
+            started: Instant::now(),
+            stages: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, stage: Stage) {
+        self.stages.push(stage);
+    }
+
+    pub fn build(self, logs: Value) -> ProbeReport {
+        let failures: Vec<&str> = self
+            .stages
+            .iter()
+            .filter(|stage| stage.status == StageStatus::Error)
+            .filter_map(|stage| stage.error.as_deref())
+            .collect();
+        let status = if failures.is_empty() {
+            ReportStatus::Ok
+        } else {
+            ReportStatus::Error
+        };
+        let error = if failures.is_empty() {
+            None
+        } else {
+            Some(sanitize_error(&failures.join("; ")))
+        };
+        ProbeReport {
+            schema: REPORT_SCHEMA,
+            status,
+            command: self.command,
+            started_at: self.started_at.to_string(),
+            finished_at: jiff::Timestamp::now().to_string(),
+            duration_ms: millis(self.started.elapsed()),
+            stages: self.stages,
+            logs,
+            error,
+        }
+    }
+}
+
+/// A parsed probe invocation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProbeCommand {
+    Help,
+    Version,
+    System { output: Option<PathBuf> },
+    Capture(CaptureOptions),
+}
+
+/// Options of the explicit peer capture smoke.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptureOptions {
+    pub language: String,
+    pub duration: Duration,
+    pub output: Option<PathBuf>,
+    pub backend: BackendSelection,
+    /// Verify installed models only; never download.
+    pub offline: bool,
+    /// Custom ASR GGUF path; skips ASR catalog preparation.
+    pub model: Option<PathBuf>,
+}
+
+/// What one probe invocation dispatches to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Dispatch {
+    /// A probe command (`system`/`capture`/help/version).
+    Probe(ProbeCommand),
+    /// A native helper subcommand (`list-processes`, or `capture` with
+    /// `--pid`): forward the original arguments to the native CLI entry
+    /// point so the child process is this same executable.
+    Helper,
+}
+
+/// Route one invocation. The helper's `capture` is distinguished from the
+/// probe's `capture` command by its mandatory `--pid`; the two argument
+/// shapes never overlap.
+pub fn dispatch(args: &[String]) -> Result<Dispatch, String> {
+    match args.first().map(String::as_str) {
+        Some("list-processes") => Ok(Dispatch::Helper),
+        Some("capture") if args.iter().any(|argument| argument == "--pid") => Ok(Dispatch::Helper),
+        _ => parse_command(args).map(Dispatch::Probe),
+    }
+}
+
+/// Parse a probe command (never a helper subcommand).
+pub fn parse_command(args: &[String]) -> Result<ProbeCommand, String> {
+    match args.first().map(String::as_str) {
+        None => Ok(ProbeCommand::System { output: None }),
+        Some("--help" | "-h") if args.len() == 1 => Ok(ProbeCommand::Help),
+        Some("--version") if args.len() == 1 => Ok(ProbeCommand::Version),
+        Some("system") => parse_system(&args[1..]),
+        Some("capture") => parse_capture(&args[1..]),
+        Some(other) => Err(format!("unknown command: {other}")),
+    }
+}
+
+fn parse_system(args: &[String]) -> Result<ProbeCommand, String> {
+    let mut output = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--output" => {
+                output = Some(PathBuf::from(required_value(args, index, "--output")?));
+                index += 2;
+            }
+            value => return Err(format!("unknown option for system: {value}")),
+        }
+    }
+    Ok(ProbeCommand::System { output })
+}
+
+fn parse_capture(args: &[String]) -> Result<ProbeCommand, String> {
+    let mut options = CaptureOptions {
+        language: DEFAULT_LANGUAGE.into(),
+        duration: Duration::from_secs(DEFAULT_DURATION_SECONDS),
+        output: None,
+        backend: BackendSelection::Cpu,
+        offline: false,
+        model: None,
+    };
+    let mut backend = "cpu";
+    let mut device = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--language" => {
+                options.language = required_value(args, index, "--language")?.to_owned();
+                index += 2;
+            }
+            "--duration" => {
+                options.duration = parse_duration(required_value(args, index, "--duration")?)?;
+                index += 2;
+            }
+            "--output" => {
+                options.output = Some(PathBuf::from(required_value(args, index, "--output")?));
+                index += 2;
+            }
+            "--backend" => {
+                backend = required_value(args, index, "--backend")?;
+                index += 2;
+            }
+            "--device" => {
+                device = Some(required_value(args, index, "--device")?.to_owned());
+                index += 2;
+            }
+            "--model" => {
+                options.model = Some(PathBuf::from(required_value(args, index, "--model")?));
+                index += 2;
+            }
+            "--offline" => {
+                options.offline = true;
+                index += 1;
+            }
+            value => return Err(format!("unknown option for capture: {value}")),
+        }
+    }
+    options.backend = parse_backend(backend, device)?;
+    Ok(ProbeCommand::Capture(options))
+}
+
+fn required_value<'a>(args: &'a [String], index: usize, option: &str) -> Result<&'a str, String> {
+    args.get(index + 1)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{option} requires a value"))
+}
+
+/// The bounded capture duration: whole seconds within
+/// `1..=MAX_DURATION_SECONDS`, mirroring `peer-transcribe`.
+fn parse_duration(value: &str) -> Result<Duration, String> {
+    let seconds: u64 = value
+        .parse()
+        .map_err(|_| format!("--duration is not a whole number of seconds: {value}"))?;
+    if !(1..=MAX_DURATION_SECONDS).contains(&seconds) {
+        return Err(format!(
+            "--duration must be between 1 and {MAX_DURATION_SECONDS} seconds"
+        ));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+/// The shared `--backend`/`--device` contract: CPU is the baseline, Vulkan
+/// takes an optional persistent PCI device id, and a device without Vulkan
+/// is a usage error rather than a silent CPU fallback.
+fn parse_backend(backend: &str, device: Option<String>) -> Result<BackendSelection, String> {
+    match backend {
+        "cpu" if device.is_none() => Ok(BackendSelection::Cpu),
+        "cpu" => Err("--device requires --backend vulkan".into()),
+        "vulkan" => Ok(BackendSelection::Vulkan { device_id: device }),
+        _ => Err("backend must be cpu or vulkan".into()),
+    }
+}
+
+/// Binary entry point: dispatch helper subcommands to the native CLI and
+/// probe commands to [`run`].
+pub fn main_entry() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match dispatch(&args) {
+        Ok(Dispatch::Helper) => run_helper(&args),
+        Ok(Dispatch::Probe(command)) => run(command),
+        Err(message) => {
+            eprintln!("{message}\n");
+            print_usage();
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run_helper(args: &[String]) -> ExitCode {
+    hex_vrc_peer_capture::run_cli(args)
+}
+
+#[cfg(not(windows))]
+fn run_helper(_args: &[String]) -> ExitCode {
+    eprintln!("hex-vrc-probe: the native capture helper requires Windows");
+    ExitCode::from(3)
+}
+
+fn run(command: ProbeCommand) -> ExitCode {
+    match command {
+        ProbeCommand::Help => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        ProbeCommand::Version => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        ProbeCommand::System { output } => run_report("system", output, |paths, builder| {
+            collect_common_stages(builder);
+            builder.push(models_presence_stage(paths));
+        }),
+        ProbeCommand::Capture(options) => {
+            let output = options.output.clone();
+            run_report("capture", output, move |paths, builder| {
+                collect_common_stages(builder);
+                run_capture_command(paths, &options, builder);
+            })
+        }
+    }
+}
+
+/// Shared report lifecycle: portable paths, best-effort portable logging,
+/// stage collection, atomic write, and the concise stdout status line.
+/// Early failures still produce a report whenever a path to write it exists.
+fn run_report(
+    command: &'static str,
+    output: Option<PathBuf>,
+    collect: impl FnOnce(&AppPaths, &mut ReportBuilder),
+) -> ExitCode {
+    let (paths, paths_error) = match AppPaths::discover() {
+        Ok(paths) => (paths, None),
+        Err(error) => {
+            let fallback = std::env::var_os("HEX_VRC_DATA_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("var"));
+            (
+                AppPaths::under_root(fallback),
+                Some(format!(
+                    "the portable paths could not be discovered: {error}"
+                )),
+            )
+        }
+    };
+    let _logging = ProbeLogging::start(&paths);
+    let output = match output {
+        Some(output) => match validate_output_path(&output, &paths) {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("hex-vrc-probe: {error}");
+                return ExitCode::from(2);
+            }
+        },
+        None => paths.portable_root.join(DEFAULT_REPORT_NAME),
+    };
+    let mut builder = ReportBuilder::new(command);
+    if let Some(error) = paths_error {
+        builder.push(Stage::failed("paths", Duration::ZERO, &error, None));
+    }
+    collect(&paths, &mut builder);
+    let report = builder.build(log_refs(&paths));
+    let succeeded = report.status == ReportStatus::Ok;
+    match write_report(&output, &report) {
+        Ok(()) => {
+            println!(
+                "hex-vrc-probe: {}; report: {}",
+                if succeeded { "ok" } else { "error" },
+                output.display()
+            );
+            if succeeded {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "hex-vrc-probe: the report could not be written to {}: {error}",
+                output.display()
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Serialize and atomically replace the report file (staging sibling plus
+/// rename, so a crash never leaves a partial report).
+pub fn write_report(path: &Path, report: &ProbeReport) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(report).map_err(std::io::Error::other)?;
+    durable::atomic_write(path, &bytes)
+}
+
+/// Validate a user-supplied `--output` path. The report is JSON, so the path
+/// must name a `.json` file that is not a directory, not a symlink, and not
+/// one of the portable files the probe must never clobber (settings,
+/// secrets, or the running executable).
+pub fn validate_output_path(path: &Path, paths: &AppPaths) -> Result<PathBuf, String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    if !extension.eq_ignore_ascii_case("json") {
+        return Err(format!(
+            "the report path must name a .json file: {}",
+            path.display()
+        ));
+    }
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "the report path must not be a symlink: {}",
+                path.display()
+            ));
+        }
+        if metadata.is_dir() {
+            return Err(format!(
+                "the report path is a directory: {}",
+                path.display()
+            ));
+        }
+    }
+    let absolute = absolutize(path)?;
+    for (label, forbidden) in [
+        ("the settings file", &paths.settings_file),
+        ("the secrets file", &paths.secrets_file),
+    ] {
+        if same_path(&absolute, forbidden) {
+            return Err(format!(
+                "the report path must not overwrite {label}: {}",
+                path.display()
+            ));
+        }
+    }
+    if let Ok(executable) = std::env::current_exe()
+        && same_path(&absolute, &executable)
+    {
+        return Err(format!(
+            "the report path must not overwrite the running executable: {}",
+            path.display()
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn absolutize(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|error| format!("the current directory is unavailable: {error}"))?;
+    Ok(cwd.join(path))
+}
+
+/// Case-insensitive path comparison on Windows, exact elsewhere; separators
+/// are normalized so `a/b` and `a\b` compare equal on Windows.
+fn same_path(left: &Path, right: &Path) -> bool {
+    let normalize = |path: &Path| {
+        let text = path.to_string_lossy().replace('/', "\\");
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    normalize(left) == normalize(right)
+}
+
+/// A portable path reference relative to the `var` root, with forward
+/// slashes. Paths outside the root degrade to their file name so the report
+/// never leaks an absolute path.
+pub fn relative_ref(path: &Path, root: &Path) -> String {
+    match path.strip_prefix(root) {
+        Ok(relative) if !relative.as_os_str().is_empty() => {
+            relative.to_string_lossy().replace('\\', "/")
+        }
+        _ => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown".into()),
+    }
+}
+
+fn log_refs(paths: &AppPaths) -> Value {
+    json!({
+        "directory": relative_ref(&paths.logs_dir, &paths.portable_root),
+        "process": relative_ref(&paths.logs_dir.join("process.log"), &paths.portable_root),
+    })
+}
+
+/// Bound one diagnostic string; truncation is marked so a shortened message
+/// is never mistaken for the complete one.
+fn sanitize_error(message: &str) -> String {
+    let mut chars = message.chars();
+    let bounded: String = chars.by_ref().take(MAX_ERROR_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{bounded}…")
+    } else {
+        bounded
+    }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Best-effort portable logging for the probe: the existing bounded JSON
+/// logger writing under `var/logs` at the persisted `logging.mode`. A
+/// failure is a stderr warning and never prevents a run. The guard flushes
+/// and shuts the logger down on drop.
+struct ProbeLogging {
+    logging: Option<Logging>,
+}
+
+impl ProbeLogging {
+    fn start(paths: &AppPaths) -> Self {
+        let mode = SettingsStore::load(&paths.settings_file)
+            .settings()
+            .logging
+            .mode;
+        match Logging::init(&paths.logs_dir, mode) {
+            Ok(logging) => Self {
+                logging: Some(logging),
+            },
+            Err(error) => {
+                eprintln!("hex-vrc-probe: logging could not be initialized: {error}");
+                Self { logging: None }
+            }
+        }
+    }
+}
+
+impl Drop for ProbeLogging {
+    fn drop(&mut self) {
+        if let Some(logging) = &self.logging {
+            logging.flush();
+            logging.shutdown();
+        }
+    }
+}
+
+/// The stages shared by both commands: provenance, OS/compute, Vulkan, the
+/// process table (via the single-file helper dispatch), and SteamVR runtime
+/// components.
+fn collect_common_stages(builder: &mut ReportBuilder) {
+    builder.push(provenance_stage());
+    builder.push(os_stage());
+    builder.push(vulkan_stage());
+    match std::env::current_exe() {
+        Ok(helper) => {
+            let (snapshot, stage) = collect_snapshot(&helper);
+            builder.push(stage);
+            builder.push(steamvr_stage(&snapshot));
+        }
+        Err(error) => {
+            builder.push(Stage::failed(
+                "processes",
+                Duration::ZERO,
+                &format!("the executable path is unavailable: {error}"),
+                None,
+            ));
+            builder.push(Stage::skipped(
+                "steamvr",
+                "the process table was unavailable",
+            ));
+        }
+    }
+}
+
+/// Executable provenance: version, file name, and the SHA-256 of the running
+/// binary. Only the file name is reported, never the absolute path.
+fn provenance_stage() -> Stage {
+    let started = Instant::now();
+    let result = (|| -> Result<Value, String> {
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("the executable path is unavailable: {error}"))?;
+        let hash = hash_file(&executable)
+            .map_err(|error| format!("the executable could not be hashed: {error}"))?;
+        Ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "exeName": executable
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            "exeSha256": hash,
+            "arch": std::env::consts::ARCH,
+            "os": std::env::consts::OS,
+        }))
+    })();
+    match result {
+        Ok(data) => Stage::ok("provenance", started.elapsed(), data),
+        Err(error) => Stage::failed("provenance", started.elapsed(), &error, None),
+    }
+}
+
+fn hash_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// OS, architecture, and basic compute information: Windows build, logical
+/// cores, physical memory, and whether this build supports process loopback.
+fn os_stage() -> Stage {
+    let started = Instant::now();
+    let mut data = json!({
+        "name": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "logicalCores": std::thread::available_parallelism()
+            .map(|cores| cores.get())
+            .unwrap_or(0),
+    });
+    #[cfg(windows)]
+    {
+        let version = windows_version::OsVersion::current();
+        data["version"] = json!(format!(
+            "{}.{}.{}",
+            version.major, version.minor, version.build
+        ));
+        data["build"] = json!(version.build);
+        data["processLoopbackSupported"] = json!(
+            crate::peer_resolver::evaluate_platform("windows", Some(version.build)).is_supported()
+        );
+    }
+    if let Some(memory) = hex_vrc_peer_capture::host::physical_memory() {
+        data["memoryTotalBytes"] = json!(memory.total_bytes);
+        data["memoryAvailableBytes"] = json!(memory.available_bytes);
+    }
+    Stage::ok("os", started.elapsed(), data)
+}
+
+/// Vulkan/device availability through the safe transcribe.cpp enumeration.
+/// A machine without a Vulkan driver is `available: false`, not an error.
+fn vulkan_stage() -> Stage {
+    let started = Instant::now();
+    match enumerate_devices() {
+        Ok(devices) => {
+            let vulkan_devices = devices
+                .iter()
+                .filter(|device| device.kind.eq_ignore_ascii_case("vulkan"))
+                .count();
+            Stage::ok(
+                "vulkan",
+                started.elapsed(),
+                json!({
+                    "available": vulkan_devices > 0,
+                    "vulkanDevices": vulkan_devices,
+                    "devices": devices,
+                }),
+            )
+        }
+        Err(error) => Stage::failed("vulkan", started.elapsed(), &error, None),
+    }
+}
+
+/// One process-table snapshot through the single-file helper dispatch
+/// (`current_exe list-processes`), shared by the processes and SteamVR
+/// stages.
+fn collect_snapshot(helper: &Path) -> (Result<Vec<ProcessSnapshot>, String>, Stage) {
+    let started = Instant::now();
+    let mut port = NativeProcessSnapshotPort::new(helper.to_path_buf());
+    let result = port.snapshots().map_err(|error| error.to_string());
+    let stage = match &result {
+        Ok(rows) => {
+            let vrchat = vrchat_process_count(rows);
+            Stage::ok(
+                "processes",
+                started.elapsed(),
+                json!({
+                    "total": rows.len(),
+                    "vrchat": {"running": vrchat > 0, "processes": vrchat},
+                }),
+            )
+        }
+        Err(error) => Stage::failed("processes", started.elapsed(), error, None),
+    };
+    (result, stage)
+}
+
+/// Count current-user VRChat processes in one snapshot table.
+fn vrchat_process_count(rows: &[ProcessSnapshot]) -> usize {
+    rows.iter()
+        .filter(|row| {
+            row.is_current_user
+                && row
+                    .executable_path
+                    .as_deref()
+                    .is_some_and(is_vrchat_executable)
+        })
+        .count()
+}
+
+/// SteamVR runtime component versions, discovered from running
+/// vrserver-related process paths in the snapshot and queried through the
+/// safe native file-version API. Not running or not queryable is a non-error
+/// absence; no registry is read and no install path is reported.
+fn steamvr_stage(snapshot: &Result<Vec<ProcessSnapshot>, String>) -> Stage {
+    let started = Instant::now();
+    let Ok(rows) = snapshot else {
+        return Stage::skipped("steamvr", "the process table was unavailable");
+    };
+    let components = steamvr_components(rows);
+    Stage::ok(
+        "steamvr",
+        started.elapsed(),
+        json!({
+            "running": !components.is_empty(),
+            "components": components,
+        }),
+    )
+}
+
+/// The vrserver-related rows of one snapshot, bounded and with best-effort
+/// file versions. Paths are used only for the version query and never
+/// reported.
+fn steamvr_components(rows: &[ProcessSnapshot]) -> Vec<Value> {
+    rows.iter()
+        .filter_map(|row| {
+            let path = row.executable_path.as_deref()?;
+            let image = executable_basename(path)?;
+            if !STEAMVR_IMAGES
+                .iter()
+                .any(|candidate| image.eq_ignore_ascii_case(candidate))
+            {
+                return None;
+            }
+            Some((image, path, row.pid))
+        })
+        .take(MAX_STEAMVR_COMPONENTS)
+        .map(|(image, path, pid)| {
+            json!({
+                "image": image,
+                "pid": pid,
+                "version": hex_vrc_peer_capture::host::file_version(Path::new(path)),
+            })
+        })
+        .collect()
+}
+
+/// Installed-model presence for `system`: existence and exact catalog byte
+/// count only, never a download and never a full hash (the capture command's
+/// preparation stage does the exact verification).
+fn models_presence_stage(paths: &AppPaths) -> Stage {
+    let started = Instant::now();
+    let models: Vec<Value> = [&WHISPER_LARGE_V3_TURBO, &SILERO_VAD_62]
+        .into_iter()
+        .map(|definition| {
+            let path = definition.installed_path(&paths.models_dir);
+            let metadata = std::fs::metadata(&path).ok();
+            json!({
+                "id": model_id_str(definition.id),
+                "role": definition.role_directory,
+                "installed": metadata.is_some(),
+                "sizeMatches": metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.len() == definition.bytes),
+                "path": relative_ref(&path, &paths.portable_root),
+            })
+        })
+        .collect();
+    Stage::ok("models", started.elapsed(), json!({"models": models}))
+}
+
+fn model_id_str(id: ModelId) -> &'static str {
+    match id {
+        ModelId::WhisperLargeV3Turbo => "whisper-large-v3-turbo",
+        ModelId::SileroVad62 => "silero-vad-v6.2",
+    }
+}
+
+/// The `capture` command: exact catalog model preparation (verify, or
+/// download unless `--offline`; a `--model` path skips ASR preparation),
+/// then the bounded peer capture smoke. A preparation failure skips capture
+/// rather than capturing audio that cannot be transcribed.
+fn run_capture_command(paths: &AppPaths, options: &CaptureOptions, builder: &mut ReportBuilder) {
+    let (models_stage, vad_path, asr_path) = prepare_models(paths, options);
+    let models_ok = models_stage.status == StageStatus::Ok;
+    builder.push(models_stage);
+    let Some(asr_path) = asr_path else {
+        builder.push(Stage::skipped("capture", "model preparation failed"));
+        return;
+    };
+    if !models_ok {
+        builder.push(Stage::skipped("capture", "model preparation failed"));
+        return;
+    }
+    let started = Instant::now();
+    let outcome = (|| -> Result<CaptureOutcome, String> {
+        // Load the pipeline before capture starts: audio is never captured
+        // for a model that cannot transcribe it. The probe never attaches a
+        // translation stage, so no recognized text leaves the machine.
+        let mut pipeline = crate::peer_pipeline::load(
+            &vad_path,
+            &asr_path,
+            options.backend.clone(),
+            options.language.clone(),
+            None,
+        )?;
+        let helper = std::env::current_exe()
+            .map_err(|error| format!("the executable path is unavailable: {error}"))?;
+        let resolver = PeerResolver::new(
+            NativeProcessSnapshotPort::new(helper.clone()),
+            detect_platform_support(),
+        );
+        let mut adapter = PeerCaptureAdapter::new(resolver, NativePeerFactory::new(helper));
+        Ok(run_capture_stage(
+            &mut adapter,
+            &mut pipeline,
+            options.duration,
+        ))
+    })();
+    match outcome {
+        Ok(outcome) => builder.push(capture_stage(outcome, options.duration, started.elapsed())),
+        Err(error) => {
+            let error = scrub_model_paths(&error, &vad_path, &asr_path, &paths.portable_root);
+            builder.push(Stage::failed("capture", started.elapsed(), &error, None));
+        }
+    }
+}
+
+/// Replace absolute model paths inside a pipeline-load error with their
+/// portable relative references, so a failure report never leaks an absolute
+/// path (which could contain a user directory).
+fn scrub_model_paths(
+    message: &str,
+    vad_path: &Path,
+    asr_path: &Path,
+    portable_root: &Path,
+) -> String {
+    let mut scrubbed = message.to_owned();
+    for path in [vad_path, asr_path] {
+        let absolute = path.to_string_lossy();
+        if absolute.len() > 3 && scrubbed.contains(absolute.as_ref()) {
+            scrubbed = scrubbed.replace(absolute.as_ref(), &relative_ref(path, portable_root));
+        }
+    }
+    scrubbed
+}
+
+/// Prepare the VAD and ASR models through the exact catalog verification
+/// (and pinned download, unless offline), returning the stage, the VAD path,
+/// and the ASR path when usable.
+fn prepare_models(paths: &AppPaths, options: &CaptureOptions) -> (Stage, PathBuf, Option<PathBuf>) {
+    let started = Instant::now();
+    let vad_path = default_vad_path(&paths.models_dir);
+    let mut records = Vec::new();
+    let mut failed = false;
+    match prepare_one(&SILERO_VAD_62, paths, options.offline) {
+        Ok(record) => records.push(record),
+        Err(error) => {
+            failed = true;
+            records.push(json!({
+                "id": model_id_str(SILERO_VAD_62.id),
+                "error": sanitize_error(&error),
+            }));
+        }
+    }
+    let asr_path = match &options.model {
+        Some(model) => {
+            records.push(json!({
+                "id": "custom",
+                "action": "provided",
+                "path": model
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned()),
+            }));
+            Some(model.clone())
+        }
+        None => match prepare_one(&WHISPER_LARGE_V3_TURBO, paths, options.offline) {
+            Ok(record) => {
+                records.push(record);
+                Some(WHISPER_LARGE_V3_TURBO.installed_path(&paths.models_dir))
+            }
+            Err(error) => {
+                failed = true;
+                records.push(json!({
+                    "id": model_id_str(WHISPER_LARGE_V3_TURBO.id),
+                    "error": sanitize_error(&error),
+                }));
+                None
+            }
+        },
+    };
+    let status = if failed {
+        StageStatus::Error
+    } else {
+        StageStatus::Ok
+    };
+    let stage = Stage {
+        name: "models",
+        status,
+        duration_ms: millis(started.elapsed()),
+        error: failed.then(|| "one or more models could not be prepared".to_owned()),
+        data: Some(json!({"models": records})),
+    };
+    (stage, vad_path, asr_path)
+}
+
+/// Verify (offline) or verify-or-download (default) one catalog model,
+/// returning its report record.
+fn prepare_one(
+    definition: &ModelDefinition,
+    paths: &AppPaths,
+    offline: bool,
+) -> Result<Value, String> {
+    let path = definition.installed_path(&paths.models_dir);
+    let (action, verification) = if offline {
+        let verification = verify_file(&path, &definition.spec(), &AtomicBool::new(false))
+            .map_err(|error| {
+                format!(
+                    "{} is not installed or not verified: {error}",
+                    model_id_str(definition.id)
+                )
+            })?;
+        ("verified-offline", verification)
+    } else {
+        let preparation = prepare(
+            definition,
+            ModelProvider::HuggingFace,
+            &paths.models_dir,
+            &AtomicBool::new(false),
+        )?;
+        let action = match preparation.action {
+            PreparationAction::AlreadyVerified => "already-verified",
+            PreparationAction::Downloaded => "downloaded",
+        };
+        (action, preparation.verification)
+    };
+    Ok(json!({
+        "id": model_id_str(definition.id),
+        "role": definition.role_directory,
+        "action": action,
+        "path": relative_ref(&path, &paths.portable_root),
+        "bytes": verification.bytes,
+        "sha256": verification.sha256,
+    }))
+}
+
+/// Everything one bounded capture smoke produced, with the metrics the
+/// report needs. Completed transcripts are immutable: capture and pipeline
+/// failures are recorded beside them and never discard them.
+#[derive(Default)]
+pub struct CaptureOutcome {
+    pub started: Option<PeerCaptureStarted>,
+    pub run_end: Option<PeerRunEnd>,
+    pub capture_error: Option<String>,
+    pub pipeline_errors: Vec<String>,
+    pub suppressed_pipeline_errors: u64,
+    pub chunks: u64,
+    pub discontinuities: u64,
+    pub samples: u64,
+    pub dropped_chunks: u64,
+    pub transcripts: Vec<PeerTranscript>,
+}
+
+impl CaptureOutcome {
+    fn record_pipeline_error(&mut self, error: String) {
+        if self.pipeline_errors.len() < MAX_PIPELINE_ERRORS {
+            self.pipeline_errors.push(error);
+        } else {
+            self.suppressed_pipeline_errors += 1;
+        }
+    }
+
+    /// A source failure is an error; a target exit is a normal end of
+    /// capture and stays a successful run.
+    fn has_errors(&self) -> bool {
+        self.capture_error.is_some()
+            || !self.pipeline_errors.is_empty()
+            || matches!(self.run_end, Some(PeerRunEnd::SourceFailure { .. }))
+    }
+}
+
+/// One bounded capture -> VAD -> ASR smoke run over the existing adapters:
+/// start capture, poll nonblocking until the run ends or the duration
+/// elapses, stop and reap the helper, flush the pipeline, and collect every
+/// completed transcript plus the capture metrics. Pure orchestration; chunk
+/// assembly, epoch rules, gating, and transcription stay in the application
+/// modules. Generic over the ports so tests drive it with scripted fakes.
+fn run_capture_stage<P, F, E, T>(
+    adapter: &mut PeerCaptureAdapter<P, F>,
+    pipeline: &mut PeerPipeline<E, T>,
+    duration: Duration,
+) -> CaptureOutcome
+where
+    P: ProcessSnapshotPort,
+    F: PeerCaptureHelperFactory,
+    E: FrameEngine,
+    T: SpeechTranscriber,
+{
+    let mut outcome = CaptureOutcome::default();
+    match adapter.start(crate::peer_capture::PeerCaptureTarget::VrchatProcess) {
+        Ok(started) => outcome.started = Some(started),
+        Err(error) => {
+            outcome.capture_error = Some(error.to_string());
+            return outcome;
+        }
+    }
+    let deadline = Instant::now() + duration;
+    loop {
+        let poll = adapter.poll();
+        for chunk in poll.chunks {
+            push_chunk(pipeline, chunk, &mut outcome);
+        }
+        if poll.run_end.is_some() {
+            outcome.run_end = poll.run_end;
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(PEER_POLL_INTERVAL);
+    }
+    // Drain what arrived between the last poll and the stop, then stop and
+    // reap the helper. Queued chunks are never discarded silently.
+    let poll = adapter.poll();
+    for chunk in poll.chunks {
+        push_chunk(pipeline, chunk, &mut outcome);
+    }
+    if poll.run_end.is_some() {
+        outcome.run_end = poll.run_end;
+    }
+    adapter.stop();
+    for chunk in adapter.take() {
+        push_chunk(pipeline, chunk, &mut outcome);
+    }
+    outcome.dropped_chunks = adapter.dropped_chunks();
+    match pipeline.flush() {
+        Ok(mut transcripts) => outcome.transcripts.append(&mut transcripts),
+        Err(mut error) => {
+            outcome.transcripts.append(&mut error.completed);
+            outcome.record_pipeline_error(error.error);
+        }
+    }
+    outcome
+}
+
+fn push_chunk<E: FrameEngine, T: SpeechTranscriber>(
+    pipeline: &mut PeerPipeline<E, T>,
+    chunk: crate::domain::AudioChunk,
+    outcome: &mut CaptureOutcome,
+) {
+    outcome.chunks += 1;
+    if chunk.discontinuity {
+        outcome.discontinuities += 1;
+    }
+    outcome.samples += chunk.samples.len() as u64;
+    match pipeline.push_chunk(chunk) {
+        Ok(mut transcripts) => outcome.transcripts.append(&mut transcripts),
+        Err(mut error) => {
+            // Completed utterances survive the failure and are emitted
+            // before the error is reported.
+            outcome.transcripts.append(&mut error.completed);
+            outcome.record_pipeline_error(error.error);
+        }
+    }
+}
+
+/// Render the capture stage: identity, negotiated format, counts, drops,
+/// discontinuities, run end, and the ASR summary with the intended
+/// transcript results. Diagnostics are sanitized and bounded; a source
+/// failure or capture error makes the stage (and report) an error.
+fn capture_stage(outcome: CaptureOutcome, requested: Duration, duration: Duration) -> Stage {
+    let target = outcome.started.as_ref().map(|started| {
+        json!({
+            "pid": started.identity.pid,
+            "instanceId": started.identity.instance_id,
+            // Only the basename is reported: the identity is the
+            // pid:create_time pair, and a full path could contain a user
+            // directory.
+            "executable": executable_basename(&started.identity.executable_identity),
+            "epoch": started.epoch,
+        })
+    });
+    let format = outcome.started.as_ref().map(|started| {
+        json!({
+            "sampleRate": started.format.sample_rate,
+            "channels": started.format.channels,
+            "sampleFormat": sample_encoding_name(started.format.encoding),
+        })
+    });
+    let captured_seconds = outcome
+        .started
+        .as_ref()
+        .map(|started| outcome.samples as f64 / f64::from(started.format.sample_rate))
+        .unwrap_or(0.0);
+    let run_end = outcome.run_end.as_ref().map(|end| match end {
+        PeerRunEnd::TargetExited { instance_id } => json!({
+            "kind": "target-exited",
+            "instanceId": instance_id,
+        }),
+        PeerRunEnd::SourceFailure {
+            instance_id,
+            reason,
+        } => json!({
+            "kind": "source-failure",
+            "instanceId": instance_id,
+            "reason": sanitize_error(reason),
+        }),
+    });
+    // fold with a positive-zero identity: f64::sum over an empty iterator
+    // yields -0.0, which would serialize as "-0.0" in the report.
+    let total_audio_seconds = outcome.transcripts.iter().fold(0.0, |total, transcript| {
+        total + transcript.report.audio_seconds
+    });
+    let total_decode_seconds = outcome.transcripts.iter().fold(0.0, |total, transcript| {
+        total + transcript.report.decode_seconds
+    });
+    let mean_real_time_factor = if total_audio_seconds > 0.0 {
+        total_decode_seconds / total_audio_seconds
+    } else {
+        0.0
+    };
+    let results: Vec<Value> = outcome
+        .transcripts
+        .iter()
+        .map(|transcript| {
+            let report = &transcript.report;
+            json!({
+                "id": transcript.utterance_id,
+                "captureEpoch": transcript.capture_epoch,
+                "text": report.text,
+                "detectedLanguage": report.detected_language,
+                "audioSeconds": report.audio_seconds,
+                "decodeSeconds": report.decode_seconds,
+                "realTimeFactor": report.real_time_factor,
+            })
+        })
+        .collect();
+    let mut pipeline_errors = outcome.pipeline_errors.join("; ");
+    if outcome.suppressed_pipeline_errors > 0 {
+        pipeline_errors.push_str(&format!(
+            "; {} further pipeline error(s)",
+            outcome.suppressed_pipeline_errors
+        ));
+    }
+    let mut data = json!({
+        "requestedDurationSeconds": requested.as_secs(),
+        "target": target,
+        "format": format,
+        "capturedSeconds": captured_seconds,
+        "chunks": outcome.chunks,
+        "discontinuities": outcome.discontinuities,
+        "droppedChunks": outcome.dropped_chunks,
+        "runEnd": run_end,
+        "asr": {
+            "utterances": outcome.transcripts.len(),
+            "totalAudioSeconds": total_audio_seconds,
+            "totalDecodeSeconds": total_decode_seconds,
+            "meanRealTimeFactor": mean_real_time_factor,
+            "results": results,
+        },
+    });
+    if let Some(object) = data.as_object_mut() {
+        if let Some(error) = &outcome.capture_error {
+            object.insert("captureError".into(), json!(sanitize_error(error)));
+        }
+        if !pipeline_errors.is_empty() {
+            object.insert(
+                "pipelineErrors".into(),
+                json!(sanitize_error(&pipeline_errors)),
+            );
+        }
+    }
+    let error = if outcome.has_errors() {
+        let mut summary = Vec::new();
+        if let Some(error) = &outcome.capture_error {
+            summary.push(format!("capture failed: {error}"));
+        }
+        if let Some(PeerRunEnd::SourceFailure { reason, .. }) = &outcome.run_end {
+            summary.push(format!("capture source failed: {reason}"));
+        }
+        if !pipeline_errors.is_empty() {
+            summary.push(format!("pipeline failed: {pipeline_errors}"));
+        }
+        Some(summary.join("; "))
+    } else {
+        None
+    };
+    match error {
+        Some(error) => Stage::failed("capture", duration, &error, Some(data)),
+        None => Stage::ok("capture", duration, data),
+    }
+}
+
+fn sample_encoding_name(encoding: PeerSampleEncoding) -> &'static str {
+    match encoding {
+        PeerSampleEncoding::F32 => "f32le",
+        PeerSampleEncoding::I16 => "s16le",
+    }
+}
+
+fn print_usage() {
+    println!(
+        "Hex VRC probe {version}\n\nUsage:\n  hex-vrc-probe [system] [--output <report.json>]\n  hex-vrc-probe capture [--language <code>] [--duration <seconds>] [--backend cpu|vulkan] [--device <pci-id>] [--model <gguf>] [--offline] [--output <report.json>]\n  hex-vrc-probe --version\n\nsystem (the default) writes lightweight local diagnostics: no model downloads\nand no VRChat required. capture is the explicit full peer smoke: exact catalog\nmodel verification (download unless --offline, or use --model) and a bounded\nVRChat process capture (default {default_duration} s, max {max_duration} s) with ASR metrics.\nBoth write one atomic JSON report (default var/probe-report.json) and print\nonly a concise status line; exit codes are 0 (ok), 1 (a stage failed, the\nreport is still written), and 2 (usage). The report contains no usernames,\naccount IDs, serial numbers, secrets, registry data, or absolute paths, and\nnothing is uploaded.\n\nThe subcommands `list-processes` and `capture --pid <pid> --create-time\n<ticks>` are the native peer-capture protocol entry points: the probe spawns\nitself with them, so the child process is the same executable.",
+        version = env!("CARGO_PKG_VERSION"),
+        default_duration = DEFAULT_DURATION_SECONDS,
+        max_duration = MAX_DURATION_SECONDS,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::peer_capture::{
+        PeerCaptureStartError, PeerFrame, PeerHelperEvent, PeerStreamFormat, ScriptedHelper,
+        ScriptedHelperFactory, ScriptedStart,
+    };
+    use crate::peer_resolver::{PlatformSupport, ScriptedSnapshots};
+    use crate::transcribe::TranscriptionReport;
+    use crate::vad_runtime::{VadError, VadGating, VadGatingConfig};
+    use std::collections::VecDeque;
+    use std::fs;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    // --- dispatch ---
+
+    #[test]
+    fn dispatch_routes_helper_subcommands_to_the_native_entry_point() {
+        assert_eq!(dispatch(&args(&["list-processes"])), Ok(Dispatch::Helper));
+        assert_eq!(
+            dispatch(&args(&["list-processes", "extra"])),
+            Ok(Dispatch::Helper)
+        );
+        assert_eq!(
+            dispatch(&args(&[
+                "capture",
+                "--pid",
+                "42",
+                "--create-time",
+                "133856789123456789"
+            ])),
+            Ok(Dispatch::Helper)
+        );
+        // A malformed helper capture still belongs to the helper, which
+        // reports the usage error itself.
+        assert_eq!(dispatch(&args(&["capture", "--pid"])), Ok(Dispatch::Helper));
+    }
+
+    #[test]
+    fn dispatch_routes_probe_commands_to_the_probe() {
+        assert_eq!(
+            dispatch(&args(&[])),
+            Ok(Dispatch::Probe(ProbeCommand::System { output: None }))
+        );
+        assert_eq!(
+            dispatch(&args(&["system"])),
+            Ok(Dispatch::Probe(ProbeCommand::System { output: None }))
+        );
+        assert_eq!(
+            dispatch(&args(&["capture", "--language", "en"])),
+            Ok(Dispatch::Probe(ProbeCommand::Capture(CaptureOptions {
+                language: "en".into(),
+                duration: Duration::from_secs(10),
+                output: None,
+                backend: BackendSelection::Cpu,
+                offline: false,
+                model: None,
+            })))
+        );
+        assert!(matches!(
+            dispatch(&args(&["--help"])),
+            Ok(Dispatch::Probe(ProbeCommand::Help))
+        ));
+        assert!(matches!(
+            dispatch(&args(&["--version"])),
+            Ok(Dispatch::Probe(ProbeCommand::Version))
+        ));
+        assert!(dispatch(&args(&["statsu"])).is_err());
+    }
+
+    #[test]
+    fn capture_parsing_covers_defaults_bounds_and_full_options() {
+        let parsed = parse_command(&args(&["capture"])).unwrap();
+        assert_eq!(
+            parsed,
+            ProbeCommand::Capture(CaptureOptions {
+                language: "en".into(),
+                duration: Duration::from_secs(10),
+                output: None,
+                backend: BackendSelection::Cpu,
+                offline: false,
+                model: None,
+            })
+        );
+        let parsed = parse_command(&args(&[
+            "capture",
+            "--language",
+            "ko",
+            "--duration",
+            "45",
+            "--backend",
+            "vulkan",
+            "--device",
+            "0000:01:00.0",
+            "--model",
+            "custom.gguf",
+            "--offline",
+            "--output",
+            "out/report.json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            ProbeCommand::Capture(CaptureOptions {
+                language: "ko".into(),
+                duration: Duration::from_secs(45),
+                output: Some(PathBuf::from("out/report.json")),
+                backend: BackendSelection::Vulkan {
+                    device_id: Some("0000:01:00.0".into()),
+                },
+                offline: true,
+                model: Some(PathBuf::from("custom.gguf")),
+            })
+        );
+        // The bounded duration accepts 1..=300 whole seconds only.
+        assert!(parse_command(&args(&["capture", "--duration", "1"])).is_ok());
+        assert!(parse_command(&args(&["capture", "--duration", "300"])).is_ok());
+        for bad in ["0", "301", "ten", "1.5", "-3"] {
+            assert!(
+                parse_command(&args(&["capture", "--duration", bad])).is_err(),
+                "duration {bad} must be rejected"
+            );
+        }
+        // --device requires Vulkan, unknown options are rejected, and the
+        // helper's --pid never parses as a probe option.
+        assert!(parse_command(&args(&["capture", "--device", "0000:01:00.0"])).is_err());
+        assert!(parse_command(&args(&["capture", "--osc"])).is_err());
+        assert!(parse_command(&args(&["system", "--language", "en"])).is_err());
+        assert!(parse_command(&args(&["system", "extra"])).is_err());
+    }
+
+    // --- report schema ---
+
+    #[test]
+    fn report_schema_marks_failed_stages_and_bounds_errors() {
+        let mut builder = ReportBuilder::new("system");
+        builder.push(Stage::ok(
+            "os",
+            Duration::from_millis(3),
+            json!({"build": 1}),
+        ));
+        let long = "x".repeat(MAX_ERROR_CHARS * 2);
+        builder.push(Stage::failed(
+            "vulkan",
+            Duration::from_millis(5),
+            &long,
+            None,
+        ));
+        builder.push(Stage::skipped(
+            "steamvr",
+            "the process table was unavailable",
+        ));
+        let report = builder.build(json!({"directory": "logs", "process": "logs/process.log"}));
+        assert_eq!(report.status, ReportStatus::Error);
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["schema"], REPORT_SCHEMA);
+        assert_eq!(value["status"], "error");
+        assert_eq!(value["command"], "system");
+        assert!(value["startedAt"].as_str().unwrap().contains('T'));
+        assert!(value["finishedAt"].as_str().unwrap().contains('T'));
+        assert_eq!(value["stages"][0]["name"], "os");
+        assert_eq!(value["stages"][0]["status"], "ok");
+        assert_eq!(value["stages"][0]["durationMs"], 3);
+        assert_eq!(value["stages"][1]["status"], "error");
+        let error = value["stages"][1]["error"].as_str().unwrap();
+        assert_eq!(error.chars().count(), MAX_ERROR_CHARS + 1);
+        assert!(error.ends_with('…'));
+        assert_eq!(value["stages"][2]["status"], "skipped");
+        assert_eq!(value["logs"]["process"], "logs/process.log");
+        assert!(value["error"].as_str().unwrap().contains('…'));
+    }
+
+    #[test]
+    fn an_all_ok_report_has_no_top_level_error() {
+        let mut builder = ReportBuilder::new("capture");
+        builder.push(Stage::ok("os", Duration::ZERO, json!({})));
+        let report = builder.build(json!({}));
+        assert_eq!(report.status, ReportStatus::Ok);
+        let value = serde_json::to_value(&report).unwrap();
+        assert!(value.get("error").is_none());
+    }
+
+    // --- output path safety ---
+
+    struct TestRoot(PathBuf);
+
+    impl TestRoot {
+        fn new(label: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("hex-vrc-probe-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn output_paths_must_be_safe_json_files() {
+        let root = TestRoot::new("output");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        // A fresh nested .json path is accepted.
+        let good = root.0.join("nested").join("report.json");
+        assert_eq!(validate_output_path(&good, &paths).unwrap(), good);
+        // Non-JSON, directories, and portable files are refused.
+        assert!(validate_output_path(&root.0.join("report.txt"), &paths).is_err());
+        assert!(validate_output_path(&root.0, &paths).is_err());
+        assert!(validate_output_path(&paths.settings_file, &paths).is_err());
+        assert!(validate_output_path(&paths.secrets_file, &paths).is_err());
+        // A symlink is refused where symlinks can be created (Windows may
+        // require developer mode; skip the assertion when it cannot).
+        let target = root.0.join("target.json");
+        fs::write(&target, b"{}").unwrap();
+        let link = root.0.join("link.json");
+        if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+            assert!(validate_output_path(&link, &paths).is_err());
+        }
+    }
+
+    #[test]
+    fn an_early_failure_still_writes_a_parseable_error_report() {
+        let root = TestRoot::new("early-error");
+        let output = root.0.join("probe-report.json");
+        let mut builder = ReportBuilder::new("system");
+        builder.push(Stage::failed(
+            "paths",
+            Duration::ZERO,
+            "the portable paths could not be discovered: scripted",
+            None,
+        ));
+        let report = builder.build(json!({"directory": "logs", "process": "logs/process.log"}));
+        write_report(&output, &report).unwrap();
+        let written: Value = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+        assert_eq!(written["schema"], REPORT_SCHEMA);
+        assert_eq!(written["status"], "error");
+        assert_eq!(written["stages"][0]["name"], "paths");
+        assert!(
+            written["stages"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("could not be discovered")
+        );
+        // The atomic write left no staging file behind.
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn portable_references_are_relative_and_never_absolute() {
+        let root = Path::new("P:/app/var");
+        assert_eq!(
+            relative_ref(&root.join("logs").join("process.log"), root),
+            "logs/process.log"
+        );
+        assert_eq!(relative_ref(root, root), "var");
+        // A path outside the root degrades to its file name.
+        assert_eq!(
+            relative_ref(Path::new("Q:/elsewhere/model.gguf"), root),
+            "model.gguf"
+        );
+    }
+
+    // --- steamvr / vrchat process discovery ---
+
+    fn snapshot_row(pid: u32, path: &str) -> ProcessSnapshot {
+        ProcessSnapshot::current_user(pid, None, path, 5)
+    }
+
+    #[test]
+    fn steamvr_components_come_from_running_vrserver_processes() {
+        let rows = vec![
+            snapshot_row(
+                10,
+                r"C:\Steam\steamapps\common\SteamVR\bin\win64\vrserver.exe",
+            ),
+            snapshot_row(
+                11,
+                r"C:\Steam\steamapps\common\SteamVR\bin\win64\vrcompositor.exe",
+            ),
+            snapshot_row(12, r"C:\Windows\explorer.exe"),
+            snapshot_row(13, r"C:\Games\VRChat\VRChat.exe"),
+        ];
+        let components = steamvr_components(&rows);
+        assert_eq!(components.len(), 2);
+        assert_eq!(components[0]["image"], "vrserver.exe");
+        assert_eq!(components[0]["pid"], 10);
+        // The fake paths do not exist, so the version is a non-error null.
+        assert_eq!(components[0]["version"], Value::Null);
+        assert_eq!(components[1]["image"], "vrcompositor.exe");
+        // No install path is ever reported.
+        let text = serde_json::to_string(&components).unwrap();
+        assert!(!text.contains("Steam"));
+    }
+
+    #[test]
+    fn steamvr_absence_is_a_non_error_empty_result() {
+        let rows = vec![snapshot_row(12, r"C:\Windows\explorer.exe")];
+        assert!(steamvr_components(&rows).is_empty());
+        let stage = steamvr_stage(&Ok(rows));
+        assert_eq!(stage.status, StageStatus::Ok);
+        let data = stage.data.unwrap();
+        assert_eq!(data["running"], false);
+        // A failed snapshot skips the stage instead of erroring it.
+        let stage = steamvr_stage(&Err("helper exploded".into()));
+        assert_eq!(stage.status, StageStatus::Skipped);
+    }
+
+    #[test]
+    fn vrchat_presence_counts_only_current_user_vrchat_processes() {
+        let mut foreign = snapshot_row(20, r"C:\Games\VRChat\VRChat.exe");
+        foreign.is_current_user = false;
+        let rows = vec![
+            snapshot_row(10, r"C:\Games\VRChat\VRChat.exe"),
+            snapshot_row(11, r"D:/games/vrchat/vrchat.EXE"),
+            foreign,
+            snapshot_row(12, r"C:\Windows\explorer.exe"),
+        ];
+        assert_eq!(vrchat_process_count(&rows), 2);
+        assert_eq!(vrchat_process_count(&[]), 0);
+    }
+
+    // --- fake capture ---
+
+    const TEST_FRAME: usize = 512;
+
+    type TestAdapter = PeerCaptureAdapter<ScriptedSnapshots, ScriptedHelperFactory>;
+    type TestPipeline<T> = PeerPipeline<FakeEngine, T>;
+
+    /// VAD frame engine driven by a per-frame probability script.
+    struct FakeEngine {
+        script: VecDeque<Result<f32, VadError>>,
+    }
+
+    impl FakeEngine {
+        fn scripted(probabilities: &[f32]) -> Self {
+            Self {
+                script: probabilities.iter().map(|&p| Ok(p)).collect(),
+            }
+        }
+    }
+
+    impl FrameEngine for FakeEngine {
+        fn frame_samples(&self) -> usize {
+            TEST_FRAME
+        }
+
+        fn score_frame(&mut self, frame: &[f32]) -> Result<f32, VadError> {
+            assert_eq!(frame.len(), TEST_FRAME, "engines see exact frames");
+            self.script.pop_front().unwrap_or(Ok(0.0))
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    /// ASR stub that encodes the sample count in the text.
+    struct StubTranscriber;
+
+    impl SpeechTranscriber for StubTranscriber {
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: &str,
+            _cancelled: &transcribe_cpp::CancelToken,
+        ) -> Result<TranscriptionReport, String> {
+            Ok(TranscriptionReport {
+                text: format!("{language}:{}", samples.len()),
+                detected_language: Some(language.into()),
+                audio_seconds: samples.len() as f64 / 16_000.0,
+                decode_seconds: 0.5,
+                real_time_factor: 0.5 / (samples.len() as f64 / 16_000.0),
+            })
+        }
+    }
+
+    fn vrchat_snapshot(pid: u32, ticks: u64) -> ProcessSnapshot {
+        ProcessSnapshot::current_user(pid, None, r"C:\Games\VRChat\VRChat.exe", ticks)
+    }
+
+    /// 16 kHz mono f32, so scripted helper audio passes the resampler
+    /// unchanged and the VAD frame accounting stays exact.
+    fn mono_16khz() -> PeerStreamFormat {
+        PeerStreamFormat {
+            sample_rate: 16_000,
+            channels: 1,
+            encoding: PeerSampleEncoding::F32,
+        }
+    }
+
+    fn mono_frame(samples: &[f32]) -> PeerHelperEvent {
+        PeerHelperEvent::Frame(PeerFrame {
+            data: samples
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect(),
+        })
+    }
+
+    fn ok_start(events: Vec<PeerHelperEvent>) -> Result<ScriptedStart, PeerCaptureStartError> {
+        Ok(ScriptedStart::new(ScriptedHelper::new(events)).with_format(mono_16khz()))
+    }
+
+    fn capture_fixture<T: SpeechTranscriber>(
+        tables: Vec<Vec<ProcessSnapshot>>,
+        helpers: Vec<Result<ScriptedStart, PeerCaptureStartError>>,
+        probabilities: &[f32],
+        transcriber: T,
+    ) -> (TestAdapter, TestPipeline<T>) {
+        let resolver =
+            PeerResolver::new(ScriptedSnapshots::new(tables), PlatformSupport::Supported);
+        let adapter = PeerCaptureAdapter::new(resolver, ScriptedHelperFactory::new(helpers));
+        let gating = VadGating::new(
+            FakeEngine::scripted(probabilities),
+            VadGatingConfig::peer_capture(),
+        )
+        .unwrap();
+        let pipeline = PeerPipeline::new(gating, transcriber, "en");
+        (adapter, pipeline)
+    }
+
+    #[test]
+    fn capture_stage_reports_metrics_transcripts_and_run_end() {
+        let helper = ScriptedHelper::new(vec![
+            mono_frame(&[0.5; 1536]),
+            PeerHelperEvent::Discontinuity,
+            mono_frame(&[0.5; 1536]),
+            PeerHelperEvent::TargetExited,
+        ]);
+        let probe = helper.probe();
+        let (mut adapter, mut pipeline) = capture_fixture(
+            vec![vec![vrchat_snapshot(100, 5)]],
+            vec![Ok(ScriptedStart::new(helper).with_format(mono_16khz()))],
+            &[0.9; 6],
+            StubTranscriber,
+        );
+        let outcome = run_capture_stage(&mut adapter, &mut pipeline, Duration::from_secs(60));
+        assert!(probe.stopped());
+        assert_eq!(outcome.chunks, 2);
+        assert_eq!(outcome.discontinuities, 2); // first chunk of the run + the scripted one
+        assert_eq!(outcome.samples, 3072);
+        assert_eq!(outcome.dropped_chunks, 0);
+        assert_eq!(outcome.transcripts.len(), 2);
+        assert!(!outcome.has_errors());
+
+        let stage = capture_stage(outcome, Duration::from_secs(60), Duration::from_millis(7));
+        assert_eq!(stage.status, StageStatus::Ok);
+        assert_eq!(stage.duration_ms, 7);
+        let data = stage.data.unwrap();
+        assert_eq!(data["target"]["instanceId"], "100:5");
+        assert_eq!(data["target"]["pid"], 100);
+        assert_eq!(data["format"]["sampleRate"], 16_000);
+        assert_eq!(data["format"]["sampleFormat"], "f32le");
+        assert_eq!(data["chunks"], 2);
+        assert_eq!(data["discontinuities"], 2);
+        assert_eq!(data["droppedChunks"], 0);
+        assert_eq!(data["runEnd"]["kind"], "target-exited");
+        assert!((data["capturedSeconds"].as_f64().unwrap() - 0.192).abs() < 1e-9);
+        assert_eq!(data["asr"]["utterances"], 2);
+        assert_eq!(data["asr"]["results"][0]["text"], "en:1536");
+        assert!(data["asr"]["meanRealTimeFactor"].as_f64().unwrap() > 0.0);
+        assert!(data.get("captureError").is_none());
+    }
+
+    #[test]
+    fn capture_stage_reports_a_missing_vrchat_as_an_error_with_the_report_intact() {
+        let (mut adapter, mut pipeline) =
+            capture_fixture(vec![vec![]], vec![], &[], StubTranscriber);
+        let outcome = run_capture_stage(&mut adapter, &mut pipeline, Duration::from_secs(60));
+        assert!(outcome.started.is_none());
+        let error = outcome.capture_error.clone().unwrap();
+        assert!(
+            error.contains("VRChat is not running"),
+            "unexpected: {error}"
+        );
+        let stage = capture_stage(outcome, Duration::from_secs(10), Duration::from_millis(1));
+        assert_eq!(stage.status, StageStatus::Error);
+        let data = stage.data.unwrap();
+        assert_eq!(data["target"], Value::Null);
+        assert!(
+            data["captureError"]
+                .as_str()
+                .unwrap()
+                .contains("VRChat is not running")
+        );
+        assert_eq!(data["asr"]["utterances"], 0);
+        // An empty ASR summary serializes positive zeros, never "-0.0".
+        assert!(!serde_json::to_string(&data).unwrap().contains("-0.0"));
+    }
+
+    #[test]
+    fn capture_stage_preserves_transcripts_on_a_source_failure() {
+        let (mut adapter, mut pipeline) = capture_fixture(
+            vec![vec![vrchat_snapshot(100, 5)]],
+            vec![ok_start(vec![
+                mono_frame(&[0.5; 1536]),
+                PeerHelperEvent::SourceFailure("wasapi glitch".into()),
+            ])],
+            &[0.9, 0.9, 0.9],
+            StubTranscriber,
+        );
+        let outcome = run_capture_stage(&mut adapter, &mut pipeline, Duration::from_secs(60));
+        // The utterance sealed by the flush after the failure survives.
+        assert_eq!(outcome.transcripts.len(), 1);
+        assert!(outcome.has_errors());
+        let stage = capture_stage(outcome, Duration::from_secs(60), Duration::ZERO);
+        assert_eq!(stage.status, StageStatus::Error);
+        let data = stage.data.unwrap();
+        assert_eq!(data["runEnd"]["kind"], "source-failure");
+        assert_eq!(data["asr"]["results"][0]["text"], "en:1536");
+        // The stage error carries diagnostics, never transcript text.
+        assert!(!stage.error.unwrap().contains("en:1536"));
+    }
+
+    #[test]
+    fn capture_stage_is_bounded_when_capture_stays_idle() {
+        let (mut adapter, mut pipeline) = capture_fixture(
+            vec![vec![vrchat_snapshot(100, 5)]],
+            vec![ok_start(vec![])],
+            &[],
+            StubTranscriber,
+        );
+        let started = Instant::now();
+        let outcome = run_capture_stage(&mut adapter, &mut pipeline, Duration::from_millis(120));
+        let elapsed = started.elapsed();
+        assert!(outcome.started.is_some());
+        assert_eq!(outcome.run_end, None);
+        assert!(!outcome.has_errors());
+        assert!(elapsed >= Duration::from_millis(120));
+        assert!(elapsed < Duration::from_secs(30));
+    }
+
+    // --- privacy ---
+
+    /// Serializing a full report must never leak absolute paths or
+    /// user-identifying directory segments.
+    #[test]
+    fn reports_never_contain_absolute_paths_or_user_segments() {
+        let root = TestRoot::new("UserName-privacy");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        let mut builder = ReportBuilder::new("capture");
+        builder.push(provenance_stage());
+        builder.push(models_presence_stage(&paths));
+        let (snapshot, stage) = collect_snapshot(&root.0.join("missing-helper.exe"));
+        builder.push(stage);
+        builder.push(steamvr_stage(&snapshot));
+        let (mut adapter, mut pipeline) = capture_fixture(
+            vec![vec![vrchat_snapshot(100, 5)]],
+            vec![ok_start(vec![
+                mono_frame(&[0.5; 1536]),
+                PeerHelperEvent::TargetExited,
+            ])],
+            &[0.9, 0.9, 0.9],
+            StubTranscriber,
+        );
+        let outcome = run_capture_stage(&mut adapter, &mut pipeline, Duration::from_secs(60));
+        builder.push(capture_stage(
+            outcome,
+            Duration::from_secs(60),
+            Duration::ZERO,
+        ));
+        let report = builder.build(log_refs(&paths));
+        let text = serde_json::to_string(&report).unwrap();
+        assert!(!text.contains("UserName"), "user segment leaked: {text}");
+        assert!(
+            !text.contains(&root.0.to_string_lossy().replace('/', "\\")),
+            "absolute root leaked: {text}"
+        );
+        assert!(!text.contains(":\\\\"), "absolute path leaked: {text}");
+        assert!(!text.contains("C:/"), "absolute path leaked: {text}");
+    }
+}
