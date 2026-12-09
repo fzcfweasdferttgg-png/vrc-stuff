@@ -2697,6 +2697,37 @@ mod tests {
     }
 
     #[test]
+    fn peer_smoke_a_deadline_stop_with_the_target_alive_has_no_run_end() {
+        // VRChat is still alive when the deadline lands: the helper's
+        // stop-time tail carries only audio (a parent-requested stop is
+        // never a target exit), so the run has no end and the envelope
+        // reports none — while the tail audio still transcribes.
+        let helper = StopTailHelper {
+            tail: VecDeque::from(vec![mono_frame(&[0.5; 1536])]),
+            stopped: false,
+        };
+        let resolver = PeerResolver::new(
+            ScriptedSnapshots::new(vec![vec![vrchat_snapshot(100, 5)]]),
+            PlatformSupport::Supported,
+        );
+        let mut adapter = PeerCaptureAdapter::new(resolver, StopTailFactory(Some(helper)));
+        let gating = VadGating::new(
+            FakePeerEngine::scripted(&[0.9, 0.9, 0.9]),
+            VadGatingConfig::peer_capture(),
+        )
+        .unwrap();
+        let mut pipeline = PeerPipeline::new(gating, StubPeerTranscriber, "en");
+        let result = run_peer_smoke(&mut adapter, &mut pipeline, Duration::from_millis(120));
+        assert_eq!(result.run_end, None);
+        assert!(!result.has_errors());
+        assert_eq!(result.transcripts.len(), 1);
+        assert_eq!(result.transcripts[0].report.text, "en:1536");
+        let envelope = peer_smoke_envelope(&result, Duration::from_millis(120), "en", false);
+        assert_eq!(envelope["runEnd"], serde_json::Value::Null);
+        assert_eq!(envelope["utterances"][0]["text"], "en:1536");
+    }
+
+    #[test]
     fn peer_envelope_bounds_and_marks_truncated_errors() {
         let long = "x".repeat(MAX_ERROR_CHARS * 3);
         let result = PeerSmokeResult {

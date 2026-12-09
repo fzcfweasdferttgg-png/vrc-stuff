@@ -1244,7 +1244,9 @@ where
         std::thread::sleep(PEER_POLL_INTERVAL);
     }
     // Drain what arrived between the last poll and the stop, then stop and
-    // reap the helper. Queued chunks are never discarded silently.
+    // reap the helper. The stop itself drains the helper's stop-time tail
+    // (final audio plus any terminal event) into the queue, so the take
+    // below still yields it; queued chunks are never discarded silently.
     let poll = adapter.poll();
     for chunk in poll.chunks {
         push_chunk(pipeline, chunk, &mut outcome);
@@ -1252,9 +1254,15 @@ where
     if poll.run_end.is_some() {
         outcome.run_end = poll.run_end;
     }
-    adapter.stop();
+    let stop_end = adapter.stop();
     for chunk in adapter.take() {
         push_chunk(pipeline, chunk, &mut outcome);
+    }
+    // A run end carried by the stop-time tail (for example the target
+    // exited right at the deadline) is reported when the run had not
+    // already ended on its own.
+    if outcome.run_end.is_none() {
+        outcome.run_end = stop_end;
     }
     outcome.dropped_chunks = adapter.dropped_chunks();
     match pipeline.flush() {
@@ -1437,10 +1445,10 @@ mod tests {
 
     use super::*;
     use crate::peer_capture::{
-        PeerCaptureStartError, PeerFrame, PeerHelperEvent, PeerStreamFormat, ScriptedHelper,
-        ScriptedHelperFactory, ScriptedStart,
+        PeerCaptureHelper, PeerCaptureStartError, PeerFrame, PeerHelperEvent, PeerStreamFormat,
+        ScriptedHelper, ScriptedHelperFactory, ScriptedStart, StartedPeerCapture,
     };
-    use crate::peer_resolver::{PlatformSupport, ScriptedSnapshots};
+    use crate::peer_resolver::{PlatformSupport, ResolvedPeerIdentity, ScriptedSnapshots};
     use crate::transcribe::TranscriptionReport;
     use crate::vad_runtime::{VadError, VadGating, VadGatingConfig};
     use std::collections::VecDeque;
@@ -2085,6 +2093,123 @@ mod tests {
         assert!(!outcome.has_errors());
         assert!(elapsed >= Duration::from_millis(120));
         assert!(elapsed < Duration::from_secs(30));
+    }
+
+    /// Helper that stays silent until stopped, then delivers its buffered
+    /// tail: the native helper's stop-drain contract.
+    struct StopTailHelper {
+        tail: VecDeque<PeerHelperEvent>,
+        stopped: bool,
+    }
+
+    impl PeerCaptureHelper for StopTailHelper {
+        fn poll_event(&mut self) -> Option<PeerHelperEvent> {
+            if self.stopped {
+                self.tail.pop_front()
+            } else {
+                None
+            }
+        }
+
+        fn stop(&mut self) {
+            self.stopped = true;
+        }
+    }
+
+    struct StopTailFactory(Option<StopTailHelper>);
+
+    impl PeerCaptureHelperFactory for StopTailFactory {
+        fn start(
+            &mut self,
+            _identity: &ResolvedPeerIdentity,
+        ) -> Result<StartedPeerCapture, PeerCaptureStartError> {
+            self.0
+                .take()
+                .map(|helper| StartedPeerCapture {
+                    helper: Box::new(helper),
+                    format: mono_16khz(),
+                    process_specific: true,
+                })
+                .ok_or(PeerCaptureStartError::Unavailable)
+        }
+    }
+
+    fn stop_tail_capture<T: SpeechTranscriber>(
+        tail: Vec<PeerHelperEvent>,
+        probabilities: &[f32],
+        transcriber: T,
+    ) -> (
+        PeerCaptureAdapter<ScriptedSnapshots, StopTailFactory>,
+        TestPipeline<T>,
+    ) {
+        let resolver = PeerResolver::new(
+            ScriptedSnapshots::new(vec![vec![vrchat_snapshot(100, 5)]]),
+            PlatformSupport::Supported,
+        );
+        let adapter = PeerCaptureAdapter::new(
+            resolver,
+            StopTailFactory(Some(StopTailHelper {
+                tail: tail.into(),
+                stopped: false,
+            })),
+        );
+        let gating = VadGating::new(
+            FakeEngine::scripted(probabilities),
+            VadGatingConfig::peer_capture(),
+        )
+        .unwrap();
+        let pipeline = PeerPipeline::new(gating, transcriber, "en");
+        (adapter, pipeline)
+    }
+
+    #[test]
+    fn capture_stage_reports_a_source_failure_from_the_stop_tail() {
+        // The deadline expires while the helper is silent; the stop-time
+        // tail then carries a source failure. The stop's run end must reach
+        // the outcome and the report even though the run never ended on its
+        // own, and the tail audio still reaches the pipeline.
+        let (mut adapter, mut pipeline) = stop_tail_capture(
+            vec![
+                mono_frame(&[0.5; 1536]),
+                PeerHelperEvent::SourceFailure("wasapi glitch".into()),
+            ],
+            &[0.9, 0.9, 0.9],
+            StubTranscriber,
+        );
+        let outcome = run_capture_stage(&mut adapter, &mut pipeline, Duration::from_millis(120));
+        assert_eq!(outcome.transcripts.len(), 1);
+        assert_eq!(
+            outcome.run_end,
+            Some(PeerRunEnd::SourceFailure {
+                instance_id: "100:5".into(),
+                reason: "wasapi glitch".into(),
+            })
+        );
+        assert!(outcome.has_errors());
+        let stage = capture_stage(outcome, Duration::from_millis(120), Duration::ZERO);
+        assert_eq!(stage.status, StageStatus::Error);
+        let data = stage.data.unwrap();
+        assert_eq!(data["runEnd"]["kind"], "source-failure");
+        assert_eq!(data["asr"]["results"][0]["text"], "en:1536");
+    }
+
+    #[test]
+    fn capture_stage_a_deadline_stop_with_the_target_alive_has_no_run_end() {
+        // VRChat is still alive when the deadline stop lands: the tail
+        // carries only audio (a parent-requested stop is never a target
+        // exit), so the run has no end and the stage stays ok.
+        let (mut adapter, mut pipeline) = stop_tail_capture(
+            vec![mono_frame(&[0.5; 1536])],
+            &[0.9, 0.9, 0.9],
+            StubTranscriber,
+        );
+        let outcome = run_capture_stage(&mut adapter, &mut pipeline, Duration::from_millis(120));
+        assert_eq!(outcome.run_end, None);
+        assert!(!outcome.has_errors());
+        assert_eq!(outcome.transcripts.len(), 1);
+        let stage = capture_stage(outcome, Duration::from_millis(120), Duration::ZERO);
+        assert_eq!(stage.status, StageStatus::Ok);
+        assert_eq!(stage.data.unwrap()["runEnd"], Value::Null);
     }
 
     // --- privacy ---

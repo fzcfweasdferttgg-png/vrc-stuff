@@ -41,8 +41,12 @@
 //!   dies), waits briefly, then kills and reaps. While waiting it drains the
 //!   event channel into a bounded pending queue, so queued audio and the
 //!   terminal event survive the stop and stay pollable — and a full channel
-//!   can never deadlock the reader's terminal send. `Drop` stops, so no
-//!   helper outlives its owner;
+//!   can never deadlock the reader's terminal send. A parent-requested stop
+//!   ends the stream cleanly: the helper's `capture_stopped` acknowledgement
+//!   produces no terminal event, so a deadline stop with the target still
+//!   alive is never misreported as a target exit, while a genuine
+//!   `target_exited` or `error` during the stop still propagates. `Drop`
+//!   stops, so no helper outlives its owner;
 //! - process identity is `pid:create_time` with exact u64 FILETIME ticks
 //!   end to end — never a float. The factory refuses to spawn without a
 //!   parseable identity, because capture without `--create-time` would
@@ -751,6 +755,9 @@ fn read_handshake<R: Read>(
 /// The reader thread's channel end, with the adapter's saturation semantics:
 /// a full channel drops whole frames, counts them, and flags the next
 /// delivered frame as a discontinuity. Terminal events are never dropped.
+/// Delivered discontinuity markers are counted in the shared
+/// `discontinuities` counter, which the stop-time [`PendingEvents`] queue
+/// also holds so a marker is counted exactly once across the transfer.
 struct EventSender {
     tx: SyncSender<PeerHelperEvent>,
     dropped: Arc<AtomicU64>,
@@ -813,6 +820,10 @@ impl EventSender {
 /// error. `first_sample` gaps and the header's own `discontinuity` flag both
 /// become a [`PeerHelperEvent::Discontinuity`] before the affected frame;
 /// the wire counter itself is never forwarded — the adapter stamps its own.
+/// A `capture_stopped` message (only ever sent in response to a parent stop
+/// request) ends the stream cleanly with no terminal event: a
+/// parent-requested stop is never reported as a target exit, while a genuine
+/// `target_exited` or `error` tail still propagates, even mid-stop.
 /// Frame blocks are bounded by the adapter's [`MAX_FRAME_BLOCK_SAMPLES`]
 /// before they are copied or queued; an oversized block is terminal, so a
 /// broken helper cannot fill the bounded channel with 64 MiB envelopes.
@@ -888,27 +899,26 @@ fn run_event_pump<R: Read>(
                 }
             }
             wire::EnvelopeKind::Control => {
-                let terminal =
-                    match serde_json::from_slice::<wire::ControlMessage>(&envelope.payload) {
-                        Ok(wire::ControlMessage::TargetExited { .. }) => {
-                            PeerHelperEvent::TargetExited
-                        }
-                        // Only a parent stop request produces `capture_stopped`;
-                        // treat it as a clean end of the stream.
-                        Ok(wire::ControlMessage::CaptureStopped { .. }) => {
-                            PeerHelperEvent::TargetExited
-                        }
-                        Ok(wire::ControlMessage::Error { code, message }) => {
-                            PeerHelperEvent::SourceFailure(format!("{code}: {message}"))
-                        }
-                        Ok(_) => PeerHelperEvent::SourceFailure(
-                            "the capture helper sent an unexpected control message".to_owned(),
-                        ),
-                        Err(_) => PeerHelperEvent::SourceFailure(
-                            "the capture helper sent invalid control JSON".to_owned(),
-                        ),
-                    };
-                sender.terminal(terminal);
+                match serde_json::from_slice::<wire::ControlMessage>(&envelope.payload) {
+                    Ok(wire::ControlMessage::TargetExited { .. }) => {
+                        sender.terminal(PeerHelperEvent::TargetExited);
+                    }
+                    // Only a parent stop request produces `capture_stopped`:
+                    // the stream ends because the parent asked, not because
+                    // the target exited, so the clean end carries no terminal
+                    // event — a parent-requested stop is never a target exit.
+                    Ok(wire::ControlMessage::CaptureStopped { .. }) => {}
+                    Ok(wire::ControlMessage::Error { code, message }) => {
+                        sender
+                            .terminal(PeerHelperEvent::SourceFailure(format!("{code}: {message}")));
+                    }
+                    Ok(_) => sender.terminal(PeerHelperEvent::SourceFailure(
+                        "the capture helper sent an unexpected control message".to_owned(),
+                    )),
+                    Err(_) => sender.terminal(PeerHelperEvent::SourceFailure(
+                        "the capture helper sent invalid control JSON".to_owned(),
+                    )),
+                }
                 return;
             }
         }
@@ -1012,6 +1022,12 @@ impl StderrStats {
 /// flags the next queued frame as a discontinuity. Terminal events are never
 /// dropped; the bound is exceeded by at most the terminal event and its owed
 /// discontinuity marker, mirroring the channel's own rule.
+///
+/// Delivered discontinuity markers are counted exactly once in the shared
+/// `discontinuities` counter: a marker that arrived as a channel event was
+/// already counted by the [`EventSender`] before the transfer and is never
+/// recounted here, while a marker this queue itself owed (a dropped frame
+/// with no marker yet owed) is counted when it is materialized.
 struct PendingEvents {
     queue: VecDeque<PeerHelperEvent>,
     capacity: usize,
@@ -1019,16 +1035,24 @@ struct PendingEvents {
     /// [`PeerHelperEvent::Discontinuity`] arrived, or a frame was dropped,
     /// while the queue had no room for the marker itself.
     discontinuity_pending: bool,
+    /// The owed marker already reached the event stream — and the shared
+    /// counter — through the [`EventSender`] before the transfer into this
+    /// queue. Only a marker this queue owed itself is counted when it is
+    /// materialized.
+    discontinuity_counted: bool,
     dropped: Arc<AtomicU64>,
+    discontinuities: Arc<AtomicU64>,
 }
 
 impl PendingEvents {
-    fn new(capacity: usize, dropped: Arc<AtomicU64>) -> Self {
+    fn new(capacity: usize, dropped: Arc<AtomicU64>, discontinuities: Arc<AtomicU64>) -> Self {
         Self {
             queue: VecDeque::new(),
             capacity,
             discontinuity_pending: false,
+            discontinuity_counted: false,
             dropped,
+            discontinuities,
         }
     }
 
@@ -1036,29 +1060,48 @@ impl PendingEvents {
         match event {
             // A bare marker is folded into the owed flag and materialized
             // right before the next queued frame, so it can never occupy the
-            // last slot a frame needs.
-            PeerHelperEvent::Discontinuity => self.discontinuity_pending = true,
+            // last slot a frame needs. It was counted by the EventSender
+            // when it entered the channel: never count it again here.
+            PeerHelperEvent::Discontinuity => {
+                self.discontinuity_pending = true;
+                self.discontinuity_counted = true;
+            }
             PeerHelperEvent::Frame(frame) => {
                 let needed = if self.discontinuity_pending { 2 } else { 1 };
                 if self.queue.len() + needed <= self.capacity {
-                    if self.discontinuity_pending {
-                        self.queue.push_back(PeerHelperEvent::Discontinuity);
-                        self.discontinuity_pending = false;
-                    }
+                    self.materialize_discontinuity();
                     self.queue.push_back(PeerHelperEvent::Frame(frame));
                 } else {
                     self.dropped.fetch_add(1, Ordering::Relaxed);
-                    self.discontinuity_pending = true;
+                    // The lost frame is flagged by the owed marker; a marker
+                    // already owed (counted or not) covers this loss too.
+                    if !self.discontinuity_pending {
+                        self.discontinuity_pending = true;
+                        self.discontinuity_counted = false;
+                    }
                 }
             }
             terminal @ (PeerHelperEvent::TargetExited | PeerHelperEvent::SourceFailure(_)) => {
-                if self.discontinuity_pending {
-                    self.queue.push_back(PeerHelperEvent::Discontinuity);
-                    self.discontinuity_pending = false;
-                }
+                self.materialize_discontinuity();
                 self.queue.push_back(terminal);
             }
         }
+    }
+
+    /// Deliver the owed marker, if any, counting it exactly once: a marker
+    /// this queue owed itself (a dropped frame) is new to the event stream
+    /// and joins the shared counter; a marker transferred from the channel
+    /// was already counted by the [`EventSender`].
+    fn materialize_discontinuity(&mut self) {
+        if !self.discontinuity_pending {
+            return;
+        }
+        if !self.discontinuity_counted {
+            self.discontinuities.fetch_add(1, Ordering::Relaxed);
+        }
+        self.queue.push_back(PeerHelperEvent::Discontinuity);
+        self.discontinuity_pending = false;
+        self.discontinuity_counted = false;
     }
 
     fn pop_front(&mut self) -> Option<PeerHelperEvent> {
@@ -1331,7 +1374,11 @@ impl PeerCaptureHelperFactory for NativePeerFactory {
                 helper: Box::new(NativePeerHelper {
                     child,
                     events: event_rx,
-                    pending: PendingEvents::new(self.event_capacity, Arc::clone(&dropped_frames)),
+                    pending: PendingEvents::new(
+                        self.event_capacity,
+                        Arc::clone(&dropped_frames),
+                        Arc::clone(&discontinuities),
+                    ),
                     reader: Some(reader),
                     stderr: Some(stderr_thread),
                     stopping,
@@ -2130,10 +2177,6 @@ mod tests {
         let (events, _) = pump(&stream, 16, false);
         assert_eq!(events, vec![PeerHelperEvent::TargetExited]);
 
-        let stream = stream_of(&[golden::CAPTURE_STOPPED]);
-        let (events, _) = pump(&stream, 16, false);
-        assert_eq!(events, vec![PeerHelperEvent::TargetExited]);
-
         let stream = stream_of(&[golden::ERROR_ACTIVATION]);
         let (events, _) = pump(&stream, 16, false);
         assert_eq!(
@@ -2149,6 +2192,27 @@ mod tests {
         let (events, _) = pump(&bad, 16, false);
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], PeerHelperEvent::SourceFailure(_)));
+    }
+
+    #[test]
+    fn a_parent_requested_stop_is_a_clean_end_never_a_target_exit() {
+        // `capture_stopped` acknowledges the parent's own stop request: the
+        // stream ends with no terminal event, whether or not the stop flag
+        // is set yet, and audio sent before it is still delivered.
+        let stream = stream_of(&[&f32_frame(0, false, 0.25), golden::CAPTURE_STOPPED]);
+        for stopping in [false, true] {
+            let (events, _) = pump(&stream, 16, stopping);
+            assert_eq!(events, vec![frame_event(0.25)], "stopping={stopping}");
+        }
+        // A genuine target exit in the same position still propagates, even
+        // when the parent is already stopping (the target exited right at
+        // the deadline).
+        let stream = stream_of(&[&f32_frame(0, false, 0.25), golden::TARGET_EXITED]);
+        let (events, _) = pump(&stream, 16, true);
+        assert_eq!(
+            events,
+            vec![frame_event(0.25), PeerHelperEvent::TargetExited]
+        );
     }
 
     #[test]
@@ -2187,9 +2251,14 @@ mod tests {
 
     // --- stop-time pending queue ---
 
-    fn pending_events(capacity: usize) -> (PendingEvents, Arc<AtomicU64>) {
+    fn pending_events(capacity: usize) -> (PendingEvents, Arc<AtomicU64>, Arc<AtomicU64>) {
         let dropped = Arc::new(AtomicU64::new(0));
-        (PendingEvents::new(capacity, Arc::clone(&dropped)), dropped)
+        let discontinuities = Arc::new(AtomicU64::new(0));
+        (
+            PendingEvents::new(capacity, Arc::clone(&dropped), Arc::clone(&discontinuities)),
+            dropped,
+            discontinuities,
+        )
     }
 
     fn pending_frame(fill: u8) -> PeerHelperEvent {
@@ -2198,7 +2267,7 @@ mod tests {
 
     #[test]
     fn pending_preserves_order_and_materializes_markers_before_frames() {
-        let (mut pending, dropped) = pending_events(8);
+        let (mut pending, dropped, discontinuities) = pending_events(8);
         pending.push(pending_frame(1));
         pending.push(PeerHelperEvent::Discontinuity);
         pending.push(pending_frame(2));
@@ -2209,16 +2278,21 @@ mod tests {
         assert_eq!(pending.pop_front(), Some(PeerHelperEvent::TargetExited));
         assert_eq!(pending.pop_front(), None);
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        // The transferred marker was already counted by the EventSender
+        // before it reached the queue: materializing it adds no count.
+        assert_eq!(discontinuities.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn a_full_pending_queue_drops_frames_counts_them_and_flags_the_next_one() {
-        let (mut pending, dropped) = pending_events(2);
+        let (mut pending, dropped, discontinuities) = pending_events(2);
         pending.push(pending_frame(1));
         pending.push(pending_frame(2));
         // Full: the frame is dropped and counted, the loss flagged.
         pending.push(pending_frame(3));
-        // A bare marker folds into the same owed flag.
+        // A bare marker folds into the same owed flag: the source's marker
+        // subsumes the one the queue owed, so the collapse stays counted
+        // exactly once (by the EventSender, before the transfer).
         pending.push(PeerHelperEvent::Discontinuity);
         // The terminal event is never dropped; it materializes the owed
         // marker first, exceeding the bound by exactly those two.
@@ -2229,11 +2303,12 @@ mod tests {
         assert_eq!(pending.pop_front(), Some(PeerHelperEvent::TargetExited));
         assert_eq!(pending.pop_front(), None);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(discontinuities.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn a_terminal_event_in_a_full_pending_queue_is_never_dropped() {
-        let (mut pending, dropped) = pending_events(1);
+        let (mut pending, dropped, _discontinuities) = pending_events(1);
         pending.push(pending_frame(1));
         pending.push(PeerHelperEvent::SourceFailure("glitch".to_owned()));
         assert_eq!(pending.pop_front(), Some(pending_frame(1)));
@@ -2243,6 +2318,69 @@ mod tests {
         );
         assert_eq!(pending.pop_front(), None);
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_marker_the_queue_owed_is_counted_once_when_materialized() {
+        let (mut pending, dropped, discontinuities) = pending_events(1);
+        pending.push(pending_frame(1));
+        // Full: the frame is dropped and the queue owes a marker that is new
+        // to the event stream, so the queue itself must count it — but only
+        // once it is actually delivered.
+        pending.push(pending_frame(2));
+        assert_eq!(discontinuities.load(Ordering::Relaxed), 0);
+        pending.push(PeerHelperEvent::TargetExited);
+        assert_eq!(pending.pop_front(), Some(pending_frame(1)));
+        assert_eq!(pending.pop_front(), Some(PeerHelperEvent::Discontinuity));
+        assert_eq!(pending.pop_front(), Some(PeerHelperEvent::TargetExited));
+        assert_eq!(pending.pop_front(), None);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(discontinuities.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_marker_counted_by_the_sender_is_not_recounted_after_the_transfer() {
+        // The real stop-time path: the EventSender counts the marker it
+        // delivers into the channel; the transfer into the pending queue
+        // must deliver that same marker without a second count.
+        let (tx, rx) = mpsc::sync_channel(2);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let discontinuities = Arc::new(AtomicU64::new(0));
+        let mut sender = EventSender {
+            tx,
+            dropped: Arc::clone(&dropped),
+            discontinuities: Arc::clone(&discontinuities),
+            discontinuity_pending: false,
+        };
+        assert!(sender.frame(vec![1]));
+        assert!(sender.frame(vec![2]));
+        // Full: dropped and owed by the sender.
+        assert!(sender.frame(vec![3]));
+        assert_eq!(rx.try_recv(), Ok(pending_frame(1)));
+        // The sender delivers (and counts) its owed marker; the frame
+        // itself is dropped on the still-full channel.
+        assert!(sender.frame(vec![4]));
+        assert_eq!(discontinuities.load(Ordering::Relaxed), 1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+
+        // The stop-time transfer moves what the channel holds into the
+        // pending queue, then the terminal event arrives behind it.
+        let mut pending = PendingEvents::new(4, Arc::clone(&dropped), Arc::clone(&discontinuities));
+        while let Ok(event) = rx.try_recv() {
+            pending.push(event);
+        }
+        sender.terminal(PeerHelperEvent::TargetExited);
+        while let Ok(event) = rx.try_recv() {
+            pending.push(event);
+        }
+        assert_eq!(pending.pop_front(), Some(pending_frame(2)));
+        assert_eq!(pending.pop_front(), Some(PeerHelperEvent::Discontinuity));
+        assert_eq!(pending.pop_front(), Some(PeerHelperEvent::TargetExited));
+        assert_eq!(pending.pop_front(), None);
+        // One marker was delivered and it was counted exactly once — by the
+        // sender, before the transfer.
+        assert_eq!(discontinuities.load(Ordering::Relaxed), 1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
     }
 
     // --- stderr drain ---
@@ -2503,19 +2641,20 @@ mod tests {
         helper.stop();
         assert!(before.elapsed() < Duration::from_secs(5));
         // stop() joined the reader and stderr threads, which only exit once
-        // the child's pipes close: the child is gone. The stop-time drain
-        // preserved the terminal event the helper sent while exiting; it
-        // stays pollable after stop.
-        assert_eq!(helper.poll_event(), Some(PeerHelperEvent::TargetExited));
+        // the child's pipes close: the child is gone. The helper's
+        // `capture_stopped` acknowledgement produced no terminal event — a
+        // parent-requested stop with the target still alive is never a
+        // target exit — so nothing is left to poll.
         assert!(helper.poll_event().is_none());
     }
 
     #[test]
     fn stop_drains_a_full_channel_so_the_tail_survives() {
         // A one-event channel and no polling before the stop: the channel is
-        // full when the helper flushes its final audio and terminal message,
-        // so without the stop-time drain the terminal send would block and
-        // the tail would be discarded with the receiver.
+        // full when the helper flushes its final audio and its
+        // `capture_stopped` acknowledgement, so without the stop-time drain
+        // the reader would block and the tail would be discarded with the
+        // receiver.
         let mut factory = NativePeerFactory::with_command_tuned(
             fake_command("capture-stop-tail"),
             HANDSHAKE_TIMEOUT,
@@ -2526,18 +2665,15 @@ mod tests {
         let mut helper = started.helper;
         helper.stop();
         let mut frames = 0u64;
-        let mut terminal = None;
         while let Some(event) = helper.poll_event() {
-            assert!(terminal.is_none(), "nothing follows the terminal event");
             match event {
                 PeerHelperEvent::Frame(_) => frames += 1,
                 PeerHelperEvent::Discontinuity => {}
-                event @ (PeerHelperEvent::TargetExited | PeerHelperEvent::SourceFailure(_)) => {
-                    terminal = Some(event);
+                PeerHelperEvent::TargetExited | PeerHelperEvent::SourceFailure(_) => {
+                    panic!("a parent-requested stop with the target alive has no terminal event")
                 }
             }
         }
-        assert_eq!(terminal, Some(PeerHelperEvent::TargetExited));
         // The first frame was queued before the stop and must survive; every
         // other frame is either delivered or counted as dropped — the loss
         // is never hidden.
@@ -2671,16 +2807,14 @@ mod tests {
         );
         adapter.start(PeerCaptureTarget::VrchatProcess).unwrap();
         // Stop without polling first: audio is still buffered inside the
-        // helper. The stop-time drain must deliver it — chunks and terminal
-        // metadata alike — before the adapter idles, exactly like the smoke
-        // command's final take before the pipeline flush.
+        // helper. The stop-time drain must deliver it before the adapter
+        // idles, exactly like the smoke command's final take before the
+        // pipeline flush. This is the deadline-stop regression: VRChat is
+        // still alive, so the helper's `capture_stopped` acknowledgement is
+        // a clean end — the explicit stop reports no run end and never a
+        // target exit.
         let end = adapter.stop();
-        assert_eq!(
-            end,
-            Some(PeerRunEnd::TargetExited {
-                instance_id: "4242:133856789123456789".to_owned(),
-            })
-        );
+        assert_eq!(end, None);
         let chunks = adapter.take();
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].samples, vec![0.25; 4]);

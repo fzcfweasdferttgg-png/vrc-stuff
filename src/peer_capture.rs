@@ -561,7 +561,9 @@ impl<P: ProcessSnapshotPort, F: PeerCaptureHelperFactory> PeerCaptureAdapter<P, 
     /// stay available through [`Self::take`]; captured audio is never
     /// discarded silently. Returns the run end when the drained tail carried
     /// one (for example the target exited just as the stop was requested);
-    /// the phase still becomes `Idle` because the stop was explicit.
+    /// the phase still becomes `Idle` because the stop was explicit. A
+    /// parent-requested stop normally carries no run end: the helper's stop
+    /// acknowledgement is a clean end of the stream, never a target exit.
     pub fn stop(&mut self) -> Option<PeerRunEnd> {
         self.stop_run().1
     }
