@@ -1838,8 +1838,8 @@ impl OverlayBridge {
         block_expirations: &HashMap<String, f64>,
     ) -> Result<OverlayDeliveryReceipt, OverlayBridgeError> {
         let now = self.shared.now();
-        let state = self.shared.state.load(Ordering::Relaxed);
         let mut mailbox = lock(&self.shared.mailbox);
+        let state = self.shared.state.load(Ordering::Relaxed);
         if state != STATE_RUNNING {
             let cause = if state == STATE_STOPPED {
                 "bridge_stopped"
@@ -1870,14 +1870,11 @@ impl OverlayBridge {
     /// The enqueue is synchronous (lock-only) like PuriPuly's; the owned
     /// thread writes it on its next pass, ahead of any scene.
     pub fn broadcast_shutdown(&self) -> Result<(), OverlayBridgeError> {
+        let mut mailbox = lock(&self.shared.mailbox);
         if self.shared.state.load(Ordering::Relaxed) != STATE_RUNNING {
             return Err(OverlayBridgeError::NotAcceptingControls);
         }
-        if lock(&self.shared.mailbox).enqueue_control(
-            SHUTDOWN_CONTROL_KEY,
-            SHUTDOWN_MESSAGE.to_string(),
-            true,
-        ) {
+        if mailbox.enqueue_control(SHUTDOWN_CONTROL_KEY, SHUTDOWN_MESSAGE.to_string(), true) {
             return Ok(());
         }
         // Terminal enqueue evicts non-shutdown controls, so this is
@@ -1894,7 +1891,10 @@ impl OverlayBridge {
         if self.thread.is_none() {
             return Ok(());
         }
-        self.shared.state.store(STATE_STOPPING, Ordering::Relaxed);
+        {
+            let _mailbox = lock(&self.shared.mailbox);
+            self.shared.state.store(STATE_STOPPING, Ordering::Relaxed);
+        }
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
