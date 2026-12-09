@@ -281,7 +281,8 @@ pub trait OverlayChildHandle {
 }
 
 /// Child process factory (PuriPuly `OverlayProcessRunner`): prepare the
-/// executable identity, then spawn with a written manifest.
+/// executable identity, then spawn with a written manifest. Handles are
+/// `Send` so the future owner can supervise the child from its own thread.
 pub trait OverlayChildFactory {
     /// Validate and return the executable to launch. For the packaged child
     /// name this includes the pinned `openvr_api.dll` identity check.
@@ -289,7 +290,7 @@ pub trait OverlayChildFactory {
     fn spawn(
         &self,
         request: &OverlaySpawn,
-    ) -> Result<Box<dyn OverlayChildHandle>, OverlayProcessFailure>;
+    ) -> Result<Box<dyn OverlayChildHandle + Send>, OverlayProcessFailure>;
 }
 
 /// Coalescing key for the bounded lifecycle queue (PuriPuly
@@ -573,7 +574,9 @@ impl ChildLineSink {
 }
 
 /// Bounded line splitter shared by both pipe readers (PuriPuly discards
-/// oversized lines whole; the partial bytes are dropped at the newline).
+/// oversized lines whole; the partial bytes are dropped at the newline, and
+/// an oversized final line without a newline is discarded and counted at
+/// EOF).
 fn read_child_stream<R: Read>(mut stream: R, stream_name: &'static str, sink: &ChildLineSink) {
     let mut pending: Vec<u8> = Vec::new();
     let mut overflowing = false;
@@ -581,7 +584,9 @@ fn read_child_stream<R: Read>(mut stream: R, stream_name: &'static str, sink: &C
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => {
-                if !pending.is_empty() && !overflowing {
+                if overflowing {
+                    sink.count(|counters| counters.oversized_lines += 1);
+                } else if !pending.is_empty() {
                     sink.handle_line(&pending, stream_name);
                 }
                 return;
@@ -833,7 +838,7 @@ impl OverlayChildFactory for RealOverlayChildFactory {
     fn spawn(
         &self,
         request: &OverlaySpawn,
-    ) -> Result<Box<dyn OverlayChildHandle>, OverlayProcessFailure> {
+    ) -> Result<Box<dyn OverlayChildHandle + Send>, OverlayProcessFailure> {
         Ok(Box::new(RealOverlayChildHandle::spawn(request)?))
     }
 }
@@ -953,7 +958,7 @@ pub enum OverlayChildPoll {
 /// target): owns the handle, the per-run manifest, startup gating, and the
 /// graceful -> kill -> bounded-reap teardown.
 pub struct OverlayChild {
-    handle: Box<dyn OverlayChildHandle>,
+    handle: Box<dyn OverlayChildHandle + Send>,
     config: OverlayProcessConfig,
     overlay_instance_id: String,
     runtime_generation: u64,
@@ -1111,7 +1116,9 @@ impl OverlayChild {
     /// The child exited during startup: reconcile terminal events that
     /// raced the exit (the child writes `startup_error` and exits
     /// immediately, and the pipe reader may lag the exit observation),
-    /// then fall back to the exit-code mapping.
+    /// then fall back to the exit-code mapping. Empty polls do not end the
+    /// reconciliation: it continues until [`TERMINAL_EVENT_GRACE`] expires
+    /// so a delayed terminal event still wins over the exit-code mapping.
     fn reconcile_startup_exit(&mut self, code: i32) -> Result<(), OverlayProcessFailure> {
         let deadline = Instant::now() + TERMINAL_EVENT_GRACE;
         loop {
@@ -1120,7 +1127,7 @@ impl OverlayChild {
                 break;
             }
             let Some(message) = self.handle.next_event(remaining.min(WAIT_TICK)) else {
-                break;
+                continue;
             };
             match self.classify_startup(message) {
                 StartupOutcome::Ready => {
@@ -1170,8 +1177,9 @@ impl OverlayChild {
         OverlayChildPoll::Idle
     }
 
-    /// Fail the child (startup or connected): terminate if still running,
-    /// reap, clean the manifest, and record the first failure. Idempotent.
+    /// Fail the child (startup or connected): request a graceful close,
+    /// terminate if still running, reap, clean the manifest, and record the
+    /// first failure. Idempotent.
     pub fn fail(
         &mut self,
         failure: OverlayProcessFailure,
@@ -1190,12 +1198,10 @@ impl OverlayChild {
         if self.shutdown_finalized {
             return;
         }
-        if !self.exit_confirmed() {
-            self.graceful_then_kill(graceful);
-        } else {
-            self.finish_readers();
-            self.drain_shutdown_events();
-        }
+        // PuriPuly `_complete_failure` attempts the configured graceful
+        // request even when the child already exited; only the terminate
+        // escalation is gated on the exit state.
+        self.graceful_then_kill(graceful);
         self.cleanup_manifest();
         self.shutdown_finalized = true;
     }
@@ -1211,12 +1217,10 @@ impl OverlayChild {
             return self.receipt.clone();
         }
         self.phase = OverlayChildPhase::Stopping;
-        if !self.exit_confirmed() {
-            self.graceful_then_kill(graceful);
-        } else {
-            self.finish_readers();
-            self.drain_shutdown_events();
-        }
+        // PuriPuly attempts the configured graceful request even when the
+        // child already exited; only the terminate escalation is gated on
+        // the exit state.
+        self.graceful_then_kill(graceful);
         self.receipt.graceful_completed = self.receipt.terminal_status_received
             && self.receipt.exit_code == Some(0)
             && self.receipt.terminal_cause.is_none();
@@ -1546,6 +1550,9 @@ mod tests {
         terminate_calls: u32,
         finish_readers_fails: bool,
         counters: OverlayChildCounters,
+        /// Models a pipe reader that lags the exit observation: queued
+        /// events become visible only at this instant.
+        events_available_at: Option<Instant>,
     }
 
     /// A scripted child handle whose state the test keeps driving through
@@ -1580,6 +1587,18 @@ mod tests {
             state.exit = Some(FakeExit::Exited(exit));
         }
 
+        /// Delay the visibility of queued events, like a pipe reader that
+        /// lags the exit observation.
+        fn delay_events(&self, delay: Duration) {
+            self.lock().events_available_at = Some(Instant::now() + delay);
+        }
+
+        fn events_visible(state: &FakeChildState) -> bool {
+            state
+                .events_available_at
+                .is_none_or(|available_at| Instant::now() >= available_at)
+        }
+
         fn terminate_calls(&self) -> u32 {
             self.lock().terminate_calls
         }
@@ -1592,7 +1611,7 @@ mod tests {
 
         fn next_event(&mut self, timeout: Duration) -> Option<OverlayChildMessage> {
             let mut state = self.lock();
-            if state.events.is_empty() {
+            if state.events.is_empty() || !Self::events_visible(&state) {
                 // Throttle the supervisor's poll loop like a blocking wait.
                 drop(state);
                 thread::sleep(timeout.min(Duration::from_millis(1)));
@@ -1602,7 +1621,11 @@ mod tests {
         }
 
         fn drain_events(&mut self) -> Vec<OverlayChildMessage> {
-            self.lock().events.drain(..).collect()
+            let mut state = self.lock();
+            if !Self::events_visible(&state) {
+                return Vec::new();
+            }
+            state.events.drain(..).collect()
         }
 
         fn try_exit(&mut self) -> Option<i32> {
@@ -1676,7 +1699,7 @@ mod tests {
         fn spawn(
             &self,
             request: &OverlaySpawn,
-        ) -> Result<Box<dyn OverlayChildHandle>, OverlayProcessFailure> {
+        ) -> Result<Box<dyn OverlayChildHandle + Send>, OverlayProcessFailure> {
             self.spawns.set(self.spawns.get() + 1);
             self.spawned_manifest_existed
                 .set(request.manifest_path.is_file());
@@ -1970,6 +1993,32 @@ mod tests {
     }
 
     #[test]
+    fn startup_exit_reconciles_a_terminal_event_that_arrives_late() {
+        let dir = test_dir("late-terminal-startup");
+        let spec = launch_spec(&dir);
+        // The child exits 20 immediately, but the pipe reader delivers the
+        // startup_error only after 50 ms: reconciliation must keep polling
+        // until the grace expires instead of mapping the exit code at the
+        // first empty poll.
+        let handle = FakeChildHandle::new(
+            vec![startup_error_event("steamvr_not_running")],
+            FakeExit::Exited(exit_code::OPENVR_STARTUP_FAILED),
+        );
+        handle.delay_events(Duration::from_millis(50));
+        let factory = FakeFactory::with_handle(handle.clone());
+        let mut child = launch(&factory, &spec).expect("launch");
+        let error = child.wait_ready(None).expect_err("must fail");
+        assert_eq!(
+            error,
+            OverlayProcessFailure::ChildReported(OverlayFailureReason::SteamVrNotRunning)
+        );
+        assert_eq!(error.as_str(), "steamvr_not_running");
+        assert!(child.manifest_path().is_none());
+        drop(child);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn startup_timeout_kills_and_reaps() {
         let dir = test_dir("timeout");
         let spec = launch_spec(&dir);
@@ -2074,6 +2123,43 @@ mod tests {
         );
         assert!(receipt.exit_confirmed);
         assert!(!receipt.forced);
+        assert!(!receipt.cleanup_succeeded);
+        assert_eq!(child.phase(), OverlayChildPhase::Failed);
+        drop(child);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_of_an_exited_child_still_requests_graceful_and_maps_not_acknowledged() {
+        let dir = test_dir("exited-shutdown");
+        let spec = launch_spec(&dir);
+        // The child already exited 0 before the shutdown request (the ready
+        // raced the exit and connected through the startup reconciliation).
+        let handle = FakeChildHandle::new(vec![ready_event()], FakeExit::Exited(0));
+        let factory = FakeFactory::with_handle(handle.clone());
+        let mut child = launch(&factory, &spec).expect("launch");
+        child.wait_ready(None).expect("ready");
+        let mut requests = 0_u32;
+        let receipt = {
+            let mut request = || {
+                requests += 1;
+                Ok(())
+            };
+            child.shutdown(Some(&mut request))
+        };
+        assert_eq!(
+            requests, 1,
+            "the graceful request is attempted even for an exited child"
+        );
+        assert_eq!(receipt.graceful_request, GracefulRequestOutcome::Sent);
+        assert!(receipt.exit_confirmed);
+        assert_eq!(receipt.exit_code, Some(0));
+        assert!(!receipt.forced);
+        assert!(!receipt.acknowledged);
+        assert_eq!(
+            receipt.terminal_cause,
+            Some(OverlayProcessFailure::ShutdownNotAcknowledged)
+        );
         assert!(!receipt.cleanup_succeeded);
         assert_eq!(child.phase(), OverlayChildPhase::Failed);
         drop(child);
@@ -2395,6 +2481,31 @@ mod tests {
             counters.logged_lines, 1,
             "the line after the flood survives"
         );
+    }
+
+    #[test]
+    fn an_unterminated_oversized_final_line_is_counted_at_eof() {
+        let queue = Arc::new(BoundedEventQueue::default());
+        let counters = Arc::new(Mutex::new(OverlayChildCounters::default()));
+        let sink = sink_with(&queue, &counters, "token");
+        // The child dies mid-line: the oversized tail has no newline and is
+        // discarded whole, but still counted like any oversized line.
+        let stream = vec![b'x'; CHILD_LINE_BYTE_LIMIT + 100];
+        let mut reader: &[u8] = &stream;
+        read_child_stream(&mut reader, "stdout", &sink);
+        let counters = *counters.lock().unwrap();
+        assert_eq!(counters.oversized_lines, 1);
+        assert_eq!(counters.logged_lines, 0);
+        assert_eq!(counters.unstamped_lines, 0);
+    }
+
+    #[test]
+    fn child_handles_are_send_for_future_supervision() {
+        fn assert_send<T: Send>() {}
+        assert_send::<OverlayChild>();
+        assert_send::<RealOverlayChildHandle>();
+        assert_send::<FakeChildHandle>();
+        assert_send::<Box<dyn OverlayChildHandle + Send>>();
     }
 
     // --- real process through the fake-overlay-child example ---------------
