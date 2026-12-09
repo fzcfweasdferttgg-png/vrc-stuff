@@ -115,8 +115,12 @@ pub trait CaptureBackend {
     /// Start streaming.
     fn start(&mut self) -> Result<(), CaptureError>;
     /// Wait up to `wait` for packets or target exit, then drain the stream.
+    /// The session performs one final zero-wait pump after [`Self::stop`] to
+    /// drain packets buffered at shutdown, so implementations must tolerate
+    /// a pump after stop (WASAPI keeps buffered packets readable after
+    /// `IAudioClient::Stop`).
     fn pump(&mut self, wait: Duration) -> Result<PumpOutcome, CaptureError>;
-    /// Stop streaming. Called at most once, after the last pump.
+    /// Stop streaming. Called at most once, after the last regular pump.
     fn stop(&mut self);
 }
 
@@ -194,6 +198,24 @@ pub fn run_capture_session<W: Write, B: CaptureBackend>(
     loop {
         if stop.load(Ordering::SeqCst) {
             backend.stop();
+            // Final drain: packets still buffered in the stream at the stop
+            // request are emitted before `capture_stopped`, so a
+            // parent-requested stop loses no captured audio. Stopping the
+            // backend first freezes the stream; the zero-wait pump then
+            // collects what was already captured.
+            let packets = match backend
+                .pump(Duration::ZERO)
+                .map_err(SessionError::Backend)?
+            {
+                PumpOutcome::Running(packets) | PumpOutcome::TargetExited(packets) => packets,
+            };
+            emit_packets(
+                writer,
+                format,
+                packets,
+                &mut first_sample,
+                &mut stream_start,
+            )?;
             writer.write_control(&ControlMessage::CaptureStopped {
                 pid: target.pid,
                 reason: "stop_requested".to_string(),
@@ -420,6 +442,52 @@ mod tests {
                 reason: "stop_requested".to_string()
             }
         );
+    }
+
+    #[test]
+    fn stop_request_drains_buffered_packets_before_capture_stopped() {
+        // Packets still buffered when the stop request arrives are emitted
+        // (in order, with a continuous sample counter) before the terminal
+        // message: a parent-requested stop loses no captured audio.
+        let stop = AtomicBool::new(true);
+        let mut backend = FakeBackend::new(vec![Ok(PumpOutcome::Running(vec![
+            packet(480, 1),
+            packet(240, 2),
+        ]))]);
+        let mut writer = EnvelopeWriter::new(Vec::new());
+        let end = run_capture_session(&mut writer, &target(), &mut backend, &stop).unwrap();
+        assert_eq!(end, SessionEnd::Stopped);
+        assert!(backend.stopped);
+
+        let bytes = writer.into_inner();
+        let mut reader = crate::protocol::EnvelopeReader::new(bytes.as_slice());
+        assert!(matches!(
+            reader.read_control().unwrap().unwrap(),
+            ControlMessage::CaptureStarted { .. }
+        ));
+        let mut first_samples = Vec::new();
+        loop {
+            match reader.read_envelope().unwrap() {
+                Some(envelope) if envelope.kind == crate::envelope::EnvelopeKind::Audio => {
+                    let (header, _) = FrameHeader::decode(&envelope.payload).unwrap();
+                    first_samples.push(header.first_sample);
+                }
+                Some(_) => panic!("expected audio before the terminal message"),
+                None => panic!("missing terminal message"),
+            }
+            if first_samples.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(first_samples, vec![0, 480]);
+        assert_eq!(
+            reader.read_control().unwrap().unwrap(),
+            ControlMessage::CaptureStopped {
+                pid: 4242,
+                reason: "stop_requested".to_string()
+            }
+        );
+        assert!(reader.read_envelope().unwrap().is_none());
     }
 
     #[test]

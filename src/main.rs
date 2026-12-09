@@ -654,6 +654,12 @@ struct PeerSmokeResult {
     pipeline_errors: Vec<String>,
     suppressed_pipeline_errors: u64,
     dropped_chunks: u64,
+    /// Helper-side loss counters of the run (frames dropped in the helper's
+    /// own queues, discontinuity events it delivered). Per-run and reset on
+    /// restart; a zero is the helper's report of no loss, never an
+    /// unmeasured placeholder.
+    helper_dropped_frames: u64,
+    helper_discontinuities: u64,
 }
 
 impl PeerSmokeResult {
@@ -794,7 +800,9 @@ where
         std::thread::sleep(PEER_POLL_INTERVAL);
     }
     // Drain what arrived between the last poll and the stop, then stop and
-    // reap the helper. Queued chunks are never discarded silently.
+    // reap the helper. The stop itself drains the helper's stop-time tail
+    // (final audio plus the terminal event) into the queue, so the take
+    // below still yields it; queued chunks are never discarded silently.
     let poll = adapter.poll();
     for chunk in poll.chunks {
         push_peer_chunk(pipeline, chunk, &mut result);
@@ -802,11 +810,20 @@ where
     if poll.run_end.is_some() {
         result.run_end = poll.run_end;
     }
-    adapter.stop();
+    let stop_end = adapter.stop();
     for chunk in adapter.take() {
         push_peer_chunk(pipeline, chunk, &mut result);
     }
+    // A run end carried by the stop-time tail (for example the target
+    // exited right at the deadline) is reported when the run had not
+    // already ended on its own.
+    if result.run_end.is_none() {
+        result.run_end = stop_end;
+    }
     result.dropped_chunks = adapter.dropped_chunks();
+    let metrics = adapter.helper_metrics();
+    result.helper_dropped_frames = metrics.dropped_frames;
+    result.helper_discontinuities = metrics.discontinuities;
     match pipeline.flush() {
         Ok(mut transcripts) => result.transcripts.append(&mut transcripts),
         Err(mut error) => {
@@ -866,6 +883,10 @@ fn peer_smoke_envelope(
         "capture": capture,
         "runEnd": result.run_end.as_ref().map(peer_run_end_json),
         "droppedChunks": result.dropped_chunks,
+        // Helper-side loss counters, per run: distinct from droppedChunks
+        // (the adapter's own queue). Zero means the helper reported no loss.
+        "helperDroppedFrames": result.helper_dropped_frames,
+        "helperDiscontinuities": result.helper_discontinuities,
         "utterances": utterances,
     });
     if let Some(object) = envelope.as_object_mut() {
@@ -1462,10 +1483,13 @@ mod tests {
     use super::*;
     use hex_vrc::osc_chatbox::CHATBOX_INPUT_ADDRESS;
     use hex_vrc::peer_capture::{
-        PeerCaptureStartError, PeerFrame, PeerHelperEvent, PeerStreamFormat, ScriptedHelper,
-        ScriptedHelperFactory, ScriptedStart,
+        PeerCaptureHelper, PeerCaptureHelperFactory, PeerCaptureStartError, PeerFrame,
+        PeerHelperEvent, PeerHelperMetrics, PeerStreamFormat, ScriptedHelper,
+        ScriptedHelperFactory, ScriptedStart, StartedPeerCapture,
     };
-    use hex_vrc::peer_resolver::{PlatformSupport, ProcessSnapshot, ScriptedSnapshots};
+    use hex_vrc::peer_resolver::{
+        PlatformSupport, ProcessSnapshot, ResolvedPeerIdentity, ScriptedSnapshots,
+    };
     use hex_vrc::secret::SecretString;
     use hex_vrc::self_pipeline::UtteranceTranslation;
     use hex_vrc::transcribe::TranscriptionReport;
@@ -2457,6 +2481,11 @@ mod tests {
         assert_eq!(envelope["capture"]["sampleRate"], 16_000);
         assert_eq!(envelope["capture"]["sampleFormat"], "f32le");
         assert_eq!(envelope["runEnd"]["kind"], "target-exited");
+        assert_eq!(envelope["droppedChunks"], 0);
+        // The helper-side loss counters ride the same envelope; a scripted
+        // fake reports its (zero) counters rather than omitting them.
+        assert_eq!(envelope["helperDroppedFrames"], 0);
+        assert_eq!(envelope["helperDiscontinuities"], 0);
         assert_eq!(envelope["utterances"][0]["text"], "en:1536");
         assert_eq!(envelope["utterances"][0]["captureEpoch"], 1);
         assert!(envelope.get("captureError").is_none());
@@ -2572,6 +2601,99 @@ mod tests {
         // The wait is bounded by the requested duration, never unbounded.
         assert!(elapsed >= Duration::from_millis(120));
         assert!(elapsed < Duration::from_secs(30));
+    }
+
+    /// Helper that stays silent until stopped, then delivers its buffered
+    /// tail with scripted loss counters: the native helper's stop-drain
+    /// contract.
+    struct StopTailHelper {
+        tail: VecDeque<PeerHelperEvent>,
+        stopped: bool,
+    }
+
+    impl PeerCaptureHelper for StopTailHelper {
+        fn poll_event(&mut self) -> Option<PeerHelperEvent> {
+            if self.stopped {
+                self.tail.pop_front()
+            } else {
+                None
+            }
+        }
+
+        fn stop(&mut self) {
+            self.stopped = true;
+        }
+
+        fn metrics(&self) -> PeerHelperMetrics {
+            PeerHelperMetrics {
+                dropped_frames: 2,
+                discontinuities: 1,
+            }
+        }
+    }
+
+    struct StopTailFactory(Option<StopTailHelper>);
+
+    impl PeerCaptureHelperFactory for StopTailFactory {
+        fn start(
+            &mut self,
+            _identity: &ResolvedPeerIdentity,
+        ) -> Result<StartedPeerCapture, PeerCaptureStartError> {
+            self.0
+                .take()
+                .map(|helper| StartedPeerCapture {
+                    helper: Box::new(helper),
+                    format: mono_16khz(),
+                    process_specific: true,
+                })
+                .ok_or(PeerCaptureStartError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn peer_smoke_drains_the_stop_time_tail_before_the_pipeline_flush() {
+        // The helper delivers nothing while polled; the audio and the
+        // terminal event arrive only inside the stop. They must still reach
+        // the pipeline (before the flush) and the envelope.
+        let helper = StopTailHelper {
+            tail: VecDeque::from(vec![
+                mono_frame(&[0.5; 1536]),
+                PeerHelperEvent::TargetExited,
+            ]),
+            stopped: false,
+        };
+        let resolver = PeerResolver::new(
+            ScriptedSnapshots::new(vec![vec![vrchat_snapshot(100, 5)]]),
+            PlatformSupport::Supported,
+        );
+        let mut adapter = PeerCaptureAdapter::new(resolver, StopTailFactory(Some(helper)));
+        let gating = VadGating::new(
+            FakePeerEngine::scripted(&[0.9, 0.9, 0.9]),
+            VadGatingConfig::peer_capture(),
+        )
+        .unwrap();
+        let mut pipeline = PeerPipeline::new(gating, StubPeerTranscriber, "en");
+        let result = run_peer_smoke(&mut adapter, &mut pipeline, Duration::from_millis(120));
+        assert_eq!(result.transcripts.len(), 1);
+        assert_eq!(result.transcripts[0].report.text, "en:1536");
+        // The tail's terminal metadata is reported even though the run was
+        // stopped at the deadline, not by the target exit.
+        assert_eq!(
+            result.run_end,
+            Some(PeerRunEnd::TargetExited {
+                instance_id: "100:5".into(),
+            })
+        );
+        // The helper's loss counters reach the envelope; a zero elsewhere
+        // would hide them.
+        assert_eq!(result.helper_dropped_frames, 2);
+        assert_eq!(result.helper_discontinuities, 1);
+        assert!(!result.has_errors());
+        let envelope = peer_smoke_envelope(&result, Duration::from_millis(120), "en", false);
+        assert_eq!(envelope["runEnd"]["kind"], "target-exited");
+        assert_eq!(envelope["helperDroppedFrames"], 2);
+        assert_eq!(envelope["helperDiscontinuities"], 1);
+        assert_eq!(envelope["utterances"][0]["text"], "en:1536");
     }
 
     #[test]

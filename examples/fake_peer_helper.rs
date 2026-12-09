@@ -11,8 +11,9 @@
 //!   streaming behaviors;
 //! - `capture-no-handshake`, `capture-bad-protocol`, `capture-audio-first`,
 //!   `capture-echo-mismatch`, `capture-system-wide`: handshake violations;
-//! - `capture-stop-ok` (honors a `stop` stdin line), `capture-ignore-stop`
-//!   (must be killed).
+//! - `capture-stop-ok` (honors a `stop` stdin line), `capture-stop-tail`
+//!   (emits final audio after the stop request, then `capture_stopped`),
+//!   `capture-ignore-stop` (must be killed).
 //!
 //! Without the environment variable it refuses to run, so it can never be
 //! mistaken for the real helper.
@@ -130,6 +131,25 @@ fn sleep_forever() {
     std::thread::sleep(Duration::from_secs(3600));
 }
 
+/// Block until the parent sends a `stop` line or closes stdin (EOF).
+fn wait_for_stop() {
+    let stdin = std::io::stdin();
+    let mut locked = stdin.lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match locked.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.trim() == "stop" {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn run(script: &str) -> i32 {
     match script {
         "list-ok" => {
@@ -237,21 +257,21 @@ fn run_capture(script: &str) -> i32 {
             write_stdout(&hello());
             write_stdout(&capture_started(pid, create_time, true, F32_FORMAT));
             write_stdout(&f32_frame(0, false, 0.25));
-            let stdin = std::io::stdin();
-            let mut locked = stdin.lock();
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match locked.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if line.trim() == "stop" {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
+            wait_for_stop();
+            write_stdout(&control(&format!(
+                r#"{{"type":"capture_stopped","pid":{pid},"reason":"stop_requested"}}"#
+            )));
+            0
+        }
+        "capture-stop-tail" => {
+            write_stdout(&hello());
+            write_stdout(&capture_started(pid, create_time, true, F32_FORMAT));
+            write_stdout(&f32_frame(0, false, 0.25));
+            wait_for_stop();
+            // Audio captured up to the stop request is flushed before the
+            // terminal message, like the real helper's final drain.
+            write_stdout(&f32_frame(4, false, 0.5));
+            write_stdout(&f32_frame(8, false, 0.75));
             write_stdout(&control(&format!(
                 r#"{{"type":"capture_stopped","pid":{pid},"reason":"stop_requested"}}"#
             )));

@@ -21,8 +21,10 @@
 //!   silent frames stay ordinary PCM frames;
 //! - the event channel is bounded. A full channel drops whole frames, counts
 //!   them, and flags the next delivered frame as a discontinuity — the
-//!   adapter's own saturation semantics one level down. Terminal events are
-//!   never dropped. The reader never stops draining stdout because the
+//!   adapter's own saturation semantics one level down. Delivered
+//!   discontinuity events are counted too, and both counters are exposed
+//!   through [`PeerCaptureHelper::metrics`]. Terminal events are never
+//!   dropped. The reader never stops draining stdout because the
 //!   channel is full: a stalled pipe would block the helper mid-flush and
 //!   lose audio inside WASAPI;
 //! - frame blocks are sanity-bounded by the adapter's
@@ -36,13 +38,17 @@
 //!   carries only the helper's own diagnostics;
 //! - `stop` writes a `stop` line, closes stdin (the helper also treats stdin
 //!   EOF as a stop request, which is what reaps the helper when the parent
-//!   dies), waits briefly, then kills and reaps. `Drop` stops, so no helper
-//!   outlives its owner;
+//!   dies), waits briefly, then kills and reaps. While waiting it drains the
+//!   event channel into a bounded pending queue, so queued audio and the
+//!   terminal event survive the stop and stay pollable — and a full channel
+//!   can never deadlock the reader's terminal send. `Drop` stops, so no
+//!   helper outlives its owner;
 //! - process identity is `pid:create_time` with exact u64 FILETIME ticks
 //!   end to end — never a float. The factory refuses to spawn without a
 //!   parseable identity, because capture without `--create-time` would
 //!   silently drop PID-reuse protection.
 
+use std::collections::VecDeque;
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -54,8 +60,8 @@ use std::time::{Duration, Instant};
 
 use crate::peer_capture::{
     DEFAULT_QUEUE_CHUNKS, MAX_FRAME_BLOCK_SAMPLES, PeerCaptureHelper, PeerCaptureHelperFactory,
-    PeerCaptureStartError, PeerFrame, PeerHelperEvent, PeerSampleEncoding, PeerStreamFormat,
-    StartedPeerCapture,
+    PeerCaptureStartError, PeerFrame, PeerHelperEvent, PeerHelperMetrics, PeerSampleEncoding,
+    PeerStreamFormat, StartedPeerCapture,
 };
 use crate::peer_resolver::{
     PlatformSupport, ProcessSnapshot, ProcessSnapshotPort, ResolvedPeerIdentity, SnapshotError,
@@ -748,6 +754,7 @@ fn read_handshake<R: Read>(
 struct EventSender {
     tx: SyncSender<PeerHelperEvent>,
     dropped: Arc<AtomicU64>,
+    discontinuities: Arc<AtomicU64>,
     discontinuity_pending: bool,
 }
 
@@ -783,6 +790,7 @@ impl EventSender {
         match self.tx.try_send(PeerHelperEvent::Discontinuity) {
             Ok(()) => {
                 self.discontinuity_pending = false;
+                self.discontinuities.fetch_add(1, Ordering::Relaxed);
                 true
             }
             // No room right now: the flag stays pending and is retried
@@ -917,6 +925,7 @@ fn reader_main(
     event_tx: SyncSender<PeerHelperEvent>,
     stopping: Arc<AtomicBool>,
     dropped_frames: Arc<AtomicU64>,
+    discontinuities: Arc<AtomicU64>,
 ) {
     let mut reader = BufReader::new(stdout);
     match read_handshake(&mut reader, &expected) {
@@ -927,6 +936,7 @@ fn reader_main(
             let mut sender = EventSender {
                 tx: event_tx,
                 dropped: dropped_frames,
+                discontinuities,
                 discontinuity_pending: false,
             };
             run_event_pump(&mut reader, info.wire_format, &mut sender, &stopping);
@@ -994,6 +1004,68 @@ impl StderrStats {
     }
 }
 
+/// The stop-time drain queue: events moved out of the bounded channel while
+/// a stopping helper exits, so queued audio and the terminal event survive
+/// [`NativePeerHelper::stop`] and stay pollable through
+/// [`PeerCaptureHelper::poll_event`]. Bounded like the channel: a full queue
+/// drops whole frames, counts them in the shared `dropped` counter, and
+/// flags the next queued frame as a discontinuity. Terminal events are never
+/// dropped; the bound is exceeded by at most the terminal event and its owed
+/// discontinuity marker, mirroring the channel's own rule.
+struct PendingEvents {
+    queue: VecDeque<PeerHelperEvent>,
+    capacity: usize,
+    /// A discontinuity is owed before the next queued frame: a
+    /// [`PeerHelperEvent::Discontinuity`] arrived, or a frame was dropped,
+    /// while the queue had no room for the marker itself.
+    discontinuity_pending: bool,
+    dropped: Arc<AtomicU64>,
+}
+
+impl PendingEvents {
+    fn new(capacity: usize, dropped: Arc<AtomicU64>) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            capacity,
+            discontinuity_pending: false,
+            dropped,
+        }
+    }
+
+    fn push(&mut self, event: PeerHelperEvent) {
+        match event {
+            // A bare marker is folded into the owed flag and materialized
+            // right before the next queued frame, so it can never occupy the
+            // last slot a frame needs.
+            PeerHelperEvent::Discontinuity => self.discontinuity_pending = true,
+            PeerHelperEvent::Frame(frame) => {
+                let needed = if self.discontinuity_pending { 2 } else { 1 };
+                if self.queue.len() + needed <= self.capacity {
+                    if self.discontinuity_pending {
+                        self.queue.push_back(PeerHelperEvent::Discontinuity);
+                        self.discontinuity_pending = false;
+                    }
+                    self.queue.push_back(PeerHelperEvent::Frame(frame));
+                } else {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    self.discontinuity_pending = true;
+                }
+            }
+            terminal @ (PeerHelperEvent::TargetExited | PeerHelperEvent::SourceFailure(_)) => {
+                if self.discontinuity_pending {
+                    self.queue.push_back(PeerHelperEvent::Discontinuity);
+                    self.discontinuity_pending = false;
+                }
+                self.queue.push_back(terminal);
+            }
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<PeerHelperEvent> {
+        self.queue.pop_front()
+    }
+}
+
 /// The capture side of one running helper: owns the child, the reader and
 /// stderr threads, and the bounded event channel. Pull-based and
 /// non-blocking; `stop` is idempotent and `Drop` stops, so a helper never
@@ -1001,25 +1073,46 @@ impl StderrStats {
 pub struct NativePeerHelper {
     child: Child,
     events: Receiver<PeerHelperEvent>,
+    /// Events drained from the channel during `stop`, pollable afterwards.
+    pending: PendingEvents,
     reader: Option<JoinHandle<()>>,
     stderr: Option<JoinHandle<StderrStats>>,
     stopping: Arc<AtomicBool>,
     dropped_frames: Arc<AtomicU64>,
+    discontinuities: Arc<AtomicU64>,
     stop_timeout: Duration,
     stopped: bool,
 }
 
 impl NativePeerHelper {
-    /// Frames dropped under backpressure (channel full), for diagnostics.
-    /// Each also flagged the next delivered frame as a discontinuity.
+    /// Frames dropped under backpressure (channel or stop-time queue full),
+    /// for diagnostics. Each also flagged the next delivered frame as a
+    /// discontinuity.
     pub fn dropped_frames(&self) -> u64 {
         self.dropped_frames.load(Ordering::Relaxed)
+    }
+
+    /// Move every event currently in the channel into the pending queue.
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            self.pending.push(event);
+        }
     }
 }
 
 impl PeerCaptureHelper for NativePeerHelper {
     fn poll_event(&mut self) -> Option<PeerHelperEvent> {
+        if let Some(event) = self.pending.pop_front() {
+            return Some(event);
+        }
         self.events.try_recv().ok()
+    }
+
+    fn metrics(&self) -> PeerHelperMetrics {
+        PeerHelperMetrics {
+            dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
+            discontinuities: self.discontinuities.load(Ordering::Relaxed),
+        }
     }
 
     fn stop(&mut self) {
@@ -1036,6 +1129,9 @@ impl PeerCaptureHelper for NativePeerHelper {
         }
         let deadline = Instant::now() + self.stop_timeout;
         loop {
+            // Drain while waiting: queued audio moves to the pending queue,
+            // and a full channel can never block the reader's terminal send.
+            self.drain_events();
             match self.child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) if Instant::now() < deadline => thread::sleep(STOP_WAIT_POLL),
@@ -1045,16 +1141,29 @@ impl PeerCaptureHelper for NativePeerHelper {
                 }
             }
         }
-        // Unblock a reader thread stuck sending a terminal event into a full
-        // channel: dropping the receiver fails the send, then the thread
-        // exits. Queued events are discarded; the adapter has already
-        // transitioned away from this run.
-        let (_dummy_tx, dummy_rx) = mpsc::sync_channel(1);
-        let events = std::mem::replace(&mut self.events, dummy_rx);
-        drop(events);
+        // The child is gone, so the reader sees the terminal message or EOF
+        // and exits. Keep draining until it does — the same bounded
+        // deadline — so its terminal send cannot deadlock on a full channel.
+        // As a last resort drop the receiver to fail the send, then join;
+        // events already drained stay in the pending queue.
         if let Some(reader) = self.reader.take() {
+            let deadline = Instant::now() + self.stop_timeout;
+            loop {
+                self.drain_events();
+                if reader.is_finished() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let (_dummy_tx, dummy_rx) = mpsc::sync_channel(1);
+                    let events = std::mem::replace(&mut self.events, dummy_rx);
+                    drop(events);
+                    break;
+                }
+                thread::sleep(STOP_WAIT_POLL);
+            }
             let _ = reader.join();
         }
+        self.drain_events();
         if let Some(stderr) = self.stderr.take() {
             let _ = stderr.join();
         }
@@ -1173,6 +1282,7 @@ impl PeerCaptureHelperFactory for NativePeerFactory {
 
         let stopping = Arc::new(AtomicBool::new(false));
         let dropped_frames = Arc::new(AtomicU64::new(0));
+        let discontinuities = Arc::new(AtomicU64::new(0));
         let (handshake_tx, handshake_rx) = mpsc::sync_channel(1);
         let (event_tx, event_rx) = mpsc::sync_channel(self.event_capacity);
 
@@ -1192,6 +1302,7 @@ impl PeerCaptureHelperFactory for NativePeerFactory {
         };
         let reader_stopping = Arc::clone(&stopping);
         let reader_dropped = Arc::clone(&dropped_frames);
+        let reader_discontinuities = Arc::clone(&discontinuities);
         let reader = match thread::Builder::new()
             .name("peer-capture-reader".to_owned())
             .spawn(move || {
@@ -1202,6 +1313,7 @@ impl PeerCaptureHelperFactory for NativePeerFactory {
                     event_tx,
                     reader_stopping,
                     reader_dropped,
+                    reader_discontinuities,
                 );
             }) {
             Ok(reader) => reader,
@@ -1219,10 +1331,12 @@ impl PeerCaptureHelperFactory for NativePeerFactory {
                 helper: Box::new(NativePeerHelper {
                     child,
                     events: event_rx,
+                    pending: PendingEvents::new(self.event_capacity, Arc::clone(&dropped_frames)),
                     reader: Some(reader),
                     stderr: Some(stderr_thread),
                     stopping,
                     dropped_frames,
+                    discontinuities,
                     stop_timeout: self.stop_timeout,
                     stopped: false,
                 }),
@@ -1872,6 +1986,7 @@ mod tests {
         let mut sender = EventSender {
             tx,
             dropped: Arc::clone(&dropped),
+            discontinuities: Arc::new(AtomicU64::new(0)),
             discontinuity_pending: false,
         };
         run_event_pump(
@@ -2043,6 +2158,7 @@ mod tests {
         let mut sender = EventSender {
             tx,
             dropped: Arc::clone(&dropped),
+            discontinuities: Arc::new(AtomicU64::new(0)),
             discontinuity_pending: false,
         };
         let frame = |fill: u8| PeerHelperEvent::Frame(PeerFrame { data: vec![fill] });
@@ -2067,6 +2183,66 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(frame(8)));
         assert!(rx.try_recv().is_err());
         assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    }
+
+    // --- stop-time pending queue ---
+
+    fn pending_events(capacity: usize) -> (PendingEvents, Arc<AtomicU64>) {
+        let dropped = Arc::new(AtomicU64::new(0));
+        (PendingEvents::new(capacity, Arc::clone(&dropped)), dropped)
+    }
+
+    fn pending_frame(fill: u8) -> PeerHelperEvent {
+        PeerHelperEvent::Frame(PeerFrame { data: vec![fill] })
+    }
+
+    #[test]
+    fn pending_preserves_order_and_materializes_markers_before_frames() {
+        let (mut pending, dropped) = pending_events(8);
+        pending.push(pending_frame(1));
+        pending.push(PeerHelperEvent::Discontinuity);
+        pending.push(pending_frame(2));
+        pending.push(PeerHelperEvent::TargetExited);
+        assert_eq!(pending.pop_front(), Some(pending_frame(1)));
+        assert_eq!(pending.pop_front(), Some(PeerHelperEvent::Discontinuity));
+        assert_eq!(pending.pop_front(), Some(pending_frame(2)));
+        assert_eq!(pending.pop_front(), Some(PeerHelperEvent::TargetExited));
+        assert_eq!(pending.pop_front(), None);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_full_pending_queue_drops_frames_counts_them_and_flags_the_next_one() {
+        let (mut pending, dropped) = pending_events(2);
+        pending.push(pending_frame(1));
+        pending.push(pending_frame(2));
+        // Full: the frame is dropped and counted, the loss flagged.
+        pending.push(pending_frame(3));
+        // A bare marker folds into the same owed flag.
+        pending.push(PeerHelperEvent::Discontinuity);
+        // The terminal event is never dropped; it materializes the owed
+        // marker first, exceeding the bound by exactly those two.
+        pending.push(PeerHelperEvent::TargetExited);
+        assert_eq!(pending.pop_front(), Some(pending_frame(1)));
+        assert_eq!(pending.pop_front(), Some(pending_frame(2)));
+        assert_eq!(pending.pop_front(), Some(PeerHelperEvent::Discontinuity));
+        assert_eq!(pending.pop_front(), Some(PeerHelperEvent::TargetExited));
+        assert_eq!(pending.pop_front(), None);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_terminal_event_in_a_full_pending_queue_is_never_dropped() {
+        let (mut pending, dropped) = pending_events(1);
+        pending.push(pending_frame(1));
+        pending.push(PeerHelperEvent::SourceFailure("glitch".to_owned()));
+        assert_eq!(pending.pop_front(), Some(pending_frame(1)));
+        assert_eq!(
+            pending.pop_front(),
+            Some(PeerHelperEvent::SourceFailure("glitch".to_owned()))
+        );
+        assert_eq!(pending.pop_front(), None);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
     }
 
     // --- stderr drain ---
@@ -2158,6 +2334,16 @@ mod tests {
         assert_eq!(
             next_event(&mut helper, deadline),
             PeerHelperEvent::TargetExited
+        );
+        // The helper's loss counters are exposed through the safe trait:
+        // the first frame's discontinuity flag was delivered, nothing was
+        // dropped.
+        assert_eq!(
+            helper.metrics(),
+            PeerHelperMetrics {
+                dropped_frames: 0,
+                discontinuities: 1,
+            }
         );
         helper.stop();
         helper.stop();
@@ -2317,7 +2503,50 @@ mod tests {
         helper.stop();
         assert!(before.elapsed() < Duration::from_secs(5));
         // stop() joined the reader and stderr threads, which only exit once
-        // the child's pipes close: the child is gone.
+        // the child's pipes close: the child is gone. The stop-time drain
+        // preserved the terminal event the helper sent while exiting; it
+        // stays pollable after stop.
+        assert_eq!(helper.poll_event(), Some(PeerHelperEvent::TargetExited));
+        assert!(helper.poll_event().is_none());
+    }
+
+    #[test]
+    fn stop_drains_a_full_channel_so_the_tail_survives() {
+        // A one-event channel and no polling before the stop: the channel is
+        // full when the helper flushes its final audio and terminal message,
+        // so without the stop-time drain the terminal send would block and
+        // the tail would be discarded with the receiver.
+        let mut factory = NativePeerFactory::with_command_tuned(
+            fake_command("capture-stop-tail"),
+            HANDSHAKE_TIMEOUT,
+            STOP_TIMEOUT,
+            1,
+        );
+        let started = factory.start(&expected_identity()).unwrap();
+        let mut helper = started.helper;
+        helper.stop();
+        let mut frames = 0u64;
+        let mut terminal = None;
+        while let Some(event) = helper.poll_event() {
+            assert!(terminal.is_none(), "nothing follows the terminal event");
+            match event {
+                PeerHelperEvent::Frame(_) => frames += 1,
+                PeerHelperEvent::Discontinuity => {}
+                event @ (PeerHelperEvent::TargetExited | PeerHelperEvent::SourceFailure(_)) => {
+                    terminal = Some(event);
+                }
+            }
+        }
+        assert_eq!(terminal, Some(PeerHelperEvent::TargetExited));
+        // The first frame was queued before the stop and must survive; every
+        // other frame is either delivered or counted as dropped — the loss
+        // is never hidden.
+        assert!(frames >= 1);
+        let metrics = helper.metrics();
+        assert_eq!(frames + metrics.dropped_frames, 3);
+        assert!(metrics.discontinuities <= 1);
+        // stop() stays idempotent and the drained tail is not replayed.
+        helper.stop();
         assert!(helper.poll_event().is_none());
     }
 
@@ -2374,6 +2603,11 @@ mod tests {
             }
         }
         assert!(chunks < 200, "the bounded channel must drop frames");
+        // Every frame is either delivered or counted as dropped, and the
+        // counter is exposed through the safe trait — loss is never hidden
+        // behind a zero counter.
+        assert!(helper.metrics().dropped_frames > 0);
+        assert_eq!(chunks as u64 + helper.metrics().dropped_frames, 200);
         helper.stop();
     }
 
@@ -2423,6 +2657,47 @@ mod tests {
                 instance_id: "4242:133856789123456789".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn the_adapter_drains_the_native_stop_tail_before_the_run_ends() {
+        let resolver = PeerResolver::new(
+            NativeProcessSnapshotPort::with_command(fake_command("list-ok"), LIST_TIMEOUT),
+            PlatformSupport::Supported,
+        );
+        let mut adapter = PeerCaptureAdapter::new(
+            resolver,
+            NativePeerFactory::with_command(fake_command("capture-stop-tail")),
+        );
+        adapter.start(PeerCaptureTarget::VrchatProcess).unwrap();
+        // Stop without polling first: audio is still buffered inside the
+        // helper. The stop-time drain must deliver it — chunks and terminal
+        // metadata alike — before the adapter idles, exactly like the smoke
+        // command's final take before the pipeline flush.
+        let end = adapter.stop();
+        assert_eq!(
+            end,
+            Some(PeerRunEnd::TargetExited {
+                instance_id: "4242:133856789123456789".to_owned(),
+            })
+        );
+        let chunks = adapter.take();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].samples, vec![0.25; 4]);
+        assert_eq!(chunks[0].first_sample, 0);
+        assert_eq!(chunks[1].samples, vec![0.5; 4]);
+        assert_eq!(chunks[1].first_sample, 4);
+        assert_eq!(chunks[2].samples, vec![0.75; 4]);
+        assert_eq!(chunks[2].first_sample, 8);
+        // No loss on this run, and the zero is the helper's own report.
+        assert_eq!(
+            adapter.helper_metrics(),
+            PeerHelperMetrics {
+                dropped_frames: 0,
+                discontinuities: 0,
+            }
+        );
+        assert_eq!(adapter.phase(), PeerCapturePhase::Idle);
     }
 
     #[test]

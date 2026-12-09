@@ -22,6 +22,12 @@
 //!   the next delivered chunk as a discontinuity;
 //! - a helper frame that violates the format contract (empty, misaligned,
 //!   oversized, or non-finite) is terminal for the run;
+//! - stopping is lossless at this layer: the helper is stopped first, then
+//!   its remaining events (the stop-time tail: final audio plus the terminal
+//!   event) are drained into the chunk queue before the helper is dropped,
+//!   so captured audio is never discarded silently and
+//!   [`PeerCaptureAdapter::take`] after [`PeerCaptureAdapter::stop`] still
+//!   yields it;
 //! - the target exiting ends the run; a later restart is always a new
 //!   capture epoch whose first chunk carries `discontinuity`, so resampler
 //!   and VAD state reset unconditionally.
@@ -120,6 +126,23 @@ pub struct PeerFrame {
     pub data: Vec<u8>,
 }
 
+/// Loss counters of one helper run. They are cumulative within a run and
+/// reset when a new run starts (a restart is always a new helper), so a
+/// nonzero value is real loss in the current run and a zero is the helper's
+/// own report of no loss — never a placeholder that hides unmeasured loss.
+/// The adapter keeps the last run's counters readable after the helper is
+/// stopped and dropped.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerHelperMetrics {
+    /// Whole frames the helper dropped before delivery (its own event queue
+    /// was full). Each also flagged the next delivered frame as a
+    /// discontinuity.
+    pub dropped_frames: u64,
+    /// Discontinuity events the helper delivered: wire discontinuity flags,
+    /// sample-counter gaps, and its own saturation flags.
+    pub discontinuities: u64,
+}
+
 /// Events the native helper streams to the adapter.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PeerHelperEvent {
@@ -152,10 +175,19 @@ pub enum PeerHelperEvent {
 ///   special-cased, so the gap check stays meaningful.
 pub trait PeerCaptureHelper: Send {
     /// The next buffered event, or `None` when no event is available right
-    /// now.
+    /// now. Events already queued when [`Self::stop`] was called stay
+    /// pollable afterwards: the adapter drains this stop-time tail, so an
+    /// implementation that can deliver it must not discard it.
     fn poll_event(&mut self) -> Option<PeerHelperEvent>;
     /// Stop capture and release native resources. Idempotent.
     fn stop(&mut self);
+    /// Loss counters of the current run; see [`PeerHelperMetrics`] for the
+    /// per-run/restart semantics. The default reports no counters, which
+    /// keeps existing fake helpers working without a metrics implementation;
+    /// real helpers override it so loss is never hidden behind zeroes.
+    fn metrics(&self) -> PeerHelperMetrics {
+        PeerHelperMetrics::default()
+    }
 }
 
 /// A successfully started helper capture.
@@ -443,6 +475,9 @@ pub struct PeerCaptureAdapter<P, F> {
     run: RunState,
     next_epoch: u64,
     dropped_chunks: u64,
+    /// Loss counters of the most recent run, snapshotted when its helper is
+    /// stopped so they stay readable after the helper is dropped.
+    helper_metrics: PeerHelperMetrics,
 }
 
 impl<P: ProcessSnapshotPort, F: PeerCaptureHelperFactory> PeerCaptureAdapter<P, F> {
@@ -459,6 +494,7 @@ impl<P: ProcessSnapshotPort, F: PeerCaptureHelperFactory> PeerCaptureAdapter<P, 
             run: RunState::Idle,
             next_epoch: 1,
             dropped_chunks: 0,
+            helper_metrics: PeerHelperMetrics::default(),
         }
     }
 
@@ -486,7 +522,10 @@ impl<P: ProcessSnapshotPort, F: PeerCaptureHelperFactory> PeerCaptureAdapter<P, 
             .resolve_for_start()
             .into_result()
             .map_err(PeerStartError::Unavailable)?;
-        self.stop_run();
+        // Replacing a run drains its stop-time tail into the chunk queue
+        // (old-epoch audio is never discarded); its run end is moot because
+        // the caller explicitly moved on.
+        let _ = self.stop_run();
         let started = self
             .factory
             .start(&identity)
@@ -508,7 +547,7 @@ impl<P: ProcessSnapshotPort, F: PeerCaptureHelperFactory> PeerCaptureAdapter<P, 
         {
             return Ok(PeerRefresh::Unchanged);
         }
-        let previous_instance_id = self.stop_run();
+        let (previous_instance_id, _) = self.stop_run();
         let started = Self::verify_start(self.factory.start(&identity)?)?;
         Ok(PeerRefresh::Started {
             previous_instance_id,
@@ -516,62 +555,78 @@ impl<P: ProcessSnapshotPort, F: PeerCaptureHelperFactory> PeerCaptureAdapter<P, 
         })
     }
 
-    /// Stop capture. Chunks already queued stay available through
-    /// [`Self::take`]; captured audio is never discarded silently.
-    pub fn stop(&mut self) {
-        self.stop_run();
+    /// Stop capture. The helper is stopped first, then its remaining events
+    /// (the stop-time tail) are drained into the chunk queue before the
+    /// helper is dropped, so chunks already queued — including the tail —
+    /// stay available through [`Self::take`]; captured audio is never
+    /// discarded silently. Returns the run end when the drained tail carried
+    /// one (for example the target exited just as the stop was requested);
+    /// the phase still becomes `Idle` because the stop was explicit.
+    pub fn stop(&mut self) -> Option<PeerRunEnd> {
+        self.stop_run().1
     }
 
     /// Producer side: drains every event the helper currently has into the
     /// bounded chunk queue. Returns the transition when the run ended.
     pub fn pump(&mut self) -> Option<PeerRunEnd> {
-        let mut ended = None;
-        if let RunState::Active(run) = &mut self.run {
-            while let Some(event) = run.helper.poll_event() {
-                match event {
-                    PeerHelperEvent::Frame(frame) => {
-                        match decode_frame(&run.assembly.format, &frame) {
-                            Ok(mono) => {
-                                let chunk = run.assembly.assemble(mono);
-                                if self.chunks.len() >= self.queue_chunks {
-                                    self.dropped_chunks = self.dropped_chunks.saturating_add(1);
-                                    run.assembly.mark_discontinuity();
-                                } else {
-                                    self.chunks.push_back(chunk);
-                                }
-                            }
-                            Err(reason) => {
-                                ended = Some(PeerRunEnd::SourceFailure {
-                                    instance_id: run.identity.instance_id.clone(),
-                                    reason: reason.to_owned(),
-                                });
-                                break;
-                            }
-                        }
-                    }
-                    PeerHelperEvent::Discontinuity => run.assembly.mark_discontinuity(),
-                    PeerHelperEvent::TargetExited => {
-                        ended = Some(PeerRunEnd::TargetExited {
-                            instance_id: run.identity.instance_id.clone(),
-                        });
-                        break;
-                    }
-                    PeerHelperEvent::SourceFailure(reason) => {
-                        ended = Some(PeerRunEnd::SourceFailure {
-                            instance_id: run.identity.instance_id.clone(),
-                            reason,
-                        });
-                        break;
-                    }
-                }
+        let mut run = match std::mem::replace(&mut self.run, RunState::Idle) {
+            RunState::Active(run) => run,
+            // An ended or absent run keeps its recorded state.
+            other => {
+                self.run = other;
+                return None;
+            }
+        };
+        match self.drain_run(&mut run) {
+            Some(end) => {
+                run.helper.stop();
+                self.helper_metrics = run.helper.metrics();
+                self.run = RunState::Ended(end.clone());
+                Some(end)
+            }
+            None => {
+                self.run = RunState::Active(run);
+                None
             }
         }
-        if let Some(end) = ended {
-            if let RunState::Active(mut run) = std::mem::replace(&mut self.run, RunState::Idle) {
-                run.helper.stop();
+    }
+
+    /// Drain every event the helper currently has into the bounded chunk
+    /// queue, returning the run end when a terminal event or an invalid
+    /// frame arrives. Events after a terminal one are never delivered.
+    fn drain_run(&mut self, run: &mut CaptureRun) -> Option<PeerRunEnd> {
+        while let Some(event) = run.helper.poll_event() {
+            match event {
+                PeerHelperEvent::Frame(frame) => match decode_frame(&run.assembly.format, &frame) {
+                    Ok(mono) => {
+                        let chunk = run.assembly.assemble(mono);
+                        if self.chunks.len() >= self.queue_chunks {
+                            self.dropped_chunks = self.dropped_chunks.saturating_add(1);
+                            run.assembly.mark_discontinuity();
+                        } else {
+                            self.chunks.push_back(chunk);
+                        }
+                    }
+                    Err(reason) => {
+                        return Some(PeerRunEnd::SourceFailure {
+                            instance_id: run.identity.instance_id.clone(),
+                            reason: reason.to_owned(),
+                        });
+                    }
+                },
+                PeerHelperEvent::Discontinuity => run.assembly.mark_discontinuity(),
+                PeerHelperEvent::TargetExited => {
+                    return Some(PeerRunEnd::TargetExited {
+                        instance_id: run.identity.instance_id.clone(),
+                    });
+                }
+                PeerHelperEvent::SourceFailure(reason) => {
+                    return Some(PeerRunEnd::SourceFailure {
+                        instance_id: run.identity.instance_id.clone(),
+                        reason,
+                    });
+                }
             }
-            self.run = RunState::Ended(end.clone());
-            return Some(end);
         }
         None
     }
@@ -606,6 +661,19 @@ impl<P: ProcessSnapshotPort, F: PeerCaptureHelperFactory> PeerCaptureAdapter<P, 
     /// next delivered chunk as a discontinuity.
     pub fn dropped_chunks(&self) -> u64 {
         self.dropped_chunks
+    }
+
+    /// Loss counters reported by the helper itself: live for the active
+    /// run, otherwise the snapshot taken when the last run's helper was
+    /// stopped. Cumulative within one run and reset when a new run starts,
+    /// so a run's loss stays attributable to that run and is never hidden
+    /// behind zero counters. Fake helpers that do not override
+    /// [`PeerCaptureHelper::metrics`] report zeroes.
+    pub fn helper_metrics(&self) -> PeerHelperMetrics {
+        match &self.run {
+            RunState::Active(run) => run.helper.metrics(),
+            _ => self.helper_metrics,
+        }
     }
 
     pub fn queued_chunks(&self) -> usize {
@@ -654,19 +722,25 @@ impl<P: ProcessSnapshotPort, F: PeerCaptureHelperFactory> PeerCaptureAdapter<P, 
         }
     }
 
-    /// Stops the active run, returning its instance identity. An already
-    /// ended or absent run keeps its recorded end state.
-    fn stop_run(&mut self) -> Option<String> {
+    /// Stops the active run, returning its instance identity and the run end
+    /// carried by the drained stop-time tail, if any. The helper is stopped
+    /// first and its remaining events are then drained into the chunk queue,
+    /// so the tail audio survives the stop; the helper's loss counters are
+    /// snapshotted before it is dropped. An already ended or absent run
+    /// keeps its recorded end state.
+    fn stop_run(&mut self) -> (Option<String>, Option<PeerRunEnd>) {
         match std::mem::replace(&mut self.run, RunState::Idle) {
             RunState::Active(mut run) => {
                 run.helper.stop();
-                Some(run.identity.instance_id)
+                let tail_end = self.drain_run(&mut run);
+                self.helper_metrics = run.helper.metrics();
+                (Some(run.identity.instance_id), tail_end)
             }
             ended @ RunState::Ended(_) => {
                 self.run = ended;
-                None
+                (None, None)
             }
-            RunState::Idle => None,
+            RunState::Idle => (None, None),
         }
     }
 }
@@ -915,6 +989,79 @@ mod tests {
         }
     }
 
+    /// Helper that stays silent until stopped, then delivers its buffered
+    /// tail: the native helper's stop-drain contract. Reports scripted loss
+    /// counters through [`PeerCaptureHelper::metrics`].
+    struct TailHelper {
+        tail: VecDeque<PeerHelperEvent>,
+        stopped: bool,
+        metrics: PeerHelperMetrics,
+    }
+
+    impl TailHelper {
+        fn new(tail: Vec<PeerHelperEvent>, metrics: PeerHelperMetrics) -> Self {
+            Self {
+                tail: tail.into(),
+                stopped: false,
+                metrics,
+            }
+        }
+    }
+
+    impl PeerCaptureHelper for TailHelper {
+        fn poll_event(&mut self) -> Option<PeerHelperEvent> {
+            if self.stopped {
+                self.tail.pop_front()
+            } else {
+                None
+            }
+        }
+
+        fn stop(&mut self) {
+            self.stopped = true;
+        }
+
+        fn metrics(&self) -> PeerHelperMetrics {
+            self.metrics
+        }
+    }
+
+    struct TailFactory {
+        helpers: VecDeque<TailHelper>,
+    }
+
+    impl PeerCaptureHelperFactory for TailFactory {
+        fn start(
+            &mut self,
+            _identity: &ResolvedPeerIdentity,
+        ) -> Result<StartedPeerCapture, PeerCaptureStartError> {
+            self.helpers
+                .pop_front()
+                .map(|helper| StartedPeerCapture {
+                    helper: Box::new(helper),
+                    format: PeerStreamFormat::PREFERRED,
+                    process_specific: true,
+                })
+                .ok_or(PeerCaptureStartError::Unavailable)
+        }
+    }
+
+    fn tail_adapter(
+        tables: Vec<Vec<ProcessSnapshot>>,
+        helpers: Vec<TailHelper>,
+        queue_chunks: usize,
+    ) -> PeerCaptureAdapter<ScriptedSnapshots, TailFactory> {
+        let resolver =
+            PeerResolver::new(ScriptedSnapshots::new(tables), PlatformSupport::Supported);
+        PeerCaptureAdapter::with_queue_chunks(
+            resolver,
+            TailFactory {
+                helpers: helpers.into(),
+            },
+            queue_chunks,
+        )
+    }
+
     #[test]
     fn start_captures_chunks_with_epoch_counters_and_discontinuity() {
         let mut adapter = scripted_adapter(
@@ -1130,6 +1277,13 @@ mod tests {
         assert!(probe.stopped());
         assert_eq!(probe.polled_events(), 2);
         assert!(adapter.poll().chunks.is_empty());
+        // Pumping an ended run keeps its recorded end state.
+        assert_eq!(
+            adapter.phase(),
+            PeerCapturePhase::Ended(PeerRunEnd::TargetExited {
+                instance_id: "100:5".into(),
+            })
+        );
     }
 
     #[test]
@@ -1416,12 +1570,133 @@ mod tests {
         );
         adapter.start(PeerCaptureTarget::VrchatProcess).unwrap();
         assert_eq!(adapter.pump(), None);
-        adapter.stop();
+        // A helper with no stop-time tail reports no run end from stop().
+        assert_eq!(adapter.stop(), None);
         assert!(probe.stopped());
         assert_eq!(adapter.phase(), PeerCapturePhase::Idle);
         // Captured audio is never discarded silently.
         assert_eq!(adapter.take().len(), 1);
         assert!(adapter.poll().chunks.is_empty());
+    }
+
+    #[test]
+    fn stop_drains_the_helper_tail_into_the_chunk_queue_before_idling() {
+        let mut adapter = tail_adapter(
+            vec![vec![vrchat(100, 5)]],
+            vec![TailHelper::new(
+                vec![
+                    frame(&[0.5, 0.5]),
+                    frame(&[0.25, 0.25]),
+                    PeerHelperEvent::TargetExited,
+                ],
+                PeerHelperMetrics {
+                    dropped_frames: 7,
+                    discontinuities: 2,
+                },
+            )],
+            8,
+        );
+        adapter.start(PeerCaptureTarget::VrchatProcess).unwrap();
+        // The tail is buffered inside the helper: nothing arrives before
+        // the stop.
+        assert!(adapter.poll().chunks.is_empty());
+        let end = adapter.stop();
+        // The terminal metadata of the tail survives the stop.
+        assert_eq!(
+            end,
+            Some(PeerRunEnd::TargetExited {
+                instance_id: "100:5".into(),
+            })
+        );
+        // ...and so does its audio, assembled with the run's epoch and
+        // counters.
+        let chunks = adapter.take();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].capture_epoch, 1);
+        assert!(chunks[0].discontinuity);
+        assert_eq!(chunks[0].first_sample, 0);
+        assert_eq!(chunks[0].samples, vec![0.5]);
+        assert!(!chunks[1].discontinuity);
+        assert_eq!(chunks[1].first_sample, 1);
+        // An explicit stop still idles the adapter.
+        assert_eq!(adapter.phase(), PeerCapturePhase::Idle);
+        // The run's loss counters stay readable after the helper is gone;
+        // loss is never hidden behind zero counters.
+        assert_eq!(
+            adapter.helper_metrics(),
+            PeerHelperMetrics {
+                dropped_frames: 7,
+                discontinuities: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn a_source_failure_in_the_stop_tail_is_reported_and_audio_survives() {
+        let mut adapter = tail_adapter(
+            vec![vec![vrchat(100, 5)]],
+            vec![TailHelper::new(
+                vec![
+                    frame(&[0.5, 0.5]),
+                    PeerHelperEvent::SourceFailure("wasapi glitch".into()),
+                ],
+                PeerHelperMetrics::default(),
+            )],
+            8,
+        );
+        adapter.start(PeerCaptureTarget::VrchatProcess).unwrap();
+        let end = adapter.stop();
+        assert_eq!(
+            end,
+            Some(PeerRunEnd::SourceFailure {
+                instance_id: "100:5".into(),
+                reason: "wasapi glitch".into(),
+            })
+        );
+        assert_eq!(adapter.take().len(), 1);
+        assert_eq!(adapter.phase(), PeerCapturePhase::Idle);
+    }
+
+    #[test]
+    fn a_restart_drains_the_old_runs_tail_before_the_new_epoch() {
+        let mut adapter = tail_adapter(
+            vec![vec![vrchat(100, 5)], vec![vrchat(200, 9)]],
+            vec![
+                TailHelper::new(
+                    vec![frame(&[0.5, 0.5]), PeerHelperEvent::TargetExited],
+                    PeerHelperMetrics {
+                        dropped_frames: 3,
+                        discontinuities: 1,
+                    },
+                ),
+                TailHelper::new(vec![], PeerHelperMetrics::default()),
+            ],
+            8,
+        );
+        adapter.start(PeerCaptureTarget::VrchatProcess).unwrap();
+        let refresh = adapter.refresh().unwrap();
+        assert!(matches!(refresh, PeerRefresh::Started { .. }));
+        // The old run's tail audio survived the replacement, stamped with
+        // its own epoch.
+        let chunks = adapter.take();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].capture_epoch, 1);
+        assert_eq!(chunks[0].samples, vec![0.5]);
+        // The new run reports its own counters, not the old run's.
+        assert_eq!(adapter.helper_metrics(), PeerHelperMetrics::default());
+    }
+
+    #[test]
+    fn fake_helpers_without_a_metrics_override_report_zeroes() {
+        let mut adapter = scripted_adapter(
+            vec![vec![vrchat(100, 5)]],
+            vec![ok_start(vec![frame(&[0.1, 0.1])])],
+            8,
+        );
+        adapter.start(PeerCaptureTarget::VrchatProcess).unwrap();
+        assert_eq!(adapter.helper_metrics(), PeerHelperMetrics::default());
+        adapter.stop();
+        assert_eq!(adapter.helper_metrics(), PeerHelperMetrics::default());
     }
 
     #[test]

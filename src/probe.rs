@@ -668,7 +668,10 @@ fn absolutize(path: &Path) -> Result<PathBuf, String> {
 /// are normalized so `a/b` and `a\b` compare equal on Windows.
 fn same_path(left: &Path, right: &Path) -> bool {
     let normalize = |path: &Path| {
-        let text = path.to_string_lossy().replace('/', "\\");
+        // Canonicalize may yield a Windows verbatim path while a fallback
+        // retains its plain absolute form. Compare both in one normalized
+        // representation so the fallback cannot silently disable the guard.
+        let text = display_path(path).replace('/', "\\");
         if cfg!(windows) {
             text.to_lowercase()
         } else {
@@ -1633,6 +1636,13 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn path_comparison_matches_plain_and_windows_verbatim_forms() {
+        let plain = r"U:\probe\var\data_user\settings.json";
+        let verbatim = format!(r"\\?\{plain}");
+        assert!(same_path(Path::new(plain), Path::new(&verbatim)));
     }
 
     #[test]
