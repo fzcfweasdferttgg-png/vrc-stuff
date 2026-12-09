@@ -63,30 +63,48 @@ implementation. The Rust protocol, process lifetime handling, and helper
 architecture are hex-vrc-specific. The ProcTap copyright is retained in
 `LICENSE`.
 
-## PuriPuly Heart translation prompts
+## PuriPuly Heart
 
 - Source: https://github.com/kapitalismho/PuriPuly-heart `dev@e28ac7f55f00e225064ef6dd51937b24a4079a7d`
-- Assets: `assets/prompts/`
+- Local reference revision: `9d21a6ceb2b97752ae3e795895a94f802432887a`
 - License: GNU Affero General Public License v3 or later
 - License text: `assets/prompts/LICENSE-PuriPuly-Heart`
 
-`src/prompt.rs` is derived from the same PuriPuly prompt contract and retains
-that license notice. These are external resources, not prompts embedded in the
-executable. See `assets/prompts/SOURCE.md`.
+The translation prompt resources under `assets/prompts/` are external
+resources, not prompts embedded in the executable. `src/prompt.rs` is derived
+from the same PuriPuly prompt contract and retains that license notice. See
+`assets/prompts/SOURCE.md`.
 
 The process identity and peer-capture rules in `src/peer_resolver.rs`,
 `src/peer_capture.rs`, and `native/peer_capture/src/processes.rs` also adapt
-PuriPuly Heart's AGPL-licensed implementation, using local reference revision
-`9d21a6ceb2b97752ae3e795895a94f802432887a`. These components are likewise
+PuriPuly Heart's AGPL-licensed implementation. These components are likewise
 covered by `AGPL-3.0-or-later`; see `LICENSE-PuriPuly-Heart` under
 `assets/prompts/`.
 
 The VRChat scene contract in `src/scene.rs` — the log-line parser, presence
 tracker, snapshot type, and snapshot provider port — adapts PuriPuly Heart's
 `core/vrchat_scene.py`, `core/vrchat_scene_events.py`,
-`core/vrchat_scene_parser.py`, and `core/vrchat_scene_tracker.py` from the
-same local reference revision and is likewise covered by
-`AGPL-3.0-or-later`.
+`core/vrchat_scene_parser.py`, and `core/vrchat_scene_tracker.py` and is
+likewise covered by `AGPL-3.0-or-later`.
+
+The OpenVR overlay bridge protocol in `src/overlay_protocol.rs` — the v16
+launch manifest, presentation snapshot/block/calibration wire types, bridge
+messages, capability contracts, child exit-code reasons, and the pinned
+`openvr_api.dll` identity — adapts PuriPuly Heart's `core/overlay/protocol.py`,
+`core/overlay/manifest.py`, `core/overlay/openvr_vendor.py`, and the wire shape
+of its `native/overlay` Rust child. The final-only overlay presenter in
+`src/overlay_presenter.rs` — block identity, text roles, blank suppression,
+the two-block window, TTL/pacing, and revision semantics — adapts the
+final-update paths of `core/overlay/presenter.py` and `core/overlay/state.py`.
+Both are likewise covered by `AGPL-3.0-or-later`.
+
+The planned VR overlay child process reuses PuriPuly Heart's `native/overlay`
+executable (AGPL-3.0-or-later) unmodified; it is not yet bundled. When
+packaged, it loads a vendored `openvr_api.dll` from
+ValveSoftware/openvr v2.15.6 (BSD-3-Clause, Copyright (c) 2015 Valve
+Corporation), pinned to SHA-256
+`bab8ac6ef64e68a9ca53315b0014d131088584b2efdfa6db511d67ec03cfcb4a` and
+verified before launch; the DLL is likewise not bundled here.
 
 ## Silero VAD
 
