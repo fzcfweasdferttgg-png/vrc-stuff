@@ -39,6 +39,14 @@
          checks the known transcript, in the baseline and both
          Vulkan-degraded copies. Nothing is downloaded; the default mode
          never touches the ~886 MB model set.
+      6. When the package includes the overlay child (overlay/), its pinned
+         component SHA-256 identities are re-validated in the clean copy and
+         the child runs --version and --check-startup-contract (neither
+         needs SteamVR), asserting the exact v16 capability contracts the
+         parent pins in overlay_protocol.rs. The real SteamVR/OpenVR launch
+         is deliberately not exercised: an absent SteamVR is not a success
+         criterion, so the smoke claims only the contract and version
+         evidence.
 
     Self-test regressions run on every invocation: hidden files are
     manifested and hash-checked, hidden unlisted files are rejected,
@@ -104,6 +112,25 @@ $script:KnownTranscript = 'ask not what your country can do for you'
 # Exit codes a controlled hex-vrc run may produce; anything else (for example
 # 0xC0000005 as a negative Int32) is a crash.
 $script:CleanExitCodes = @(0, 1, 2)
+# Pinned identities of the packaged PuriPuly Heart OpenVR child (contract
+# v16, puripuly-heart-overlay 2.10.0). These must match
+# scripts/package-portable.ps1; the openvr_api.dll hash mirrors
+# overlay_protocol::OPENVR_VENDOR_DLL_SHA256.
+$script:OverlayPinnedFiles = [ordered]@{
+    'PuriPulyHeartOverlay.exe' = '6142a4aace704a0038d976da69d6d105e15d4350466776cf2ec1737db69f93d9'
+    'openvr_api.dll' = 'bab8ac6ef64e68a9ca53315b0014d131088584b2efdfa6db511d67ec03cfcb4a'
+    'puripuly_heart/data/fonts/NotoSansCJK-Medium.ttc' = '197d5e1e019faca33a4d55931c7d68b8056f3b97cb862049f5cb8de9efdfb8ce'
+}
+$script:OverlayNoticeFiles = @(
+    'NOTICE.txt',
+    'licenses/LICENSE-PuriPuly-Heart-AGPL-3.0.txt',
+    'licenses/LICENSE-OpenVR.txt',
+    'licenses/LICENSE-NotoSansCJK-OFL-1.1.txt'
+)
+# The exact --check-startup-contract values the parent pins in
+# overlay_protocol.rs: manifest contract v16 plus the execution, retry, and
+# speaker-identity capability contracts.
+$script:OverlayExpectedContractVersion = 16
 
 function Write-Step {
     param([string]$Message)
@@ -513,6 +540,64 @@ function Test-ProbeSystem {
         "vulkan stage status: $(if ($vulkanStage) { $vulkanStage.status } else { 'missing' })"
 }
 
+# Packaged PuriPuly Heart OpenVR child: pinned component identities
+# re-validated in the clean copy, then --version and
+# --check-startup-contract. Neither flag needs SteamVR; the real
+# SteamVR/OpenVR launch is deliberately not exercised, because an absent
+# SteamVR is not a success criterion.
+function Test-OverlayChild {
+    param([string]$Root, [string]$Label)
+    $overlayDir = Join-Path $Root 'overlay'
+    foreach ($relative in $script:OverlayPinnedFiles.Keys) {
+        $path = Join-Path $overlayDir ($relative -replace '/', '\')
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            Add-Result "$Label`: overlay component $relative present" $false 'missing'
+            continue
+        }
+        $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        Add-Result "$Label`: overlay component $relative matches the pinned SHA-256" `
+            ($actual -eq $script:OverlayPinnedFiles[$relative]) "sha256=$actual"
+    }
+    $missingNotices = @($script:OverlayNoticeFiles | Where-Object {
+        -not (Test-Path -LiteralPath (Join-Path $overlayDir ($_ -replace '/', '\')) -PathType Leaf) })
+    Add-Result "$Label`: overlay licenses and NOTICE ship" ($missingNotices.Count -eq 0) `
+        ("missing: [{0}]" -f ($missingNotices -join ', '))
+
+    $childExe = Join-Path $overlayDir 'PuriPulyHeartOverlay.exe'
+    $version = Invoke-Native -FilePath $childExe -Arguments @('--version') `
+        -TimeoutMs $script:StatusTimeoutMs
+    $versionText = $version.StdOut.Trim()
+    Add-Result "$Label`: overlay --version" `
+        ($version.ExitCode -eq 0 -and $versionText -match '^\d+\.\d+\.\d+$') `
+        "exit $($version.ExitCode); version=$versionText"
+
+    $contractResult = Invoke-Native -FilePath $childExe -Arguments @('--check-startup-contract') `
+        -TimeoutMs $script:StatusTimeoutMs
+    if ($contractResult.ExitCode -ne 0) {
+        Add-Result "$Label`: overlay --check-startup-contract" $false `
+            "exit $($contractResult.ExitCode); stderr: $($contractResult.StdErr.Trim())"
+        return
+    }
+    try {
+        $contract = $contractResult.StdOut | ConvertFrom-Json
+    } catch {
+        Add-Result "$Label`: overlay startup contract parses" $false $_.Exception.Message
+        return
+    }
+    # The exact capability contracts the parent requires
+    # (overlay_protocol.rs OVERLAY_*_CONTRACT_* constants).
+    $contractOk = $contract.contract_version -eq $script:OverlayExpectedContractVersion -and
+        $contract.execution_contract.version -eq 1 -and
+        $contract.execution_contract.revision -eq 'r2' -and
+        $contract.native_presentation_retry.version -eq 2 -and
+        $contract.native_presentation_retry.ownership -eq 'exclusive' -and
+        $contract.speaker_identity_presentation.version -eq 2 -and
+        $contract.speaker_identity_presentation.policy -eq 'immutable_first_readable_style'
+    Add-Result "$Label`: overlay startup contract matches the pinned v16 capabilities" $contractOk `
+        "contract_version=$($contract.contract_version); app_version=$($contract.app_version)"
+    Write-Host '  [SKIP] overlay SteamVR/OpenVR launch is not exercised (no-SteamVR is not a success); only the startup contract and version are validated'
+}
+
 function Test-FullTranscription {
     param([string]$Root, [string]$Label, [string]$Wav, [string]$Model)
     $result = Invoke-Native -FilePath (Join-Path $Root 'hex-vrc.exe') -Arguments @(
@@ -674,9 +759,11 @@ if ($FullTranscription) {
 }
 
 $hasProbe = Test-Path -LiteralPath (Join-Path $PackageDir 'hex-vrc-probe.exe') -PathType Leaf
+$hasOverlay = Test-Path -LiteralPath (Join-Path $PackageDir 'overlay/PuriPulyHeartOverlay.exe') -PathType Leaf
 Write-Step "Package: $PackageDir"
 Write-Step "Smoke root: $SmokeRoot"
 Write-Step "Probe component: $(if ($hasProbe) { 'present' } else { 'absent' })"
+Write-Step "Overlay component: $(if ($hasOverlay) { 'present' } else { 'absent' })"
 Write-Step "Full transcription: $(if ($FullTranscription) { 'enabled' } else { 'disabled (lightweight mode, no downloads)' })"
 
 Write-Step 'Running smoke-script self-tests (regressions)'
@@ -710,6 +797,10 @@ Test-DataDirIsolation -Root $baseline -Label 'baseline' `
 Test-CpuBackendReachable -Root $baseline -Label 'baseline' -TinyWav $tinyWav -AbsentModel $absentModel
 if ($hasProbe) {
     Test-ProbeSystem -Root $baseline -Label 'baseline' -ExpectCpuDevice $true
+}
+if ($hasOverlay) {
+    Write-Step 'Overlay child: pinned identities, version, and startup contract'
+    Test-OverlayChild -Root $baseline -Label 'overlay'
 }
 
 Write-Step 'Degradation: ggml-vulkan.dll removed (on a copy)'

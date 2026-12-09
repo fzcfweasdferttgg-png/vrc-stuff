@@ -48,6 +48,14 @@
     With -IncludeProbe the optional hex-vrc-probe.exe diagnostics component is
     added beside the main executable (where probe_client.rs looks for it).
 
+    With -IncludeOverlay the verified PuriPuly Heart OpenVR child package
+    (default var/packages/overlay-child) is validated component-by-component
+    against pinned SHA-256 identities and copied to overlay/
+    (PuriPulyHeartOverlay.exe, openvr_api.dll,
+    puripuly_heart/data/fonts/, licenses/, NOTICE.txt), matching the layout
+    overlay_process.rs launches from. Any missing, mismatched, or unexpected
+    component refuses packaging.
+
     This script is internal build tooling, not public release documentation.
 
 .PARAMETER Configuration
@@ -58,6 +66,15 @@
 
 .PARAMETER IncludeProbe
     Also package hex-vrc-probe.exe (requires a build with --features probe).
+
+.PARAMETER IncludeOverlay
+    Also package the verified PuriPuly Heart OpenVR child from
+    -OverlaySource into overlay/, after validating every component against
+    the pinned SHA-256 identities.
+
+.PARAMETER OverlaySource
+    Path to the verified overlay child package. Default:
+    var/packages/overlay-child.
 
 .PARAMETER Force
     Replace an existing package directory. Only directories previously
@@ -80,12 +97,17 @@
 
 .EXAMPLE
     powershell -NoProfile -File scripts/package-portable.ps1 -IncludeProbe -Force
+
+.EXAMPLE
+    powershell -NoProfile -File scripts/package-portable.ps1 -IncludeOverlay -Force
 #>
 [CmdletBinding()]
 param(
     [string]$Configuration = 'release',
     [string]$OutputDir,
     [switch]$IncludeProbe,
+    [switch]$IncludeOverlay,
+    [string]$OverlaySource,
     [switch]$Force,
     [string]$TranscribeCppSource,
     [string]$CrtDir
@@ -105,6 +127,23 @@ $script:CrtDlls = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
 # Bundled verbatim from the Visual Studio Licenses folder (see
 # Resolve-CrtRedistNotice); the name follows the other bundled notices.
 $script:CrtRedistNoticeName = 'LICENSE-MSVC-CRT-Redist.txt'
+# Pinned identities of the verified PuriPuly Heart OpenVR child package
+# (contract v16, puripuly-heart-overlay 2.10.0). The openvr_api.dll hash
+# mirrors overlay_protocol::OPENVR_VENDOR_DLL_SHA256; the executable and
+# font hashes are the build provenance recorded in the overlay-child package
+# NOTICE.txt (PuriPuly-heart 9d21a6ce). Shipping a rebuilt or updated child
+# requires a deliberate pin update here.
+$script:OverlayPinnedFiles = [ordered]@{
+    'PuriPulyHeartOverlay.exe' = '6142a4aace704a0038d976da69d6d105e15d4350466776cf2ec1737db69f93d9'
+    'openvr_api.dll' = 'bab8ac6ef64e68a9ca53315b0014d131088584b2efdfa6db511d67ec03cfcb4a'
+    'puripuly_heart/data/fonts/NotoSansCJK-Medium.ttc' = '197d5e1e019faca33a4d55931c7d68b8056f3b97cb862049f5cb8de9efdfb8ce'
+}
+$script:OverlayNoticeFiles = @(
+    'NOTICE.txt',
+    'licenses/LICENSE-PuriPuly-Heart-AGPL-3.0.txt',
+    'licenses/LICENSE-OpenVR.txt',
+    'licenses/LICENSE-NotoSansCJK-OFL-1.1.txt'
+)
 
 function Write-Step {
     param([string]$Message)
@@ -278,6 +317,54 @@ function Copy-Tree {
     Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
 }
 
+# Validate the verified overlay child package fail-closed: every expected
+# component present, the three binary components matching their pinned
+# SHA-256, and nothing unexpected inside. A rebuilt, tampered, or incomplete
+# child must never ship silently.
+function Assert-OverlayChildPackage {
+    param([string]$Source)
+    if (-not (Test-Path -LiteralPath $Source -PathType Container)) {
+        Fail ("the overlay child package is missing: $Source (expected the verified " +
+            'overlay-child package; pass -OverlaySource)')
+    }
+    $expected = @{}
+    foreach ($key in $script:OverlayPinnedFiles.Keys) { $expected[$key] = $script:OverlayPinnedFiles[$key] }
+    foreach ($notice in $script:OverlayNoticeFiles) { $expected[$notice] = $null }
+    $rootPath = (Resolve-Path -LiteralPath $Source).Path
+    foreach ($file in (Get-ChildItem -LiteralPath $rootPath -Recurse -File -Force)) {
+        $relative = $file.FullName.Substring($rootPath.Length).TrimStart('\', '/') -replace '\\', '/'
+        if (-not $expected.ContainsKey($relative)) {
+            Fail "unexpected file in the overlay child package: $relative"
+        }
+    }
+    foreach ($relative in $expected.Keys) {
+        $path = Join-Path $rootPath ($relative -replace '/', '\')
+        Assert-File $path "overlay child component $relative"
+        $pin = $expected[$relative]
+        if ($null -ne $pin) {
+            $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $pin) {
+                Fail ("overlay child component $relative does not match the pinned SHA-256 " +
+                    "$pin (got $actual); refusing to package an unverified overlay child")
+            }
+        }
+    }
+}
+
+# Copy the validated overlay child into overlay/, preserving the relative
+# layout the child resolves at runtime (font under
+# <exe_dir>/puripuly_heart/data/fonts/, openvr_api.dll beside the exe).
+function Copy-OverlayChild {
+    param([string]$Source, [string]$PackageRoot)
+    $rootPath = (Resolve-Path -LiteralPath $Source).Path
+    foreach ($file in (Get-ChildItem -LiteralPath $rootPath -Recurse -File -Force)) {
+        $relative = $file.FullName.Substring($rootPath.Length).TrimStart('\', '/') -replace '\\', '/'
+        $destination = Join-Path $PackageRoot ('overlay\' + ($relative -replace '/', '\'))
+        New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+        Copy-Item -LiteralPath $file.FullName -Destination $destination
+    }
+}
+
 # Forbidden-content sweep over the assembled package. Defense in depth on top
 # of the explicit copy list: nothing matching these rules may ship.
 function Assert-PackageIsClean {
@@ -374,6 +461,12 @@ $crtNotice = Resolve-CrtRedistNotice -CrtDir $crtDir
 Write-Step "Using MSVC CRT redist from $crtDir"
 Write-Step "Using Microsoft's CRT redistribution notice $crtNotice"
 
+if ($IncludeOverlay) {
+    if (-not $OverlaySource) { $OverlaySource = Join-Path $repoRoot 'var/packages/overlay-child' }
+    Assert-OverlayChildPackage -Source $OverlaySource
+    Write-Step "Validated the overlay child package at $OverlaySource (pinned SHA-256 identities)"
+}
+
 Write-Step "Assembling package at $OutputDir"
 if (Test-Path -LiteralPath $OutputDir) {
     $marker = Join-Path $OutputDir $script:PackageMarker
@@ -425,6 +518,11 @@ Copy-Item -LiteralPath (Join-Path $transcribeCppSource 'ggml/LICENSE') `
 Copy-Item -LiteralPath (Join-Path $transcribeCppSource 'THIRD-PARTY-LICENSES.md') `
     -Destination (Join-Path $OutputDir 'THIRD-PARTY-LICENSES-transcribe.cpp.md')
 
+if ($IncludeOverlay) {
+    Write-Step 'Copying the validated overlay child into overlay/'
+    Copy-OverlayChild -Source $OverlaySource -PackageRoot $OutputDir
+}
+
 Write-Step 'Sweeping the package for forbidden content'
 Assert-PackageIsClean -PackageRoot $OutputDir
 
@@ -441,3 +539,4 @@ Write-Output "Bytes:    $totalBytes"
 Write-Output "Manifest: $manifestPath"
 Write-Output 'CRT:      app-local MSVC runtime bundled (msvcp140/vcruntime140/vcruntime140_1 + Microsoft Redist.txt notice)'
 Write-Output "Probe:    $(if ($IncludeProbe) { 'included' } else { 'not included' })"
+Write-Output "Overlay:  $(if ($IncludeOverlay) { 'included (overlay/, pinned SHA-256 validated)' } else { 'not included' })"
