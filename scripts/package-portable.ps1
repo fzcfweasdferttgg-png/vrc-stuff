@@ -29,16 +29,24 @@
       * the ggml MIT license and transcribe.cpp's own third-party license
         roundup from the pinned transcribe.cpp source checkout that produced
         the staged DLLs (located through the Cargo git cache, overridable with
-        -TranscribeCppSource).
+        -TranscribeCppSource);
+      * Microsoft's own Redist.txt redistribution notice for the bundled CRT
+        files, from the Licenses folder of the Visual Studio installation that
+        owns the redist folder.
+
+    Every package bundles the app-local MSVC CRT runtime DLLs (msvcp140.dll,
+    vcruntime140.dll, vcruntime140_1.dll): the main executable, the probe,
+    transcribe.dll, ggml.dll, ggml-vulkan.dll, and the ggml-cpu-* tiers import
+    MSVCP140/VCRUNTIME140/VCRUNTIME140_1 and the peer-capture helper imports
+    VCRUNTIME140, so the package must carry the runtime to start on a machine
+    without the Visual C++ redistributable installed. The CRT files are
+    unmodified Microsoft Visual C++ redistributable binaries copied from the
+    installed Visual Studio redist folder; their redistribution is covered by
+    the Visual Studio license terms and listed in the bundled Redist.txt, so
+    no CRT license text is fabricated.
 
     With -IncludeProbe the optional hex-vrc-probe.exe diagnostics component is
-    added beside the main executable (where probe_client.rs looks for it),
-    together with the app-local MSVC CRT runtime DLLs (msvcp140.dll,
-    vcruntime140.dll, vcruntime140_1.dll) imported by the probe and by the
-    ggml/transcribe backend DLLs. The CRT files are unmodified Microsoft
-    Visual C++ redistributable binaries copied from the installed Visual
-    Studio redist folder; their redistribution is covered by the Visual
-    Studio license terms, so no CRT license text is fabricated or bundled.
+    added beside the main executable (where probe_client.rs looks for it).
 
     This script is internal build tooling, not public release documentation.
 
@@ -49,8 +57,7 @@
     Package destination. Default: var/packages/hex-vrc-portable.
 
 .PARAMETER IncludeProbe
-    Also package hex-vrc-probe.exe (requires a build with --features probe)
-    and the app-local MSVC CRT runtime DLLs.
+    Also package hex-vrc-probe.exe (requires a build with --features probe).
 
 .PARAMETER Force
     Replace an existing package directory. Only directories previously
@@ -64,7 +71,9 @@
 
 .PARAMETER CrtDir
     Path to the x64 Microsoft.VC143.CRT redist folder. Default: newest
-    installed Visual Studio 2022 redist.
+    installed Visual Studio 2022 redist. Microsoft's Redist.txt notice is
+    resolved from the Licenses folder of the enclosing Visual Studio
+    installation.
 
 .EXAMPLE
     powershell -NoProfile -File scripts/package-portable.ps1
@@ -93,6 +102,9 @@ $script:RequiredBackendDlls = @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', '
 $script:ExpectedBackendDllCount = 13
 $script:PackageMarker = '.hex-vrc-portable-package'
 $script:CrtDlls = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+# Bundled verbatim from the Visual Studio Licenses folder (see
+# Resolve-CrtRedistNotice); the name follows the other bundled notices.
+$script:CrtRedistNoticeName = 'LICENSE-MSVC-CRT-Redist.txt'
 
 function Write-Step {
     param([string]$Message)
@@ -124,7 +136,8 @@ function Assert-File {
 # notices come from exactly the source that produced the staged DLLs.
 function Get-PinnedTranscribeCppRev {
     param([string]$RepoRoot)
-    $manifest = Get-Content -LiteralPath (Join-Path $RepoRoot 'Cargo.toml') -Raw
+    # Read as UTF-8: PS 5.1's default read mis-decodes non-ASCII content.
+    $manifest = Get-Content -LiteralPath (Join-Path $RepoRoot 'Cargo.toml') -Raw -Encoding UTF8
     $match = [regex]::Match($manifest, 'transcribe-cpp\s*=\s*\{[^}]*?rev\s*=\s*"([0-9a-f]{40})"')
     if (-not $match.Success) {
         Fail 'could not find the pinned transcribe-cpp rev in Cargo.toml'
@@ -170,7 +183,9 @@ function Get-ValidatedBackendDlls {
             '(build with the default dynamic-backends features first)')
     }
     $dlls = @()
-    foreach ($item in (Get-ChildItem -LiteralPath $RuntimeDir)) {
+    # -Force: hidden files in the staging directory are content too; an
+    # unexpected hidden file must abort packaging, not slip past validation.
+    foreach ($item in (Get-ChildItem -LiteralPath $RuntimeDir -Force)) {
         if ($item.PSIsContainer) {
             Fail "unexpected directory in the staged backend runtime: $($item.Name)"
         }
@@ -233,6 +248,28 @@ function Resolve-CrtDir {
     return $resolved
 }
 
+# Microsoft's own redistribution notice for the CRT files. The installed
+# Visual Studio carries it at <edition>\Licenses\1033\Redist.txt; walk up
+# from the CRT folder so an explicit -CrtDir anywhere inside a VS 2022
+# installation still resolves. The file is bundled verbatim; no notice text
+# is fabricated here.
+function Resolve-CrtRedistNotice {
+    param([string]$CrtDir)
+    $current = $CrtDir
+    while ($current) {
+        $candidate = Join-Path $current 'Licenses\1033\Redist.txt'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+        $parent = Split-Path -Parent $current
+        if (-not $parent -or $parent -eq $current) { break }
+        $current = $parent
+    }
+    Fail ("Microsoft's Redist.txt redistribution notice was not found above $CrtDir; " +
+        'pass -CrtDir inside a Visual Studio 2022 installation so the notice can ship ' +
+        'with the CRT files')
+}
+
 function Copy-Tree {
     param([string]$Source, [string]$Destination)
     if (-not (Test-Path -LiteralPath $Source -PathType Container)) {
@@ -250,7 +287,8 @@ function Assert-PackageIsClean {
     $forbiddenFiles = @('settings.json', 'secrets.json')
     $forbiddenExtensions = @('.log', '.pdb', '.rs', '.bk', '.tmp', '.partial', '.rlib')
     $rootPath = (Resolve-Path -LiteralPath $PackageRoot).Path
-    foreach ($file in (Get-ChildItem -LiteralPath $rootPath -Recurse -File)) {
+    # -Force: hidden files are package content too and must be swept.
+    foreach ($file in (Get-ChildItem -LiteralPath $rootPath -Recurse -File -Force)) {
         $relative = $file.FullName.Substring($rootPath.Length).TrimStart('\', '/') -replace '\\', '/'
         if ($relative -match $forbiddenName) {
             Fail "forbidden CUDA/ONNX-named file in the package: $relative"
@@ -278,7 +316,8 @@ function Write-Sha256Manifest {
     $rootPath = (Resolve-Path -LiteralPath $PackageRoot).Path
     $manifestPath = Join-Path $rootPath 'SHA256SUMS.txt'
     $lines = @()
-    foreach ($file in (Get-ChildItem -LiteralPath $rootPath -Recurse -File)) {
+    # -Force: hidden files must be manifested, never silently unlisted.
+    foreach ($file in (Get-ChildItem -LiteralPath $rootPath -Recurse -File -Force)) {
         if ($file.FullName -ieq $manifestPath) { continue }
         $relative = $file.FullName.Substring($rootPath.Length).TrimStart('\', '/') -replace '\\', '/'
         if ($relative -match '^([A-Za-z]:|/|\\\\)') {
@@ -321,13 +360,19 @@ $transcribeCppSource = Resolve-TranscribeCppSource -RepoRoot $repoRoot -Override
 Write-Step "Using pinned transcribe.cpp notices from $transcribeCppSource"
 
 $probeExe = $null
-$crtDir = $null
 if ($IncludeProbe) {
     $probeExe = Join-Path $profileDir 'hex-vrc-probe.exe'
     Assert-File $probeExe 'probe executable (build with: cargo build --release --features probe)'
-    $crtDir = Resolve-CrtDir -Override $CrtDir
-    Write-Step "Using MSVC CRT redist from $crtDir"
 }
+
+# The MSVC CRT runtime ships in every package: the default native artifacts
+# (main executable, transcribe/ggml backend DLLs, peer-capture helper) import
+# it, so without these app-local DLLs the package would only start on machines
+# that already have the Visual C++ redistributable installed.
+$crtDir = Resolve-CrtDir -Override $CrtDir
+$crtNotice = Resolve-CrtRedistNotice -CrtDir $crtDir
+Write-Step "Using MSVC CRT redist from $crtDir"
+Write-Step "Using Microsoft's CRT redistribution notice $crtNotice"
 
 Write-Step "Assembling package at $OutputDir"
 if (Test-Path -LiteralPath $OutputDir) {
@@ -352,10 +397,13 @@ foreach ($dll in $backendDlls) {
 }
 if ($IncludeProbe) {
     Copy-Item -LiteralPath $probeExe -Destination $OutputDir
-    foreach ($dll in $script:CrtDlls) {
-        Copy-Item -LiteralPath (Join-Path $crtDir $dll) -Destination $OutputDir
-    }
 }
+# Unmodified Microsoft CRT redist binaries, beside the executables that
+# import them, plus Microsoft's own redistribution notice verbatim.
+foreach ($dll in $script:CrtDlls) {
+    Copy-Item -LiteralPath (Join-Path $crtDir $dll) -Destination $OutputDir
+}
+Copy-Item -LiteralPath $crtNotice -Destination (Join-Path $OutputDir $script:CrtRedistNoticeName)
 
 Copy-Tree -Source $promptsDir -Destination (Join-Path $OutputDir 'assets/prompts')
 $vadDest = Join-Path $OutputDir 'assets/vad'
@@ -382,8 +430,8 @@ Assert-PackageIsClean -PackageRoot $OutputDir
 
 Write-Step 'Writing the SHA-256 manifest'
 $manifestPath = Write-Sha256Manifest -PackageRoot $OutputDir
-$manifestLines = (Get-Content -LiteralPath $manifestPath).Count
-$totalBytes = (Get-ChildItem -LiteralPath $OutputDir -Recurse -File |
+$manifestLines = (Get-Content -LiteralPath $manifestPath -Encoding UTF8).Count
+$totalBytes = (Get-ChildItem -LiteralPath $OutputDir -Recurse -File -Force |
     Measure-Object -Property Length -Sum).Sum
 
 Write-Step 'Package complete'
@@ -391,4 +439,5 @@ Write-Output "Package:  $OutputDir"
 Write-Output "Files:    $manifestLines (plus SHA256SUMS.txt)"
 Write-Output "Bytes:    $totalBytes"
 Write-Output "Manifest: $manifestPath"
-Write-Output "Probe:    $(if ($IncludeProbe) { 'included (with app-local MSVC CRT)' } else { 'not included' })"
+Write-Output 'CRT:      app-local MSVC runtime bundled (msvcp140/vcruntime140/vcruntime140_1 + Microsoft Redist.txt notice)'
+Write-Output "Probe:    $(if ($IncludeProbe) { 'included' } else { 'not included' })"

@@ -8,28 +8,42 @@
     smoke directory and verifies it without touching the developer tree, user
     data, VRChat, or a GPU:
 
-      1. Exact contents: every file matches the SHA-256 manifest and no
-         unlisted file is present.
+      1. Exact contents: every file matches the SHA-256 manifest (read as
+         UTF-8, so non-ASCII names round-trip) and no unlisted file is
+         present; hidden files are swept with -Force enumerations.
       2. Import posture (when dumpbin is available): no CUDA/ONNX dependency
          anywhere, the main executable and the probe import transcribe.dll
-         (dynamic-backends posture), and ggml-vulkan.dll imports vulkan-1.dll.
+         (dynamic-backends posture), ggml-vulkan.dll imports vulkan-1.dll,
+         the app-local MSVC CRT runtime DLLs are bundled, and every CRT
+         import of a packaged binary is satisfied by a packaged DLL.
       3. `hex-vrc status --json` runs in the clean copy and reports the
-         expected schema.
+         expected schema, with portableRoot equal to the clean copy's var.
+         Every child runs without HEX_VRC_DATA_DIR: the variable is stripped
+         from each child environment so a stray value in the invoking
+         environment cannot leak in, and an isolation regression proves a
+         foreign HEX_VRC_DATA_DIR is ignored.
       4. Safe degradation on independent COPIES of the package:
            - ggml-vulkan.dll removed        -> CPU path still initializes
            - garbage vulkan-1.dll shadow    -> CPU path still initializes
            - every backend module removed   -> clean failure, never a crash
          The lightweight CPU signal is the transcribe command reaching the
-         model-open stage (a controlled "GGUF model is unavailable" error
-         with a deliberately absent model proves CPU backend initialization
-         survived the degradation); a real transcription is only run in
-         -FullTranscription mode. When the package includes the probe, its
-         `system` report adds real backend enumeration evidence.
+         model-open stage (a controlled exit 1 with a "GGUF model is
+         unavailable" error and a deliberately absent model proves CPU
+         backend initialization survived the degradation; a crash during
+         teardown cannot pass, because the controlled exit code is required);
+         a real transcription is only run in -FullTranscription mode. When
+         the package includes the probe, its `system` report adds real
+         backend enumeration evidence.
       5. -FullTranscription (opt-in): runs a real CPU transcription of an
          explicit JFK WAV with an explicitly prepared local GGUF model and
          checks the known transcript, in the baseline and both
          Vulkan-degraded copies. Nothing is downloaded; the default mode
          never touches the ~886 MB model set.
+
+    Self-test regressions run on every invocation: hidden files are
+    manifested and hash-checked, hidden unlisted files are rejected,
+    non-ASCII filenames round-trip through the UTF-8 manifest, and a foreign
+    HEX_VRC_DATA_DIR is ignored by smoke children.
 
     All child processes run with bounded timeouts; a crash (any exit code
     outside the controlled 0/1/2 set) fails the smoke.
@@ -114,6 +128,10 @@ function Fail {
 # Returns exit code plus captured stdout/stderr. Uses
 # System.Diagnostics.Process directly: Start-Process -PassThru can return a
 # process object whose ExitCode stays empty in Windows PowerShell 5.1.
+#
+# Every child runs without HEX_VRC_DATA_DIR: the clean copies must prove
+# portable behavior on their own, so a stray value in the invoking
+# environment must never leak into a smoke child.
 function Invoke-Native {
     param(
         [string]$FilePath,
@@ -134,6 +152,9 @@ function Invoke-Native {
     $startInfo.RedirectStandardError = $true
     $startInfo.CreateNoWindow = $true
     if ($WorkingDirectory) { $startInfo.WorkingDirectory = $WorkingDirectory }
+    # The variable is removed (not emptied): AppPaths::discover treats a set
+    # HEX_VRC_DATA_DIR as an override, so the child must not see it at all.
+    $startInfo.EnvironmentVariables.Remove('HEX_VRC_DATA_DIR')
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $startInfo
     try {
@@ -161,16 +182,18 @@ function Invoke-Native {
     }
 }
 
-# Verify the package against its own SHA-256 manifest: every listed file
-# exists with the listed hash, and no unlisted file is present.
-function Test-PackageIntegrity {
+# Quiet core of the package integrity check so the self-test regressions can
+# reuse it without touching the result list. The manifest is UTF-8 without a
+# BOM (package-portable.ps1 writes it with [IO.File]::WriteAllText); PS 5.1's
+# default read would mis-decode non-ASCII paths, so read it as UTF-8.
+function Get-PackageIntegrity {
     param([string]$Root)
     $manifestPath = Join-Path $Root 'SHA256SUMS.txt'
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
         Fail "the package has no SHA256SUMS.txt: $Root"
     }
     $listed = @{}
-    foreach ($line in (Get-Content -LiteralPath $manifestPath)) {
+    foreach ($line in (Get-Content -LiteralPath $manifestPath -Encoding UTF8)) {
         if (-not $line.Trim()) { continue }
         if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
             Fail "malformed manifest line: $line"
@@ -193,17 +216,33 @@ function Test-PackageIntegrity {
         if ($actual -ne $listed[$relative]) { $mismatched += $relative }
     }
     $unlisted = @()
-    foreach ($file in (Get-ChildItem -LiteralPath $Root -Recurse -File)) {
+    # -Force: hidden files are package content too; an unlisted hidden file
+    # must be rejected, not silently shipped.
+    foreach ($file in (Get-ChildItem -LiteralPath $Root -Recurse -File -Force)) {
         $relative = $file.FullName.Substring((Resolve-Path -LiteralPath $Root).Path.Length)
         $relative = $relative.TrimStart('\', '/') -replace '\\', '/'
         if ($relative -ieq 'SHA256SUMS.txt') { continue }
         if (-not $listed.ContainsKey($relative)) { $unlisted += $relative }
     }
-    Add-Result 'manifest covers every packaged file' ($missing.Count -eq 0 -and $unlisted.Count -eq 0) `
-        ("missing: [{0}] unlisted: [{1}]" -f ($missing -join ', '), ($unlisted -join ', '))
-    Add-Result 'manifest SHA-256 hashes match' ($mismatched.Count -eq 0) `
-        ("mismatched: [{0}]" -f ($mismatched -join ', '))
-    return ($missing.Count -eq 0 -and $mismatched.Count -eq 0 -and $unlisted.Count -eq 0)
+    return [PSCustomObject]@{
+        Missing    = $missing
+        Mismatched = $mismatched
+        Unlisted   = $unlisted
+    }
+}
+
+# Verify the package against its own SHA-256 manifest: every listed file
+# exists with the listed hash, and no unlisted file is present.
+function Test-PackageIntegrity {
+    param([string]$Root)
+    $report = Get-PackageIntegrity -Root $Root
+    Add-Result 'manifest covers every packaged file' `
+        ($report.Missing.Count -eq 0 -and $report.Unlisted.Count -eq 0) `
+        ("missing: [{0}] unlisted: [{1}]" -f ($report.Missing -join ', '), ($report.Unlisted -join ', '))
+    Add-Result 'manifest SHA-256 hashes match' ($report.Mismatched.Count -eq 0) `
+        ("mismatched: [{0}]" -f ($report.Mismatched -join ', '))
+    return ($report.Missing.Count -eq 0 -and $report.Mismatched.Count -eq 0 -and
+        $report.Unlisted.Count -eq 0)
 }
 
 function Copy-Package {
@@ -261,7 +300,8 @@ function Get-Dependents {
 
 function Test-ImportPosture {
     param([string]$Root, [string]$Dumpbin)
-    $binaries = Get-ChildItem -LiteralPath $Root -Recurse -File |
+    # -Force: hidden binaries must be import-checked too.
+    $binaries = Get-ChildItem -LiteralPath $Root -Recurse -File -Force |
         Where-Object { $_.Extension -in @('.exe', '.dll') }
     $forbidden = '(?i)cuda|onnx|cudart|cublas|cudnn|nvinfer|tensorrt'
     $offenders = @()
@@ -288,6 +328,39 @@ function Test-ImportPosture {
         Add-Result 'hex-vrc-probe.exe imports transcribe.dll' `
             ($dependencyMap['hex-vrc-probe.exe'] -contains 'transcribe.dll')
     }
+
+    # The package must carry the MSVC CRT app-locally: the default native
+    # artifacts import it, and a machine without the redist installed must
+    # still start the package.
+    $crtDlls = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+    $missingCrt = @($crtDlls | Where-Object { -not $dependencyMap.ContainsKey($_) })
+    Add-Result 'package bundles the app-local MSVC CRT runtime' ($missingCrt.Count -eq 0) `
+        ("missing: [{0}]" -f ($missingCrt -join ', '))
+
+    $transcribeDeps = $dependencyMap['transcribe.dll']
+    Add-Result 'transcribe.dll imports the MSVC CRT (app-local runtime required)' `
+        ($null -ne $transcribeDeps -and
+        $transcribeDeps -contains 'msvcp140.dll' -and
+        $transcribeDeps -contains 'vcruntime140.dll' -and
+        $transcribeDeps -contains 'vcruntime140_1.dll')
+    $helperDeps = $dependencyMap['hex-vrc-peer-capture.exe']
+    Add-Result 'peer-capture helper imports vcruntime140.dll' `
+        ($null -ne $helperDeps -and $helperDeps -contains 'vcruntime140.dll')
+
+    # Every CRT import of a packaged binary must resolve to a packaged DLL:
+    # a CRT import that is only satisfied by the build machine's installed
+    # redist would break the package on a clean machine.
+    $unsatisfiedCrt = @()
+    foreach ($binaryName in $dependencyMap.Keys) {
+        foreach ($dependency in $dependencyMap[$binaryName]) {
+            if ($dependency -match '^(msvcp|vcruntime|vccorlib|concrt)140.*\.dll$' -and
+                -not $dependencyMap.ContainsKey($dependency)) {
+                $unsatisfiedCrt += "$binaryName -> $dependency"
+            }
+        }
+    }
+    Add-Result 'CRT imports of packaged binaries are satisfied in the package' `
+        ($unsatisfiedCrt.Count -eq 0) ($unsatisfiedCrt -join ', ')
 }
 
 # Deterministic 0.5 s 440 Hz PCM16 mono 16 kHz WAV for the backend checks.
@@ -337,13 +410,26 @@ function Test-Status {
     }
     $schemaOk = $status.schema -eq 'hex-vrc-status-v1' -and $status.portable -eq $true
     Add-Result "$Label`: status --json schema" $schemaOk "schema=$($status.schema)"
-    return $schemaOk
+    # The clean copy must resolve its own var, not a data dir from the
+    # invoking environment (see the HEX_VRC_DATA_DIR isolation regression).
+    $expectedRoot = [IO.Path]::GetFullPath((Join-Path $Root 'var'))
+    $actualRoot = ''
+    $rootProperty = $status.PSObject.Properties['portableRoot']
+    if ($null -ne $rootProperty -and $rootProperty.Value) {
+        $actualRoot = [IO.Path]::GetFullPath([string]$rootProperty.Value)
+    }
+    $rootOk = $actualRoot.Equals($expectedRoot, [StringComparison]::OrdinalIgnoreCase)
+    Add-Result "$Label`: status portableRoot is the clean copy's var" $rootOk `
+        "portableRoot=$actualRoot"
+    return ($schemaOk -and $rootOk)
 }
 
 # Lightweight CPU reachability proxy: with a deliberately absent model the
 # transcribe command must get past CPU/Vulkan backend initialization and fail
-# only at model open. A backend-initialization error here means the
-# degradation broke the CPU path.
+# only at model open. The controlled failure is exit code 1 with the
+# model-open error: requiring the exit code means a teardown crash (any code
+# outside the controlled set) cannot pass just because the error text made it
+# to stderr before the process died.
 function Test-CpuBackendReachable {
     param([string]$Root, [string]$Label, [string]$TinyWav, [string]$AbsentModel)
     $result = Invoke-Native -FilePath (Join-Path $Root 'hex-vrc.exe') -Arguments @(
@@ -354,10 +440,10 @@ function Test-CpuBackendReachable {
         Add-Result "$Label`: CPU backend reachable" $false 'transcribe timed out'
         return
     }
-    if ($stderr -match 'GGUF model is unavailable') {
-        Add-Result "$Label`: CPU backend reachable (fails only at model open)" $true
+    if ($result.ExitCode -eq 1 -and $stderr -match 'GGUF model is unavailable') {
+        Add-Result "$Label`: CPU backend reachable (controlled exit 1 at model open)" $true
     } else {
-        Add-Result "$Label`: CPU backend reachable (fails only at model open)" $false `
+        Add-Result "$Label`: CPU backend reachable (controlled exit 1 at model open)" $false `
             "exit $($result.ExitCode); stderr: $($stderr.Trim())"
     }
 }
@@ -454,6 +540,113 @@ function Test-FullTranscription {
         "rtf=$($transcript.realTimeFactor); text: $($text.Substring(0, [Math]::Min(80, $text.Length)))..."
 }
 
+# Isolation regression: with HEX_VRC_DATA_DIR pointing at a foreign root in
+# the invoking environment, a smoke child must still resolve its own portable
+# var, because Invoke-Native strips the variable from every child
+# environment. The foreign root must stay untouched.
+function Test-DataDirIsolation {
+    param([string]$Root, [string]$Label, [string]$ForeignRoot)
+    New-Item -ItemType Directory -Path $ForeignRoot -Force | Out-Null
+    $saved = $env:HEX_VRC_DATA_DIR
+    $env:HEX_VRC_DATA_DIR = $ForeignRoot
+    try {
+        $result = Invoke-Native -FilePath (Join-Path $Root 'hex-vrc.exe') `
+            -Arguments @('status', '--json') -TimeoutMs $script:StatusTimeoutMs
+    } finally {
+        if ($null -eq $saved) {
+            Remove-Item -LiteralPath 'Env:HEX_VRC_DATA_DIR' -ErrorAction SilentlyContinue
+        } else {
+            $env:HEX_VRC_DATA_DIR = $saved
+        }
+    }
+    if ($result.ExitCode -ne 0) {
+        Add-Result "$Label`: HEX_VRC_DATA_DIR isolation" $false `
+            "exit $($result.ExitCode); stderr: $($result.StdErr.Trim())"
+        return
+    }
+    try {
+        $status = $result.StdOut | ConvertFrom-Json
+    } catch {
+        Add-Result "$Label`: HEX_VRC_DATA_DIR isolation" $false $_.Exception.Message
+        return
+    }
+    $expectedRoot = [IO.Path]::GetFullPath((Join-Path $Root 'var'))
+    $actualRoot = ''
+    $rootProperty = $status.PSObject.Properties['portableRoot']
+    if ($null -ne $rootProperty -and $rootProperty.Value) {
+        $actualRoot = [IO.Path]::GetFullPath([string]$rootProperty.Value)
+    }
+    $foreignFiles = @(Get-ChildItem -LiteralPath $ForeignRoot -Recurse -Force -File)
+    $isolated = $actualRoot.Equals($expectedRoot, [StringComparison]::OrdinalIgnoreCase) -and
+        $foreignFiles.Count -eq 0
+    Add-Result "$Label`: HEX_VRC_DATA_DIR isolation (foreign root ignored)" $isolated `
+        "portableRoot=$actualRoot; foreign files: $($foreignFiles.Count)"
+}
+
+# Self-test regressions for the integrity checker itself, run on every
+# invocation against tiny fixtures:
+#   * hidden files: a manifest built the way package-portable.ps1 builds it
+#     (-Force enumeration, UTF-8 no BOM) covers a hidden file, an unlisted
+#     hidden file is rejected, and a tampered hidden file is caught;
+#   * non-ASCII filenames round-trip through the UTF-8 manifest on PS 5.1.
+function Test-IntegrityRegressions {
+    param([string]$WorkDir)
+
+    $hiddenDir = Join-Path $WorkDir 'hidden-fixture'
+    New-Item -ItemType Directory -Path $hiddenDir -Force | Out-Null
+    $shownFile = Join-Path $hiddenDir 'shown.dll'
+    $hiddenListed = Join-Path $hiddenDir 'hidden-listed.dll'
+    [IO.File]::WriteAllBytes($shownFile, [Text.Encoding]::ASCII.GetBytes('shown fixture'))
+    [IO.File]::WriteAllBytes($hiddenListed, [Text.Encoding]::ASCII.GetBytes('hidden listed fixture'))
+    [IO.File]::SetAttributes($hiddenListed, [IO.FileAttributes]::Hidden)
+    # Same enumeration and write the package script uses for the manifest.
+    $lines = @()
+    foreach ($file in (Get-ChildItem -LiteralPath $hiddenDir -Recurse -File -Force)) {
+        $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $lines += "$hash  $($file.Name)"
+    }
+    [IO.File]::WriteAllText((Join-Path $hiddenDir 'SHA256SUMS.txt'), ($lines -join "`n") + "`n")
+    $report = Get-PackageIntegrity -Root $hiddenDir
+    $listedHiddenOk = $report.Missing.Count -eq 0 -and $report.Mismatched.Count -eq 0 -and
+        $report.Unlisted.Count -eq 0
+    Add-Result 'self-test: listed hidden files are manifested and hash-checked' $listedHiddenOk `
+        ("missing=[{0}] mismatched=[{1}] unlisted=[{2}]" -f `
+        ($report.Missing -join ', '), ($report.Mismatched -join ', '), ($report.Unlisted -join ', '))
+
+    $hiddenUnlisted = Join-Path $hiddenDir 'hidden-unlisted.dll'
+    [IO.File]::WriteAllBytes($hiddenUnlisted, [Text.Encoding]::ASCII.GetBytes('hidden unlisted fixture'))
+    [IO.File]::SetAttributes($hiddenUnlisted, [IO.FileAttributes]::Hidden)
+    $report = Get-PackageIntegrity -Root $hiddenDir
+    $unlistedHiddenOk = $report.Unlisted -contains 'hidden-unlisted.dll'
+    Add-Result 'self-test: unlisted hidden files are rejected' $unlistedHiddenOk `
+        ("unlisted: [{0}]" -f ($report.Unlisted -join ', '))
+
+    Remove-Item -LiteralPath $hiddenUnlisted -Force
+    # CREATE_ALWAYS cannot overwrite a hidden file; delete it first.
+    Remove-Item -LiteralPath $hiddenListed -Force
+    [IO.File]::WriteAllBytes($hiddenListed, [Text.Encoding]::ASCII.GetBytes('tampered hidden fixture'))
+    $report = Get-PackageIntegrity -Root $hiddenDir
+    $tamperedHiddenOk = $report.Mismatched -contains 'hidden-listed.dll'
+    Add-Result 'self-test: tampered hidden files fail the hash check' $tamperedHiddenOk `
+        ("mismatched: [{0}]" -f ($report.Mismatched -join ', '))
+
+    # The non-ASCII name is built from code points so this script stays pure
+    # ASCII: PS 5.1 misreads a BOM-less UTF-8 script file.
+    $unicodeDir = Join-Path $WorkDir 'unicode-fixture'
+    New-Item -ItemType Directory -Path $unicodeDir -Force | Out-Null
+    $unicodeName = 'caf' + [char]0x00E9 + '-' + [char]0x8CC7 + [char]0x6599 + '.md'
+    $unicodeFile = Join-Path $unicodeDir $unicodeName
+    [IO.File]::WriteAllBytes($unicodeFile, [Text.Encoding]::UTF8.GetBytes('non-ascii name fixture'))
+    $hash = (Get-FileHash -LiteralPath $unicodeFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $unicodeDir 'SHA256SUMS.txt'), "$hash  $unicodeName`n")
+    $report = Get-PackageIntegrity -Root $unicodeDir
+    $unicodeOk = $report.Missing.Count -eq 0 -and $report.Mismatched.Count -eq 0 -and
+        $report.Unlisted.Count -eq 0
+    Add-Result 'self-test: non-ASCII filenames round-trip through the UTF-8 manifest' $unicodeOk `
+        ("missing=[{0}] mismatched=[{1}] unlisted=[{2}]" -f `
+        ($report.Missing -join ', '), ($report.Mismatched -join ', '), ($report.Unlisted -join ', '))
+}
+
 # ---------------------------------------------------------------------------
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
@@ -486,8 +679,13 @@ Write-Step "Smoke root: $SmokeRoot"
 Write-Step "Probe component: $(if ($hasProbe) { 'present' } else { 'absent' })"
 Write-Step "Full transcription: $(if ($FullTranscription) { 'enabled' } else { 'disabled (lightweight mode, no downloads)' })"
 
+Write-Step 'Running smoke-script self-tests (regressions)'
+Test-IntegrityRegressions -WorkDir (Join-Path $SmokeRoot 'self-tests')
+
 Write-Step 'Verifying exact package contents against the manifest'
 $integrityOk = Test-PackageIntegrity -Root $PackageDir
+Add-Result 'MSVC CRT redistribution notice ships with the package' `
+    (Test-Path -LiteralPath (Join-Path $PackageDir 'LICENSE-MSVC-CRT-Redist.txt') -PathType Leaf)
 
 $baseline = Join-Path $SmokeRoot 'baseline'
 Write-Step 'Copying the package to a fresh clean directory'
@@ -507,6 +705,8 @@ $absentModel = Join-Path $SmokeRoot 'deliberately-absent-model.gguf'
 
 Write-Step 'Baseline: status and CPU backend reachability'
 Test-Status -Root $baseline -Label 'baseline' | Out-Null
+Test-DataDirIsolation -Root $baseline -Label 'baseline' `
+    -ForeignRoot (Join-Path $SmokeRoot 'foreign-data-root')
 Test-CpuBackendReachable -Root $baseline -Label 'baseline' -TinyWav $tinyWav -AbsentModel $absentModel
 if ($hasProbe) {
     Test-ProbeSystem -Root $baseline -Label 'baseline' -ExpectCpuDevice $true
@@ -539,7 +739,9 @@ Write-Step 'Degradation: every backend module removed (on a copy)'
 $noBackends = Join-Path $SmokeRoot 'no-backend-modules'
 Copy-Package -Source $PackageDir -Destination $noBackends
 Remove-Item -LiteralPath (Join-Path $noBackends 'ggml-vulkan.dll') -Force
-foreach ($tier in (Get-ChildItem -LiteralPath $noBackends -Filter 'ggml-cpu-*.dll' -File)) {
+# -Force: a hidden tier module must be removed too, or the copy would not be
+# the intended no-backends degradation.
+foreach ($tier in (Get-ChildItem -LiteralPath $noBackends -Filter 'ggml-cpu-*.dll' -File -Force)) {
     Remove-Item -LiteralPath $tier.FullName -Force
 }
 Test-Status -Root $noBackends -Label 'no-backend-modules' | Out-Null
