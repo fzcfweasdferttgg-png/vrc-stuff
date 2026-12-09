@@ -1054,6 +1054,9 @@ fn run_capture_command(paths: &AppPaths, options: &CaptureOptions, builder: &mut
     })();
     match outcome {
         Ok(outcome) => {
+            // Capture timing ends when capture itself ends; overlay startup,
+            // publication, and shutdown are reported by their own stage.
+            let capture_elapsed = started.elapsed();
             // The overlay maps the completed transcripts after the final
             // ASR, then stops before the report is written. It runs whenever
             // the capture stage ran, so a missing packaged child or a
@@ -1068,7 +1071,7 @@ fn run_capture_command(paths: &AppPaths, options: &CaptureOptions, builder: &mut
             } else {
                 None
             };
-            builder.push(capture_stage(outcome, options.duration, started.elapsed()));
+            builder.push(capture_stage(outcome, options.duration, capture_elapsed));
             if let Some(stage) = overlay_stage {
                 builder.push(stage);
             }
