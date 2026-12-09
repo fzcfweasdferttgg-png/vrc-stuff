@@ -1228,9 +1228,10 @@ mod tests {
             "{\"revision\":0,\"calibration\":{\"anchor\":\"head_locked\",\"offset_x\":0.0,\"offset_y\":-0.45,\"distance\":1.1,\"text_scale\":1.0,\"background_alpha\":0.24},\"blocks\":[]}"
         );
 
-        let mut manually_constructed = OverlayPresentationSnapshot::default();
-        manually_constructed.native_fresh_render_generations =
-            Some(NativeFreshRenderGenerations::default());
+        let manually_constructed = OverlayPresentationSnapshot {
+            native_fresh_render_generations: Some(NativeFreshRenderGenerations::default()),
+            ..OverlayPresentationSnapshot::default()
+        };
         assert!(
             !manually_constructed
                 .to_json()
