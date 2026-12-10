@@ -810,12 +810,16 @@ impl UiSession {
         }
     }
 
-    /// Publish the composition root's initial model inventory. The root
-    /// inspects install paths itself (application code never touches the
-    /// filesystem) and reports only honest resting states: a missing file is
+    /// Publish the composition root's model inventory. The root inspects
+    /// install paths itself (application code never touches the filesystem)
+    /// and reports only honest resting states: a missing file is
     /// `NotInstalled`, a present but unverified file is `Unverified` — never
     /// `Verified`, which only a completed preparation can publish. Unknown
     /// ids and entries with a preparation in flight are left untouched.
+    /// Later observations are asymmetric: `NotInstalled` retracts an earlier
+    /// verification because the artifact is gone, while `Unverified` and
+    /// `Unknown` are not counter-evidence and preserve it. A fresh inventory
+    /// may replace an earlier preparation failure with the observed state.
     pub fn publish_model_inventory(&mut self, inventory: &[(String, ModelState)]) {
         for (id, state) in inventory {
             if matches!(
@@ -826,6 +830,7 @@ impl UiSession {
             }
             if let Some(entry) = self.models.iter_mut().find(|entry| entry.id == *id)
                 && entry.state != ModelState::Preparing
+                && !(entry.state == ModelState::Verified && *state != ModelState::NotInstalled)
             {
                 entry.state = state.clone();
             }
@@ -1394,6 +1399,32 @@ mod tests {
             ModelState::Preparing,
             "the running preparation survived the late inventory"
         );
+    }
+
+    #[test]
+    fn late_inventory_requires_counter_evidence_to_retract_verification() {
+        let (_directory, mut session) = session("catalog-late-inventory");
+        let id = "whisper-large-v3-turbo".to_owned();
+        session.apply(UiIntent::PrepareModel { id: id.clone() });
+        session.finish_model_preparation(&id, Ok(()));
+        assert_eq!(session.snapshot().models[0].state, ModelState::Verified);
+
+        // Presence without a fresh hash, or no observation, cannot retract
+        // exact verification completed earlier in this session.
+        for state in [ModelState::Unverified, ModelState::Unknown] {
+            session.publish_model_inventory(&[(id.clone(), state)]);
+            assert_eq!(session.snapshot().models[0].state, ModelState::Verified);
+        }
+
+        // Actual absence is counter-evidence: the verified artifact is gone.
+        session.publish_model_inventory(&[(id.clone(), ModelState::NotInstalled)]);
+        assert_eq!(session.snapshot().models[0].state, ModelState::NotInstalled);
+
+        // A past attempt's error does not mask a fresh presence observation.
+        session.apply(UiIntent::PrepareModel { id: id.clone() });
+        session.finish_model_preparation(&id, Err("download failed".to_owned()));
+        session.publish_model_inventory(&[(id, ModelState::Unverified)]);
+        assert_eq!(session.snapshot().models[0].state, ModelState::Unverified);
     }
 
     #[test]
