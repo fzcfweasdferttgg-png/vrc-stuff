@@ -3,9 +3,10 @@
 //! binary nor compiles the windowing/GPU stack.
 //!
 //! This is the composition root for the window: it discovers the portable
-//! paths, opens the settings store, builds the application session, and wires
-//! the probe executor. All rules stay in `hex_vrc::application`; the window
-//! only renders snapshots and emits intents.
+//! paths, opens the settings store, builds the application session, injects
+//! the initial model inventory, and wires the probe and model preparation
+//! executors. All rules stay in `hex_vrc::application`; the window only
+//! renders snapshots and emits intents.
 //!
 //! Usage:
 //!   hex-vrc-gui [--tray] [-- Rune flags such as --snap/--scene/--theme]
@@ -17,14 +18,17 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use hex_vrc::application::{self, ProbeKind, ProbeReport, UiSession};
+use hex_vrc::application::{self, ModelState, ProbeKind, ProbeReport, UiSession};
 use hex_vrc::asr_runtime::{AsrRuntimeConfig, AsrRuntimes, CatalogArtifacts, GgufEngineLoader};
 use hex_vrc::capture_runtime::{CaptureRuntime, native_peer_factory};
+use hex_vrc::model_catalog::{self, ModelDefinition};
+use hex_vrc::model_download::ModelProvider;
 use hex_vrc::paths::AppPaths;
 use hex_vrc::probe_client::{self, ProbeMode, ProbeRequest};
 use hex_vrc::settings::SettingsStore;
-use hex_vrc::ui::{self, GuiState, ProbeExecutor};
+use hex_vrc::ui::{self, GuiState, PrepareExecutor, ProbeExecutor};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -58,7 +62,11 @@ fn main() -> ExitCode {
         }
     };
     let store = SettingsStore::load(&paths.settings_file);
-    let session = UiSession::new(store);
+    let mut session = UiSession::new(store);
+    // The initial model inventory is file presence only: a present file is
+    // `Unverified`, never `Verified` — verification happens only through an
+    // explicit preparation.
+    session.publish_model_inventory(&model_inventory(&paths));
 
     if !commands.is_empty() {
         return run_commands(session, &commands);
@@ -92,7 +100,8 @@ fn main() -> ExitCode {
 
     let language = session.settings().ui.language;
     let state = GuiState::new(session)
-        .with_probe_executor(probe_executor(paths))
+        .with_probe_executor(probe_executor(paths.clone()))
+        .with_prepare_executor(prepare_executor(paths.clone()))
         .with_capture_client(capture_client);
     let app = rune::App::new(ui::app_spec())
         .init(move || state)
@@ -141,6 +150,44 @@ fn run_commands(mut session: UiSession, commands: &[String]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// The initial model inventory from file presence under the portable
+/// `var/models` directory. Presence is honestly `Unverified`: only an
+/// explicit preparation that passes exact size + SHA-256 verification may
+/// publish `Verified`.
+fn model_inventory(paths: &AppPaths) -> Vec<(String, ModelState)> {
+    model_catalog::DEFINITIONS
+        .iter()
+        .map(|definition| {
+            let state = if definition.installed_path(&paths.models_dir).is_file() {
+                ModelState::Unverified
+            } else {
+                ModelState::NotInstalled
+            };
+            (definition.id.as_str().to_owned(), state)
+        })
+        .collect()
+}
+
+/// The real model preparation executor: the existing catalog preparation —
+/// Hugging Face at the pinned revision, staged download, exact byte count and
+/// SHA-256 verification, atomic promotion — run on the GUI's worker thread
+/// with its cancellation flag. ModelScope mappings remain unavailable, so no
+/// provider choice is offered here. The failure string is the download
+/// layer's sanitized reason.
+fn prepare_executor(paths: AppPaths) -> PrepareExecutor {
+    Arc::new(move |id: &str, cancelled: &AtomicBool| {
+        let definition =
+            ModelDefinition::by_id(id).ok_or_else(|| format!("unknown model: {id}"))?;
+        model_catalog::prepare(
+            definition,
+            ModelProvider::HuggingFace,
+            &paths.models_dir,
+            cancelled,
+        )
+        .map(|_| ())
+    })
 }
 
 /// The real probe executor: supervise the optional `hex-vrc-probe` component

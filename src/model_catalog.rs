@@ -13,6 +13,16 @@ pub enum ModelId {
     SileroVad62,
 }
 
+impl ModelId {
+    /// The stable catalog id used by settings, intents, and the snapshot.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WhisperLargeV3Turbo => "whisper-large-v3-turbo",
+            Self::SileroVad62 => "silero-vad-v6.2",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelDefinition {
     pub id: ModelId,
@@ -44,13 +54,14 @@ pub const SILERO_VAD_62: ModelDefinition = ModelDefinition {
     role_directory: "vad",
 };
 
+/// Every catalog definition, in catalog-window display order.
+pub const DEFINITIONS: &[ModelDefinition] = &[WHISPER_LARGE_V3_TURBO, SILERO_VAD_62];
+
 impl ModelDefinition {
     pub fn by_id(id: &str) -> Option<&'static Self> {
-        match id {
-            "whisper-large-v3-turbo" => Some(&WHISPER_LARGE_V3_TURBO),
-            "silero-vad-v6.2" => Some(&SILERO_VAD_62),
-            _ => None,
-        }
+        DEFINITIONS
+            .iter()
+            .find(|definition| definition.id.as_str() == id)
     }
 
     pub fn installed_path(&self, models_dir: &Path) -> PathBuf {
@@ -119,6 +130,8 @@ pub fn prepare(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]
@@ -130,5 +143,14 @@ mod tests {
         assert!(SILERO_VAD_62.source(ModelProvider::HuggingFace).is_ok());
         assert!(SILERO_VAD_62.source(ModelProvider::ModelScope).is_err());
         assert!(ModelDefinition::by_id("unknown").is_none());
+    }
+
+    #[test]
+    fn every_definition_resolves_by_its_own_stable_id() {
+        assert_eq!(DEFINITIONS.len(), 2);
+        for definition in DEFINITIONS {
+            let resolved = ModelDefinition::by_id(definition.id.as_str()).unwrap();
+            assert_eq!(resolved, definition);
+        }
     }
 }

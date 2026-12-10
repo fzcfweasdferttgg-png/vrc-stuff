@@ -7,10 +7,11 @@
 
 use crate::locale::UiLanguage;
 
-/// Every label the two verification windows draw.
+/// Every label the windows draw.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Strings {
     pub tab_control: &'static str,
+    pub tab_catalog: &'static str,
     pub tab_diagnostics: &'static str,
     pub open_window: &'static str,
     pub quit: &'static str,
@@ -37,6 +38,17 @@ pub struct Strings {
     pub no_errors: &'static str,
     pub clear: &'static str,
     pub not_selected: &'static str,
+    pub catalog_note: &'static str,
+    pub role: &'static str,
+    pub size: &'static str,
+    pub bytes_unit: &'static str,
+    pub prepare: &'static str,
+    pub model_state_unknown: &'static str,
+    pub model_state_not_installed: &'static str,
+    pub model_state_unverified: &'static str,
+    pub model_state_preparing: &'static str,
+    pub model_state_verified: &'static str,
+    pub model_state_failed: &'static str,
     pub probe: &'static str,
     pub run_probe: &'static str,
     pub probe_idle: &'static str,
@@ -52,6 +64,7 @@ pub struct Strings {
 
 const ENGLISH: Strings = Strings {
     tab_control: "Control",
+    tab_catalog: "Model catalog",
     tab_diagnostics: "Diagnostics",
     open_window: "Open Hex VRC",
     quit: "Quit",
@@ -78,6 +91,17 @@ const ENGLISH: Strings = Strings {
     no_errors: "No errors.",
     clear: "Clear",
     not_selected: "Not selected",
+    catalog_note: "Models are not bundled. Downloading is explicit and verifies the exact byte size and SHA-256.",
+    role: "Role",
+    size: "Size",
+    bytes_unit: "bytes",
+    prepare: "Download and verify",
+    model_state_unknown: "Unknown",
+    model_state_not_installed: "Not installed",
+    model_state_unverified: "Present, not verified",
+    model_state_preparing: "Preparing…",
+    model_state_verified: "Verified",
+    model_state_failed: "Failed",
     probe: "Probe",
     run_probe: "Run probe",
     probe_idle: "Idle",
@@ -93,6 +117,7 @@ const ENGLISH: Strings = Strings {
 
 const KOREAN: Strings = Strings {
     tab_control: "제어",
+    tab_catalog: "모델 카탈로그",
     tab_diagnostics: "진단",
     open_window: "Hex VRC 열기",
     quit: "종료",
@@ -119,6 +144,17 @@ const KOREAN: Strings = Strings {
     no_errors: "오류가 없습니다.",
     clear: "지우기",
     not_selected: "선택 안 됨",
+    catalog_note: "모델은 포함되어 있지 않습니다. 다운로드는 명시적으로 수행되며 정확한 바이트 크기와 SHA-256을 검증합니다.",
+    role: "역할",
+    size: "크기",
+    bytes_unit: "바이트",
+    prepare: "다운로드 및 검증",
+    model_state_unknown: "알 수 없음",
+    model_state_not_installed: "설치되지 않음",
+    model_state_unverified: "있음, 미검증",
+    model_state_preparing: "준비 중…",
+    model_state_verified: "검증됨",
+    model_state_failed: "실패함",
     probe: "프로브",
     run_probe: "프로브 실행",
     probe_idle: "대기",
@@ -134,6 +170,7 @@ const KOREAN: Strings = Strings {
 
 const JAPANESE: Strings = Strings {
     tab_control: "コントロール",
+    tab_catalog: "モデルカタログ",
     tab_diagnostics: "診断",
     open_window: "Hex VRCを開く",
     quit: "終了",
@@ -160,6 +197,17 @@ const JAPANESE: Strings = Strings {
     no_errors: "エラーはありません。",
     clear: "クリア",
     not_selected: "未選択",
+    catalog_note: "モデルは同梱されていません。ダウンロードは明示的に実行され、正確なバイトサイズとSHA-256を検証します。",
+    role: "役割",
+    size: "サイズ",
+    bytes_unit: "バイト",
+    prepare: "ダウンロードして検証",
+    model_state_unknown: "不明",
+    model_state_not_installed: "未インストール",
+    model_state_unverified: "存在しますが未検証",
+    model_state_preparing: "準備中…",
+    model_state_verified: "検証済み",
+    model_state_failed: "失敗",
     probe: "プローブ",
     run_probe: "プローブを実行",
     probe_idle: "待機中",
@@ -175,6 +223,7 @@ const JAPANESE: Strings = Strings {
 
 const SIMPLIFIED_CHINESE: Strings = Strings {
     tab_control: "控制",
+    tab_catalog: "模型目录",
     tab_diagnostics: "诊断",
     open_window: "打开 Hex VRC",
     quit: "退出",
@@ -201,6 +250,17 @@ const SIMPLIFIED_CHINESE: Strings = Strings {
     no_errors: "没有错误。",
     clear: "清除",
     not_selected: "未选择",
+    catalog_note: "模型不随应用捆绑。下载需手动执行，并校验精确的字节大小和 SHA-256。",
+    role: "用途",
+    size: "大小",
+    bytes_unit: "字节",
+    prepare: "下载并验证",
+    model_state_unknown: "未知",
+    model_state_not_installed: "未安装",
+    model_state_unverified: "已存在，未验证",
+    model_state_preparing: "准备中…",
+    model_state_verified: "已验证",
+    model_state_failed: "失败",
     probe: "探测",
     run_probe: "运行探测",
     probe_idle: "空闲",
@@ -216,6 +276,7 @@ const SIMPLIFIED_CHINESE: Strings = Strings {
 
 const RUSSIAN: Strings = Strings {
     tab_control: "Управление",
+    tab_catalog: "Каталог моделей",
     tab_diagnostics: "Диагностика",
     open_window: "Открыть Hex VRC",
     quit: "Выход",
@@ -242,6 +303,17 @@ const RUSSIAN: Strings = Strings {
     no_errors: "Ошибок нет.",
     clear: "Очистить",
     not_selected: "Не выбрано",
+    catalog_note: "Модели не входят в комплект. Загрузка выполняется явно и проверяет точный размер в байтах и SHA-256.",
+    role: "Роль",
+    size: "Размер",
+    bytes_unit: "байт",
+    prepare: "Скачать и проверить",
+    model_state_unknown: "Неизвестно",
+    model_state_not_installed: "Не установлена",
+    model_state_unverified: "Есть, не проверена",
+    model_state_preparing: "Подготовка…",
+    model_state_verified: "Проверена",
+    model_state_failed: "Ошибка",
     probe: "Пробник",
     run_probe: "Запустить пробник",
     probe_idle: "Ожидание",
@@ -282,6 +354,7 @@ mod tests {
             let strings = strings(language);
             for (name, value) in [
                 ("tab_control", strings.tab_control),
+                ("tab_catalog", strings.tab_catalog),
                 ("tab_diagnostics", strings.tab_diagnostics),
                 ("open_window", strings.open_window),
                 ("quit", strings.quit),
@@ -308,6 +381,20 @@ mod tests {
                 ("no_errors", strings.no_errors),
                 ("clear", strings.clear),
                 ("not_selected", strings.not_selected),
+                ("catalog_note", strings.catalog_note),
+                ("role", strings.role),
+                ("size", strings.size),
+                ("bytes_unit", strings.bytes_unit),
+                ("prepare", strings.prepare),
+                ("model_state_unknown", strings.model_state_unknown),
+                (
+                    "model_state_not_installed",
+                    strings.model_state_not_installed,
+                ),
+                ("model_state_unverified", strings.model_state_unverified),
+                ("model_state_preparing", strings.model_state_preparing),
+                ("model_state_verified", strings.model_state_verified),
+                ("model_state_failed", strings.model_state_failed),
                 ("probe", strings.probe),
                 ("run_probe", strings.run_probe),
                 ("probe_idle", strings.probe_idle),
@@ -340,6 +427,11 @@ mod tests {
                 localized.tab_control, english.tab_control,
                 "{language:?} control"
             );
+            assert_ne!(
+                localized.tab_catalog, english.tab_catalog,
+                "{language:?} catalog"
+            );
+            assert_ne!(localized.prepare, english.prepare, "{language:?} prepare");
             assert_ne!(
                 localized.transcripts, english.transcripts,
                 "{language:?} transcripts"

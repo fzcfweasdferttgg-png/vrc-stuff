@@ -358,6 +358,69 @@ pub struct LogEntry {
     pub message: String,
 }
 
+/// The pipeline role of one catalog model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelRole {
+    /// Speech recognition (Whisper large-v3-turbo).
+    Asr,
+    /// Voice activity detection (Silero VAD 6.2).
+    Vad,
+}
+
+/// The honest state of one catalog model. `Verified` is only ever published
+/// after the exact byte count and SHA-256 passed; a file merely existing at
+/// the install path is `Unverified`, never `Verified`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelState {
+    /// Nothing is known beyond the catalog definition: no inventory was
+    /// injected, or the file was never inspected this session.
+    #[default]
+    Unknown,
+    /// The composition root inspected the install path and found no file.
+    NotInstalled,
+    /// A file exists at the install path, but its bytes have not passed
+    /// exact size + SHA-256 verification this session.
+    Unverified,
+    /// A preparation (download + verify, or re-verify) is in flight.
+    Preparing,
+    /// Exact size + SHA-256 verification passed this session.
+    Verified,
+    /// The last preparation failed; the reason is sanitized.
+    Failed(String),
+}
+
+/// One catalog model as the Model catalog window renders it. The definition
+/// fields (id, role, exact byte size) come from the pinned catalog; the state
+/// is the session's honest knowledge about the installed artifact.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ModelEntry {
+    /// Stable catalog id (`model_catalog::ModelId::as_str`).
+    pub id: String,
+    pub role: ModelRole,
+    /// The exact pinned byte count of the artifact.
+    pub bytes: u64,
+    pub state: ModelState,
+}
+
+/// The catalog definitions as fresh snapshot entries, all `Unknown` until the
+/// composition root injects an inventory or a preparation completes.
+fn initial_model_entries() -> Vec<ModelEntry> {
+    crate::model_catalog::DEFINITIONS
+        .iter()
+        .map(|definition| ModelEntry {
+            id: definition.id.as_str().to_owned(),
+            role: match definition.id {
+                crate::model_catalog::ModelId::WhisperLargeV3Turbo => ModelRole::Asr,
+                crate::model_catalog::ModelId::SileroVad62 => ModelRole::Vad,
+            },
+            bytes: definition.bytes,
+            state: ModelState::Unknown,
+        })
+        .collect()
+}
+
 /// The typed result of applying one [`UiIntent`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -402,6 +465,7 @@ pub struct UiSnapshot {
     pub ui_language: UiLanguage,
     pub transcripts: Vec<TranscriptEntry>,
     pub errors: Vec<UiError>,
+    pub models: Vec<ModelEntry>,
     pub probe: ProbeState,
     pub logs: Vec<LogEntry>,
     /// Settings-load warning (repaired fields, read-only fallback), if any.
@@ -430,6 +494,12 @@ pub enum UiIntent {
     SetUiLanguage(UiLanguage),
     Start,
     Stop,
+    /// Explicitly download and verify one catalog model (Hugging Face,
+    /// pinned revision, exact size + SHA-256). Never automatic: only this
+    /// intent starts a preparation, and at most one runs at a time.
+    PrepareModel {
+        id: String,
+    },
     RunProbe {
         kind: ProbeKind,
     },
@@ -446,6 +516,7 @@ pub struct UiSession {
     pipeline: PipelineState,
     transcripts: VecDeque<TranscriptEntry>,
     errors: VecDeque<UiError>,
+    models: Vec<ModelEntry>,
     probe: ProbeState,
     logs: VecDeque<LogEntry>,
     revision: u64,
@@ -466,6 +537,7 @@ impl UiSession {
             pipeline: PipelineState::Stopped,
             transcripts: VecDeque::new(),
             errors: VecDeque::new(),
+            models: initial_model_entries(),
             probe: ProbeState::Idle,
             logs: VecDeque::new(),
             revision: 0,
@@ -495,6 +567,7 @@ impl UiSession {
             ui_language: self.settings.ui.language,
             transcripts: self.transcripts.iter().cloned().collect(),
             errors: self.errors.iter().cloned().collect(),
+            models: self.models.clone(),
             probe: self.probe.clone(),
             logs: self.logs.iter().cloned().collect(),
             settings_warning: self.store.warning().map(str::to_owned),
@@ -533,6 +606,7 @@ impl UiSession {
             }
             UiIntent::Start => self.start(&intent),
             UiIntent::Stop => self.stop(&intent),
+            UiIntent::PrepareModel { id } => self.prepare_model(id, &intent),
             UiIntent::RunProbe { kind } => self.run_probe(*kind, &intent),
             UiIntent::ClearTranscripts => {
                 self.transcripts.clear();
@@ -706,6 +780,77 @@ impl UiSession {
         }
     }
 
+    /// Validate an explicit model preparation. The boundary rejects unknown
+    /// catalog ids and enforces the one-job bound; the transition to
+    /// `Preparing` is all that happens here — the composition root's worker
+    /// observes the state and publishes the result through
+    /// [`UiSession::finish_model_preparation`].
+    fn prepare_model(&mut self, id: &str, intent: &UiIntent) -> IntentOutcome {
+        if !self.models.iter().any(|entry| entry.id == id) {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: format!("unknown model: {id}"),
+            };
+        }
+        if self
+            .models
+            .iter()
+            .any(|entry| entry.state == ModelState::Preparing)
+        {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "a model preparation is already running".to_owned(),
+            };
+        }
+        if let Some(entry) = self.models.iter_mut().find(|entry| entry.id == id) {
+            entry.state = ModelState::Preparing;
+        }
+        IntentOutcome::Applied {
+            intent: intent.clone(),
+        }
+    }
+
+    /// Publish the composition root's initial model inventory. The root
+    /// inspects install paths itself (application code never touches the
+    /// filesystem) and reports only honest resting states: a missing file is
+    /// `NotInstalled`, a present but unverified file is `Unverified` — never
+    /// `Verified`, which only a completed preparation can publish. Unknown
+    /// ids and entries with a preparation in flight are left untouched.
+    pub fn publish_model_inventory(&mut self, inventory: &[(String, ModelState)]) {
+        for (id, state) in inventory {
+            if matches!(
+                state,
+                ModelState::Preparing | ModelState::Verified | ModelState::Failed(_)
+            ) {
+                continue;
+            }
+            if let Some(entry) = self.models.iter_mut().find(|entry| entry.id == *id)
+                && entry.state != ModelState::Preparing
+            {
+                entry.state = state.clone();
+            }
+        }
+        self.revision += 1;
+    }
+
+    /// Complete the running preparation with the worker's sanitized result.
+    /// A result that arrives for a model with no preparation in flight is
+    /// ignored, so a stale or duplicated worker message can never resurrect
+    /// or corrupt the catalog state.
+    pub fn finish_model_preparation(&mut self, id: &str, result: Result<(), String>) {
+        let Some(entry) = self.models.iter_mut().find(|entry| entry.id == id) else {
+            return;
+        };
+        if entry.state != ModelState::Preparing {
+            return;
+        }
+        entry.state = match result {
+            Ok(()) => ModelState::Verified,
+            Err(reason) => ModelState::Failed(reason),
+        };
+        self.revision += 1;
+    }
+
     /// Persist the working settings, rolling back on failure so a failed save
     /// never leaves the session ahead of the file.
     fn persist(&mut self, intent: UiIntent) -> IntentOutcome {
@@ -872,8 +1017,8 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, max: usize) {
 ///
 /// Grammar: `start`, `stop`, `self on|off`, `peer on|off`, `translation
 /// on|off`, `overlay on|off`, `source-language self|peer CODE|none`,
-/// `target-language self|peer CODE`, `ui-language CODE`, `probe
-/// system|capture`, `clear-transcripts`.
+/// `target-language self|peer CODE`, `ui-language CODE`, `prepare-model ID`,
+/// `probe system|capture`, `clear-transcripts`.
 pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
     let on_off = |value: Option<&&str>| -> Result<bool, String> {
         match value.map(|v| v.to_ascii_lowercase()) {
@@ -922,6 +1067,9 @@ pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
             };
             Ok(UiIntent::SetUiLanguage(language))
         }
+        ["prepare-model", id] => Ok(UiIntent::PrepareModel {
+            id: (*id).to_owned(),
+        }),
         ["probe", kind] => {
             let kind = match kind.to_ascii_lowercase().as_str() {
                 "system" => ProbeKind::System,
@@ -934,8 +1082,8 @@ pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
         _ => Err(format!(
             "unsupported command: {} (expected start, stop, self on|off, peer on|off, \
              translation on|off, overlay on|off, source-language self|peer CODE|none, \
-             target-language self|peer CODE, ui-language CODE, probe system|capture, \
-             clear-transcripts)",
+             target-language self|peer CODE, ui-language CODE, prepare-model ID, \
+             probe system|capture, clear-transcripts)",
             arguments.join(" ")
         )),
     }
@@ -1193,6 +1341,159 @@ mod tests {
     }
 
     #[test]
+    fn the_catalog_lists_both_models_with_role_and_exact_bytes() {
+        let (_directory, session) = session("catalog-initial");
+        let models = &session.snapshot().models;
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "whisper-large-v3-turbo");
+        assert_eq!(models[0].role, ModelRole::Asr);
+        assert_eq!(models[0].bytes, 886_381_824);
+        assert_eq!(models[1].id, "silero-vad-v6.2");
+        assert_eq!(models[1].role, ModelRole::Vad);
+        assert_eq!(models[1].bytes, crate::vad::PURIPULY_VAD_BYTES);
+        // Nothing is claimed before an inventory or a preparation: file
+        // existence alone could never publish Verified.
+        assert!(
+            models
+                .iter()
+                .all(|model| model.state == ModelState::Unknown)
+        );
+    }
+
+    #[test]
+    fn the_injected_inventory_reports_presence_but_never_verification() {
+        let (_directory, mut session) = session("catalog-inventory");
+        session.publish_model_inventory(&[
+            (
+                "whisper-large-v3-turbo".to_owned(),
+                ModelState::NotInstalled,
+            ),
+            ("silero-vad-v6.2".to_owned(), ModelState::Unverified),
+            // Unknown ids and non-resting states are ignored.
+            ("unknown-model".to_owned(), ModelState::NotInstalled),
+            ("whisper-large-v3-turbo".to_owned(), ModelState::Verified),
+            ("silero-vad-v6.2".to_owned(), ModelState::Preparing),
+        ]);
+        let models = &session.snapshot().models;
+        assert_eq!(models[0].state, ModelState::NotInstalled);
+        assert_eq!(models[1].state, ModelState::Unverified);
+
+        // An inventory never overwrites a preparation in flight.
+        assert!(matches!(
+            session.apply(UiIntent::PrepareModel {
+                id: "whisper-large-v3-turbo".to_owned(),
+            }),
+            IntentOutcome::Applied { .. }
+        ));
+        session.publish_model_inventory(&[(
+            "whisper-large-v3-turbo".to_owned(),
+            ModelState::NotInstalled,
+        )]);
+        assert_eq!(
+            session.snapshot().models[0].state,
+            ModelState::Preparing,
+            "the running preparation survived the late inventory"
+        );
+    }
+
+    #[test]
+    fn model_preparation_is_explicit_validated_and_bounded_to_one_job() {
+        let (_directory, mut session) = session("catalog-prepare");
+        let outcome = session.apply(UiIntent::PrepareModel {
+            id: "unknown-model".to_owned(),
+        });
+        let IntentOutcome::Rejected { reason, .. } = outcome else {
+            panic!("expected rejection");
+        };
+        assert!(reason.contains("unknown model"));
+        assert!(
+            session
+                .snapshot()
+                .models
+                .iter()
+                .all(|model| model.state == ModelState::Unknown)
+        );
+
+        assert!(matches!(
+            session.apply(UiIntent::PrepareModel {
+                id: "whisper-large-v3-turbo".to_owned(),
+            }),
+            IntentOutcome::Applied { .. }
+        ));
+        assert_eq!(
+            session.snapshot().models[0].state,
+            ModelState::Preparing,
+            "the intent only validates; the worker does the download"
+        );
+
+        // A duplicate request for the same model and any request for another
+        // model are both rejected while the one job runs.
+        for id in ["whisper-large-v3-turbo", "silero-vad-v6.2"] {
+            let outcome = session.apply(UiIntent::PrepareModel { id: id.to_owned() });
+            let IntentOutcome::Rejected { reason, .. } = outcome else {
+                panic!("expected rejection for {id}");
+            };
+            assert!(reason.contains("already running"), "{id}: {reason}");
+        }
+
+        session.finish_model_preparation("whisper-large-v3-turbo", Ok(()));
+        assert_eq!(session.snapshot().models[0].state, ModelState::Verified);
+
+        // A failure publishes the sanitized reason and allows a retry.
+        assert!(matches!(
+            session.apply(UiIntent::PrepareModel {
+                id: "silero-vad-v6.2".to_owned(),
+            }),
+            IntentOutcome::Applied { .. }
+        ));
+        session.finish_model_preparation(
+            "silero-vad-v6.2",
+            Err("model download was cancelled".to_owned()),
+        );
+        let snapshot = session.snapshot();
+        let ModelState::Failed(reason) = &snapshot.models[1].state else {
+            panic!("expected a failed state");
+        };
+        assert_eq!(reason, "model download was cancelled");
+        assert!(matches!(
+            session.apply(UiIntent::PrepareModel {
+                id: "silero-vad-v6.2".to_owned(),
+            }),
+            IntentOutcome::Applied { .. }
+        ));
+        assert_eq!(session.snapshot().models[1].state, ModelState::Preparing);
+    }
+
+    #[test]
+    fn stale_or_foreign_preparation_results_are_ignored() {
+        let (_directory, mut session) = session("catalog-stale");
+        // No preparation in flight: any result is ignored.
+        session.finish_model_preparation("whisper-large-v3-turbo", Ok(()));
+        session.finish_model_preparation("silero-vad-v6.2", Err("late".to_owned()));
+        assert!(
+            session
+                .snapshot()
+                .models
+                .iter()
+                .all(|model| model.state == ModelState::Unknown)
+        );
+
+        // A result for a different model than the one preparing is ignored.
+        session.apply(UiIntent::PrepareModel {
+            id: "whisper-large-v3-turbo".to_owned(),
+        });
+        session.finish_model_preparation("silero-vad-v6.2", Ok(()));
+        assert_eq!(session.snapshot().models[0].state, ModelState::Preparing);
+        assert_eq!(session.snapshot().models[1].state, ModelState::Unknown);
+        session.finish_model_preparation("whisper-large-v3-turbo", Ok(()));
+        assert_eq!(session.snapshot().models[0].state, ModelState::Verified);
+
+        // A late duplicate after completion cannot resurrect stale state.
+        session.finish_model_preparation("whisper-large-v3-turbo", Err("late".to_owned()));
+        assert_eq!(session.snapshot().models[0].state, ModelState::Verified);
+    }
+
+    #[test]
     fn a_probe_runs_once_and_finishes_through_the_published_result() {
         let (_directory, mut session) = session("probe");
         assert!(matches!(
@@ -1263,6 +1564,12 @@ mod tests {
                 UiIntent::SetUiLanguage(UiLanguage::Russian),
             ),
             (
+                &["prepare-model", "silero-vad-v6.2"],
+                UiIntent::PrepareModel {
+                    id: "silero-vad-v6.2".to_owned(),
+                },
+            ),
+            (
                 &["probe", "system"],
                 UiIntent::RunProbe {
                     kind: ProbeKind::System,
@@ -1287,6 +1594,7 @@ mod tests {
         }
         assert!(parse_command(&["teleport"]).is_err());
         assert!(parse_command(&["self", "maybe"]).is_err());
+        assert!(parse_command(&["prepare-model"]).is_err());
         assert!(parse_command(&["ui-language", "koo"]).is_err());
         assert_eq!(
             parse_command(&["ui-language", "ru-RU"]).unwrap(),

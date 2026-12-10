@@ -12,7 +12,7 @@ use rune_kit::{Kit, Select};
 
 use super::i18n::Strings;
 use super::state::{GuiState, Menu};
-use crate::application::{SUPPORTED_LANGUAGES, UiIntent};
+use crate::application::{SUPPORTED_LANGUAGES, UiIntent, UiSnapshot};
 use crate::domain::AudioSource;
 
 /// A titled card holding setting rows, with hairline separators. `grow` lets
@@ -314,6 +314,27 @@ pub fn error_line(kit: &Kit, key: &str, value: &str) -> El {
         .key(key)
         .font(kit.ty.small)
         .color(kit.c.danger.fg)
+}
+
+/// The typed result of the last intent, when it carries a reason (a rejection
+/// or a rollback). Successful intents need no chrome. Shared by the views
+/// that can trigger rejections so the explanation appears where the user is.
+pub fn outcome_line(snapshot: &UiSnapshot, kit: &Kit) -> El {
+    match &snapshot.last_outcome {
+        Some(outcome) => match outcome.reason() {
+            Some(reason) => error_line(kit, "outcome", reason),
+            None => placeholder_line(kit),
+        },
+        None => placeholder_line(kit),
+    }
+}
+
+/// An empty placeholder so the layout keeps a stable footer row.
+fn placeholder_line(kit: &Kit) -> El {
+    text("")
+        .key("outcome")
+        .font(kit.ty.small)
+        .color(kit.c.text_faint)
 }
 
 /// The window's primary action button for the pipeline, shared by the header

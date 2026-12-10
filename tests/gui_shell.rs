@@ -9,10 +9,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use hex_vrc::application::{
-    CaptureEvent, IntentOutcome, PipelineState, ProbeKind, ProbeReport, ProbeState,
+    CaptureEvent, IntentOutcome, ModelState, PipelineState, ProbeKind, ProbeReport, ProbeState,
     TranscriptEntry, UiIntent, UiSession,
 };
 use hex_vrc::capture_runtime::fake_client;
@@ -129,9 +131,9 @@ fn snapshot_dir() -> PathBuf {
 }
 
 #[test]
-fn control_and_diagnostics_render_light_and_dark_pngs() {
+fn every_window_renders_light_and_dark_pngs() {
     let dir = snapshot_dir();
-    for scene_name in ["control", "diagnostics"] {
+    for scene_name in ["control", "catalog", "diagnostics"] {
         let mut renders = Vec::new();
         for dark in [false, true] {
             let Some((width, height, pixels)) = render(scene(scene_name), dark) else {
@@ -241,6 +243,10 @@ fn every_control_has_an_accessible_name() {
     assert_eq!(control_tab["role"].as_str(), Some("tab"));
     assert_eq!(control_tab["name"].as_str(), Some("Control"));
     assert!(has_state(control_tab, "selected"));
+    let catalog_tab = node_by_key(&all, "tab-catalog");
+    assert_eq!(catalog_tab["role"].as_str(), Some("tab"));
+    assert_eq!(catalog_tab["name"].as_str(), Some("Model catalog"));
+    assert!(has_state(catalog_tab, "unselected"));
     let diagnostics_tab = node_by_key(&all, "tab-diagnostics");
     assert!(has_state(diagnostics_tab, "unselected"));
 
@@ -287,6 +293,22 @@ fn every_control_has_an_accessible_name() {
     assert_eq!(run_probe["name"].as_str(), Some("Run probe"));
     let probe_state = node_by_key(&all, "probe-state");
     assert_eq!(probe_state["name"].as_str(), Some("Probe: Completed"));
+
+    // The Model catalog names its tab, actions, and honest states.
+    let rt = runtime(scene("catalog"));
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    let catalog_tab = node_by_key(&all, "tab-catalog");
+    assert!(has_state(catalog_tab, "selected"));
+    for key in ["whisper-large-v3-turbo-prepare", "silero-vad-v6.2-prepare"] {
+        let node = node_by_key(&all, key);
+        assert_eq!(node["role"].as_str(), Some("button"), "{key}");
+        assert_eq!(node["name"].as_str(), Some("Download and verify"), "{key}");
+    }
+    let whisper_state = node_by_key(&all, "whisper-large-v3-turbo-state");
+    assert_eq!(whisper_state["name"].as_str(), Some("State: Not installed"));
+    let silero_state = node_by_key(&all, "silero-vad-v6.2-state");
+    assert_eq!(silero_state["name"].as_str(), Some("State: Verified"));
 }
 
 #[test]
@@ -308,6 +330,11 @@ fn the_window_speaks_all_five_gui_locales() {
             node_by_key(&all, "tab-control")["name"].as_str(),
             Some(strings.tab_control),
             "{language:?} control tab"
+        );
+        assert_eq!(
+            node_by_key(&all, "tab-catalog")["name"].as_str(),
+            Some(strings.tab_catalog),
+            "{language:?} catalog tab"
         );
         assert_eq!(
             node_by_key(&all, "tab-diagnostics")["name"].as_str(),
@@ -561,6 +588,273 @@ fn the_probe_runs_through_the_injected_executor() {
         node_by_key(&all, "probe-state")["name"].as_str(),
         Some("Probe: Completed")
     );
+}
+
+// ---- Model catalog ---------------------------------------------------------
+
+/// The state of one catalog model in the current snapshot.
+fn model_state(rt: &Runtime<GuiState>, id: &str) -> ModelState {
+    rt.state
+        .snapshot()
+        .models
+        .iter()
+        .find(|model| model.id == id)
+        .unwrap_or_else(|| panic!("no catalog model {id}"))
+        .state
+        .clone()
+}
+
+/// Pump frames until `condition` holds on the state; false once the
+/// wall-clock deadline passes. The deadline is time-based, not frame-count
+/// based, so a slow worker thread cannot make the test flaky, and the short
+/// sleep between frames gives that worker room to make progress.
+fn pump_until(rt: &mut Runtime<GuiState>, condition: impl Fn(&GuiState) -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.frame(FRAME);
+        if condition(&rt.state) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A gate that holds the preparation worker inside the executor until the
+/// test releases it, so the Preparing state is deterministic.
+struct PrepareGate {
+    released: AtomicBool,
+}
+
+impl PrepareGate {
+    fn new() -> Self {
+        Self {
+            released: AtomicBool::new(false),
+        }
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+
+    fn wait(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.released.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the gate was never released");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn the_catalog_prepares_a_model_through_the_injected_executor() {
+    let requested = Arc::new(Mutex::new(Vec::new()));
+    let executor: ui::PrepareExecutor = {
+        let requested = Arc::clone(&requested);
+        Arc::new(move |id: &str, _cancelled| {
+            requested.lock().unwrap().push(id.to_owned());
+            Ok(())
+        })
+    };
+    let mut state = scene("catalog").with_prepare_executor(executor);
+    state.set_waker(Arc::new(|| {}));
+    let mut rt = runtime(state);
+
+    // The fixture's honest starting states: absent and verified.
+    assert_eq!(
+        model_state(&rt, "whisper-large-v3-turbo"),
+        ModelState::NotInstalled
+    );
+    assert_eq!(model_state(&rt, "silero-vad-v6.2"), ModelState::Verified);
+
+    click(&mut rt, "whisper-large-v3-turbo-prepare");
+    assert!(
+        pump_until(&mut rt, |state| {
+            state.snapshot().models[0].state == ModelState::Verified
+        }),
+        "the preparation completed through the executor"
+    );
+    assert_eq!(
+        requested.lock().unwrap().as_slice(),
+        ["whisper-large-v3-turbo".to_owned()],
+        "exactly one job ran, for the requested model"
+    );
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    assert_eq!(
+        node_by_key(&all, "whisper-large-v3-turbo-state")["name"].as_str(),
+        Some("State: Verified")
+    );
+}
+
+#[test]
+fn a_failed_preparation_is_shown_in_the_catalog() {
+    let executor: ui::PrepareExecutor =
+        Arc::new(|_id, _cancelled| Err("model download failed with HTTP status 404".to_owned()));
+    let mut state = scene("catalog").with_prepare_executor(executor);
+    state.set_waker(Arc::new(|| {}));
+    let mut rt = runtime(state);
+
+    click(&mut rt, "whisper-large-v3-turbo-prepare");
+    assert!(
+        pump_until(&mut rt, |state| matches!(
+            state.snapshot().models[0].state,
+            ModelState::Failed(_)
+        )),
+        "the failure was published"
+    );
+    let snapshot = rt.state.snapshot();
+    let ModelState::Failed(reason) = &snapshot.models[0].state else {
+        unreachable!()
+    };
+    assert!(reason.contains("404"));
+    // The failure is drawn: the badge tone and the sanitized reason.
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    assert_eq!(
+        node_by_key(&all, "whisper-large-v3-turbo-state")["name"].as_str(),
+        Some("State: Failed")
+    );
+    assert!(rt.find("whisper-large-v3-turbo-failure").is_some());
+}
+
+#[test]
+fn overlapping_preparation_requests_are_rejected_by_the_boundary() {
+    let gate = Arc::new(PrepareGate::new());
+    let executor: ui::PrepareExecutor = {
+        let gate = Arc::clone(&gate);
+        Arc::new(move |_id, _cancelled| {
+            gate.wait();
+            Ok(())
+        })
+    };
+    let mut state = scene("catalog").with_prepare_executor(executor);
+    state.set_waker(Arc::new(|| {}));
+    let mut rt = runtime(state);
+
+    click(&mut rt, "whisper-large-v3-turbo-prepare");
+    rt.frame(FRAME); // the boundary applies the intent and spawns the worker
+    assert_eq!(
+        model_state(&rt, "whisper-large-v3-turbo"),
+        ModelState::Preparing,
+        "the gated worker keeps the job in flight"
+    );
+
+    // A request for the other model while the one job runs is rejected.
+    click(&mut rt, "silero-vad-v6.2-prepare");
+    rt.frame(FRAME);
+    let outcome = rt.state.snapshot().last_outcome.clone().unwrap();
+    let IntentOutcome::Rejected { reason, .. } = &outcome else {
+        panic!("expected a rejection, got {outcome:?}");
+    };
+    assert!(reason.contains("already running"), "{reason}");
+    assert_eq!(
+        model_state(&rt, "silero-vad-v6.2"),
+        ModelState::Verified,
+        "the rejection changed nothing"
+    );
+
+    gate.release();
+    assert!(
+        pump_until(&mut rt, |state| {
+            state.snapshot().models[0].state == ModelState::Verified
+        }),
+        "the gated preparation completed after release"
+    );
+}
+
+#[test]
+fn a_preparation_result_wakes_the_window() {
+    let executor: ui::PrepareExecutor = Arc::new(|_id, _cancelled| Ok(()));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let mut state = scene("catalog").with_prepare_executor(executor);
+    state.set_waker({
+        let wakes = Arc::clone(&wakes);
+        Arc::new(move || {
+            wakes.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    let mut rt = runtime(state);
+
+    click(&mut rt, "whisper-large-v3-turbo-prepare");
+    // The result becomes visible before the worker increments the wake
+    // counter, so require both observations in the same eventual predicate,
+    // bounded by a wall-clock deadline rather than a frame count.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut verified_and_awake = false;
+    while Instant::now() < deadline {
+        rt.frame(FRAME);
+        if model_state(&rt, "whisper-large-v3-turbo") == ModelState::Verified
+            && wakes.load(Ordering::SeqCst) >= 1
+        {
+            verified_and_awake = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        verified_and_awake,
+        "the worker's result reached the window and invoked the waker"
+    );
+}
+
+#[test]
+fn dropping_the_window_cancels_an_in_flight_preparation() {
+    // A cooperative worker: it waits for the cancellation flag the state's
+    // Drop sets, then finishes on its own. No download, no network.
+    let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+    let executor: ui::PrepareExecutor = Arc::new(move |_id, cancelled| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cancelled.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "dropping the state never signalled cancellation"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = observed_tx.send(());
+        Err("model download was cancelled".to_owned())
+    });
+    let mut state = scene("catalog").with_prepare_executor(executor);
+    state.set_waker(Arc::new(|| {}));
+    let mut rt = runtime(state);
+
+    click(&mut rt, "whisper-large-v3-turbo-prepare");
+    rt.frame(FRAME); // the boundary applies the intent and spawns the worker
+    assert_eq!(
+        model_state(&rt, "whisper-large-v3-turbo"),
+        ModelState::Preparing,
+        "the job is in flight before the window goes away"
+    );
+
+    // Dropping the window signals cancellation; the worker observes the flag
+    // and finishes within the bounded wait.
+    drop(rt);
+    assert!(
+        observed_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "the worker observed cancellation and finished"
+    );
+}
+
+#[test]
+fn a_preparation_without_an_executor_fails_cleanly() {
+    let mut rt = runtime(GuiState::bare());
+    rt.update(|state, _| {
+        state.emit(UiIntent::PrepareModel {
+            id: "whisper-large-v3-turbo".to_owned(),
+        });
+    });
+    rt.frame(FRAME);
+    let models = &rt.state.snapshot().models;
+    assert_eq!(models[0].id, "whisper-large-v3-turbo");
+    let ModelState::Failed(reason) = &models[0].state else {
+        panic!("expected a failure, got {:?}", models[0].state);
+    };
+    assert!(reason.contains("not wired"), "{reason}");
+    // The other model was never touched.
+    assert_eq!(models[1].state, ModelState::Unknown);
 }
 
 /// A quiet fake run for the wake regression: it publishes nothing on its

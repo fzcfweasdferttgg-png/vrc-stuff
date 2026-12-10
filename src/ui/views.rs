@@ -1,5 +1,5 @@
-//! The window shell: title, the Control/Diagnostics tab switch, and the
-//! active view, with select overlays mounted above the page.
+//! The window shell: title, the Control/Model catalog/Diagnostics tab
+//! switch, and the active view, with select overlays mounted above the page.
 
 use rune::tok::space;
 use rune::{Cx, El, col, el, row, text};
@@ -7,7 +7,7 @@ use rune_kit::Kit;
 
 use super::i18n::{self, Strings};
 use super::state::{GuiState, Tab};
-use super::{control, diagnostics};
+use super::{catalog, control, diagnostics};
 
 /// The Rune view entry point: reads only the published snapshot and local
 /// visual state, and emits intents through handlers.
@@ -23,6 +23,7 @@ pub fn view(state: &GuiState, cx: &mut Cx<GuiState>) -> El {
             &mut layer,
             state.open_menu(),
         ),
+        Tab::ModelCatalog => catalog::view(state.snapshot(), strings, kit),
         Tab::Diagnostics => diagnostics::view(state.snapshot(), strings, kit, &mut layer),
     };
     let base = col()
@@ -37,7 +38,7 @@ pub fn view(state: &GuiState, cx: &mut Cx<GuiState>) -> El {
     rune_kit::root(base, layer)
 }
 
-/// Title on the left, the two view tabs on the right.
+/// Title on the left, the view tabs on the right.
 fn header(state: &GuiState, strings: &Strings, kit: &Kit) -> El {
     row()
         .key("header")
@@ -61,6 +62,15 @@ fn header(state: &GuiState, strings: &Strings, kit: &Kit) -> El {
                     state.tab() == Tab::Control,
                     |state: &mut GuiState| {
                         state.set_tab(Tab::Control);
+                    },
+                ))
+                .child(tab(
+                    kit,
+                    "tab-catalog",
+                    strings.tab_catalog,
+                    state.tab() == Tab::ModelCatalog,
+                    |state: &mut GuiState| {
+                        state.set_tab(Tab::ModelCatalog);
                     },
                 ))
                 .child(tab(

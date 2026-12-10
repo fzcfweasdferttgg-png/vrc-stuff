@@ -1,6 +1,6 @@
-//! The Rune GUI shell for Hex VRC's two verification windows: Control and
-//! Diagnostics (`docs/gui.md`). Model catalog and Settings follow after these
-//! prove the snapshot/intent boundary and the headless checks.
+//! The Rune GUI shell for Hex VRC: the Control and Diagnostics verification
+//! windows plus the Model catalog (`docs/gui.md`). Settings follows once the
+//! snapshot/intent boundary and the headless checks have proven themselves.
 //!
 //! The boundary is structural: view modules render an immutable
 //! [`UiSnapshot`](crate::application::UiSnapshot) and emit typed
@@ -9,6 +9,7 @@
 //! session. The GUI owns no capture, model, provider, settings persistence,
 //! or overlay lifecycle.
 
+mod catalog;
 mod control;
 mod controls;
 mod diagnostics;
@@ -21,7 +22,7 @@ use rune::{AppSpec, Tx, Waker};
 use crate::application::UiIntent;
 use crate::locale::UiLanguage;
 
-pub use state::{GuiState, Menu, ProbeExecutor, Tab};
+pub use state::{GuiState, Menu, PrepareExecutor, ProbeExecutor, Tab};
 pub use views::view;
 
 /// App `poll`: pump queued intents through the application boundary and
@@ -44,6 +45,7 @@ pub type Scene = (&'static str, fn(&mut GuiState));
 /// `Running` without a worker, model, or VRChat.
 pub const SCENES: &[Scene] = &[
     ("control", |_| {}),
+    ("catalog", |state| state.set_tab(Tab::ModelCatalog)),
     ("diagnostics", |state| state.set_tab(Tab::Diagnostics)),
     ("empty", |state| *state = GuiState::bare()),
     ("running", |state| {

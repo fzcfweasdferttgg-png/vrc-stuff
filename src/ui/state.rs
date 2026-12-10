@@ -10,12 +10,13 @@
 //! the application boundary.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use rune::Waker;
 
 use crate::application::{
-    CaptureEvent, ProbeKind, ProbeReport, ProbeState, UiIntent, UiSession, UiSnapshot,
+    CaptureEvent, ModelState, ProbeKind, ProbeReport, ProbeState, UiIntent, UiSession, UiSnapshot,
 };
 use crate::capture_runtime::CaptureClient;
 
@@ -23,12 +24,21 @@ use crate::capture_runtime::CaptureClient;
 /// real binary supervises `hex-vrc-probe`, tests use an instant fake.
 pub type ProbeExecutor = Arc<dyn Fn(ProbeKind) -> Result<ProbeReport, String> + Send + Sync>;
 
-/// The window's two verification views. Model catalog and Settings follow
-/// after these prove the snapshot/intent boundary (`docs/gui.md`).
+/// Runs one model preparation off the UI thread: the catalog id and the
+/// shared cancellation flag in, a sanitized result out. Injected by the
+/// composition root: the real binary downloads from Hugging Face with exact
+/// size + SHA-256 verification, tests use an instant fake. No network is
+/// touched unless this executor does it.
+pub type PrepareExecutor = Arc<dyn Fn(&str, &AtomicBool) -> Result<(), String> + Send + Sync>;
+
+/// The Rune app's windows. The Model catalog joins the two verification
+/// views; Settings follows once the snapshot/intent boundary has proven
+/// itself (`docs/gui.md`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Tab {
     #[default]
     Control,
+    ModelCatalog,
     Diagnostics,
 }
 
@@ -51,6 +61,15 @@ pub struct GuiState {
     open_menu: Option<Menu>,
     probe_executor: Option<ProbeExecutor>,
     probe_rx: Option<Receiver<Result<ProbeReport, String>>>,
+    prepare_executor: Option<PrepareExecutor>,
+    /// The in-flight preparation's catalog id and result channel; the id
+    /// travels with the receiver so a result can only ever complete the job
+    /// that produced it.
+    prepare_rx: Option<(String, Receiver<Result<(), String>>)>,
+    /// Shared with the preparation worker: set on drop so an in-flight
+    /// download winds down promptly instead of running to completion after
+    /// the window is gone.
+    prepare_cancel: Arc<AtomicBool>,
     capture: Option<CaptureClient>,
     waker: Option<Waker>,
 }
@@ -67,6 +86,9 @@ impl GuiState {
             open_menu: None,
             probe_executor: None,
             probe_rx: None,
+            prepare_executor: None,
+            prepare_rx: None,
+            prepare_cancel: Arc::new(AtomicBool::new(false)),
             capture: None,
             waker: None,
         }
@@ -148,6 +170,23 @@ impl GuiState {
             crate::application::LogLevel::Debug,
             "snapshot publication is bounded",
         );
+        // A deterministic catalog: one model absent, one verified, driven
+        // through the real intent + preparation-result path so the fixture
+        // can never claim a state the boundary would not publish.
+        session.publish_model_inventory(&[
+            (
+                "whisper-large-v3-turbo".to_owned(),
+                crate::application::ModelState::NotInstalled,
+            ),
+            (
+                "silero-vad-v6.2".to_owned(),
+                crate::application::ModelState::Unverified,
+            ),
+        ]);
+        session.apply(UiIntent::PrepareModel {
+            id: "silero-vad-v6.2".to_owned(),
+        });
+        session.finish_model_preparation("silero-vad-v6.2", Ok(()));
         Self::new(session)
     }
 
@@ -165,6 +204,12 @@ impl GuiState {
     /// Inject the probe executor the composition root owns.
     pub fn with_probe_executor(mut self, executor: ProbeExecutor) -> Self {
         self.probe_executor = Some(executor);
+        self
+    }
+
+    /// Inject the model preparation executor the composition root owns.
+    pub fn with_prepare_executor(mut self, executor: PrepareExecutor) -> Self {
+        self.prepare_executor = Some(executor);
         self
     }
 
@@ -241,10 +286,10 @@ impl GuiState {
     }
 
     /// Drain the outbox through the application boundary, collect finished
-    /// capture outcomes and probe results, reconcile the capture worker with
-    /// the published state, and start a validated probe on its worker.
-    /// Returns true when a new snapshot was published. Called from the app
-    /// `poll` only.
+    /// capture outcomes, probe results, and model preparation results,
+    /// reconcile the capture worker with the published state, and start a
+    /// validated probe or preparation on its worker. Returns true when a new
+    /// snapshot was published. Called from the app `poll` only.
     pub(crate) fn pump(&mut self) -> bool {
         let mut changed = false;
         for intent in std::mem::take(&mut self.outbox) {
@@ -316,9 +361,85 @@ impl GuiState {
             }
             changed = true;
         }
+        if let Some((id, rx)) = self.prepare_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.session.finish_model_preparation(&id, result);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.prepare_rx = Some((id, rx));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.session.finish_model_preparation(
+                        &id,
+                        Err("the preparation worker exited without a result".to_owned()),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if self.prepare_rx.is_none()
+            && let Some(id) = self
+                .session
+                .snapshot()
+                .models
+                .iter()
+                .find(|model| model.state == ModelState::Preparing)
+                .map(|model| model.id.clone())
+        {
+            match &self.prepare_executor {
+                Some(executor) => {
+                    let executor = Arc::clone(executor);
+                    let (tx, rx) = mpsc::channel();
+                    let waker = self.waker.clone();
+                    // A fresh job never inherits a stale cancellation.
+                    self.prepare_cancel.store(false, Ordering::SeqCst);
+                    let cancel = Arc::clone(&self.prepare_cancel);
+                    let worker_id = id.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("hex-vrc-gui-prepare".to_owned())
+                        .spawn(move || {
+                            let result = executor(&worker_id, &cancel);
+                            let _ = tx.send(result);
+                            if let Some(waker) = waker {
+                                waker();
+                            }
+                        });
+                    match spawned {
+                        Ok(_) => self.prepare_rx = Some((id, rx)),
+                        Err(error) => self.session.finish_model_preparation(
+                            &id,
+                            Err(format!("the preparation worker could not start: {error}")),
+                        ),
+                    }
+                }
+                None => {
+                    // No executor is wired (a pure view fixture): settle the
+                    // validated request instead of leaving it preparing.
+                    self.session.finish_model_preparation(
+                        &id,
+                        Err("model preparation is not wired in this build".to_owned()),
+                    );
+                }
+            }
+            changed = true;
+        }
         if changed {
             self.snapshot = self.session.snapshot();
         }
         changed
+    }
+}
+
+impl Drop for GuiState {
+    /// Signal cancellation to any in-flight model preparation. The detached
+    /// worker may briefly outlive the window: it observes the flag between
+    /// streamed chunks and exits on its own shortly after, the staging file
+    /// is crash-safe by design, and process exit reaps the thread. Joining
+    /// here could block the UI on a stalled read, so teardown stays
+    /// signal-only.
+    fn drop(&mut self) {
+        self.prepare_cancel.store(true, Ordering::SeqCst);
     }
 }

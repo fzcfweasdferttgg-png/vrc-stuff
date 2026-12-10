@@ -9,7 +9,7 @@ use rune::{El, ScrollSpec, col, row, text};
 use rune_kit::Kit;
 
 use super::controls::{
-    self, BadgeTone, badge, error_line, language_select, note, section, setting_row,
+    self, BadgeTone, badge, error_line, language_select, note, outcome_line, section, setting_row,
     start_stop_button, toggle_row,
 };
 use super::i18n::Strings;
@@ -297,24 +297,4 @@ fn errors_card(snapshot: &UiSnapshot, strings: &Strings, kit: &Kit) -> El {
         ],
         false,
     )
-}
-
-/// The typed result of the last intent, when it carries a reason (a rejection
-/// or a rollback). Successful intents need no chrome.
-fn outcome_line(snapshot: &UiSnapshot, kit: &Kit) -> El {
-    match &snapshot.last_outcome {
-        Some(outcome) => match outcome.reason() {
-            Some(reason) => error_line(kit, "outcome", reason),
-            None => el_line(kit),
-        },
-        None => el_line(kit),
-    }
-}
-
-/// An empty placeholder so the layout keeps a stable footer row.
-fn el_line(kit: &Kit) -> El {
-    text("")
-        .key("outcome")
-        .font(kit.ty.small)
-        .color(kit.c.text_faint)
 }
