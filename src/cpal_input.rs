@@ -250,7 +250,7 @@ impl MicFatalKind {
             | Self::UnsupportedConfig
             | Self::UnsupportedOperation
             | Self::BackendError
-            | Self::Other => "microphone capture failed",
+            | Self::Other => "the audio host reported an unrecoverable stream error",
         }
     }
 }
@@ -785,6 +785,11 @@ mod tests {
         record(cpal::ErrorKind::DeviceNotAvailable);
         assert_eq!(load_fatal(&fatal), Some(MicFatalKind::StreamInvalidated));
         assert!(load_fatal(&fatal).unwrap().message().contains("microphone"));
+        assert_ne!(
+            MicFatalKind::Other.message(),
+            "microphone capture failed",
+            "the generic detail must not duplicate the outer failure prefix"
+        );
     }
 
     #[test]
