@@ -22,13 +22,15 @@ use std::sync::atomic::AtomicBool;
 
 use hex_vrc::application::{self, ModelState, ProbeKind, ProbeReport, UiSession};
 use hex_vrc::asr_runtime::{AsrRuntimeConfig, AsrRuntimes, CatalogArtifacts, GgufEngineLoader};
-use hex_vrc::capture_runtime::{CaptureRuntime, native_capture_factory};
+use hex_vrc::capture_runtime::{CaptureRuntime, native_capture_factory_with_history};
 use hex_vrc::logging::Logging;
 use hex_vrc::model_catalog::{self, ModelDefinition};
 use hex_vrc::model_download::ModelProvider;
 use hex_vrc::paths::AppPaths;
 use hex_vrc::probe_client::{self, ProbeMode, ProbeRequest};
+use hex_vrc::self_output::{ManualTextProcessor, ProductionSelfOutput};
 use hex_vrc::settings::SettingsStore;
+use hex_vrc::translation_history::TranslationHistory;
 use hex_vrc::ui::{self, GuiState, PrepareExecutor, ProbeExecutor};
 
 fn main() -> ExitCode {
@@ -100,19 +102,34 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // The capture runtime owns the capture worker (self microphone and/or
-    // peer helper); the window only sees the client. Dropping the runtime
-    // after `app.run()` joins the worker, so no capture outlives the window.
-    let (capture, capture_client) =
-        match CaptureRuntime::new(native_capture_factory(paths.clone(), runtimes)) {
-            Ok(pair) => pair,
-            Err(error) => {
-                eprintln!("hex-vrc-gui: the capture runtime could not start: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-
     let language = session.settings().ui.language;
+    // One bounded in-memory translation history is shared by the capture
+    // factory and the manual self-text handler on the same capture worker.
+    let history = TranslationHistory::new();
+    let output = match ProductionSelfOutput::vrchat(&paths, language.code()) {
+        Ok(output) => Box::new(output),
+        Err(error) => {
+            eprintln!("hex-vrc-gui: the OSC output could not start: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let manual = ManualTextProcessor::portable(paths.clone(), history.clone());
+    // The capture runtime owns the single worker (self microphone, peer
+    // helper, manual text, and the shared OSC/overlay output owner); the
+    // window only sees the client. Dropping the runtime after `app.run()`
+    // joins the worker and shuts down the overlay, so nothing outlives it.
+    let (capture, capture_client) = match CaptureRuntime::with_output(
+        native_capture_factory_with_history(paths.clone(), runtimes, history),
+        manual,
+        output,
+    ) {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("hex-vrc-gui: the capture runtime could not start: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let mut state = GuiState::new(session)
         .with_probe_executor(probe_executor(paths.clone()))
         .with_prepare_executor(prepare_executor(paths.clone()))

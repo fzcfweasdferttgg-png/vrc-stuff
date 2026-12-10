@@ -13,13 +13,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use rune::{Waker, WindowHandle};
+use rune::{TextEdit, Waker, WindowHandle};
 
 use crate::application::{
-    CaptureEvent, ModelState, ProbeKind, ProbeReport, ProbeState, UiIntent, UiSession, UiSnapshot,
+    CaptureEvent, MAX_MANUAL_TEXT_CHARS, ModelState, ProbeKind, ProbeReport, ProbeState, UiIntent,
+    UiSession, UiSnapshot,
 };
 use crate::capture_runtime::CaptureClient;
 use crate::logging::LogMode;
+use crate::self_output::ManualTextRequest;
 
 /// Runs one probe off the UI thread. Injected by the composition root: the
 /// real binary supervises `hex-vrc-probe`, tests use an instant fake.
@@ -178,12 +180,18 @@ pub struct GuiState {
     log_mode_applier: Option<LogModeApplier>,
     capture: Option<CaptureClient>,
     waker: Option<Waker>,
+    /// GUI-local manual self-text draft. Never persisted, never logged, and
+    /// never part of `UiSnapshot`; cleared only when the boundary accepts
+    /// `SubmitManualText`, never on rejection.
+    manual_draft: TextEdit,
 }
 
 impl GuiState {
     /// Wrap an application session built by the composition root.
     pub fn new(session: UiSession) -> Self {
         let snapshot = session.snapshot();
+        let mut manual_draft = TextEdit::new("");
+        manual_draft.set_max_len(Some(MAX_MANUAL_TEXT_CHARS));
         Self {
             session,
             snapshot,
@@ -198,6 +206,7 @@ impl GuiState {
             log_mode_applier: None,
             capture: None,
             waker: None,
+            manual_draft,
         }
     }
 
@@ -352,6 +361,40 @@ impl GuiState {
         &self.snapshot
     }
 
+    /// The GUI-local manual self-text editor buffer.
+    pub fn manual_draft(&self) -> &TextEdit {
+        &self.manual_draft
+    }
+
+    /// Mutable access for Rune's `TextArea::on_edit` binding only.
+    pub fn manual_draft_mut(&mut self) -> &mut TextEdit {
+        &mut self.manual_draft
+    }
+
+    /// Queue the current GUI-local draft as a typed `SubmitManualText` intent.
+    /// Validation (empty, over 2,000 scalars, missing self source language,
+    /// duplicate in-flight) belongs to `UiSession`; the draft is cleared only
+    /// after the boundary accepts the intent in `pump`.
+    pub fn submit_manual_draft(&mut self) {
+        let text = self.manual_draft.text.trim().to_owned();
+        self.emit(UiIntent::SubmitManualText { text });
+    }
+
+    /// Keep interactive typing/paste within the composer's 2,000-scalar
+    /// budget (Rune's `TextArea` does not forward `max_len` to its inner
+    /// editor). The application boundary still validates independently.
+    pub fn clamp_manual_draft(&mut self) {
+        if self.manual_draft.text.chars().count() > MAX_MANUAL_TEXT_CHARS {
+            let bounded: String = self
+                .manual_draft
+                .text
+                .chars()
+                .take(MAX_MANUAL_TEXT_CHARS)
+                .collect();
+            self.manual_draft.replace_text(bounded);
+        }
+    }
+
     pub fn open_menu(&self, window: WindowKey) -> Option<Menu> {
         self.open_menus[window.index()]
     }
@@ -441,7 +484,32 @@ impl GuiState {
                 UiIntent::SetLogMode(mode) => Some(*mode),
                 _ => None,
             };
+            let manual_text = match &intent {
+                UiIntent::SubmitManualText { text } => Some(text.clone()),
+                _ => None,
+            };
             let outcome = self.session.apply(intent);
+            if let Some(text) = manual_text
+                && outcome.is_applied()
+            {
+                // The boundary accepted the submission: clear the GUI-local
+                // draft and hand the validated text to the single capture
+                // worker with the snapshot's current self language/target.
+                self.manual_draft.replace_text("");
+                if let Some(client) = &mut self.capture {
+                    let snapshot = self.session.snapshot();
+                    if let Some(source_language) = snapshot.self_channel.source_language {
+                        client.submit_manual(ManualTextRequest {
+                            text,
+                            source_language,
+                            translation_target: snapshot
+                                .translation
+                                .enabled
+                                .then_some(snapshot.translation.self_target),
+                        });
+                    }
+                }
+            }
             if let (Some(mode), true) = (log_mode, outcome.is_applied())
                 && let Some(applier) = &self.log_mode_applier
                 && let Err(reason) = applier(mode)
@@ -466,7 +534,23 @@ impl GuiState {
                 ));
                 changed = true;
             }
+            if client.worker_gone() && self.session.snapshot().manual_text.is_pending() {
+                // The worker died before completing a manual submission.
+                self.session
+                    .apply_capture_event(CaptureEvent::ManualTextFailed(
+                        "the capture worker exited unexpectedly".to_owned(),
+                    ));
+                changed = true;
+            }
             client.sync(&self.session.snapshot());
+        } else if self.session.snapshot().manual_text.is_pending() {
+            // A pure view fixture with no capture runtime wired settles the
+            // validated submission instead of leaving it pending forever.
+            self.session
+                .apply_capture_event(CaptureEvent::ManualTextFailed(
+                    "manual text output is not wired in this build".to_owned(),
+                ));
+            changed = true;
         }
         if let Some(rx) = &self.probe_rx {
             match rx.try_recv() {

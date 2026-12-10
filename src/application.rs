@@ -29,6 +29,9 @@ pub const MAX_TRANSCRIPTS: usize = 50;
 pub const MAX_ERRORS: usize = 20;
 /// Newest diagnostic log lines kept for the Diagnostics view.
 pub const MAX_LOG_LINES: usize = 100;
+/// Maximum length of one manual self-text submission, counted in Unicode
+/// scalar values (`char`s), never bytes. Matches the composer input limit.
+pub const MAX_MANUAL_TEXT_CHARS: usize = 2_000;
 
 /// One selectable language in the adjustable registry.
 ///
@@ -268,6 +271,31 @@ pub enum CaptureEvent {
     /// One sanitized error that did not end the run (for example a VAD/ASR
     /// failure on one utterance; completed transcripts are still published).
     Error(String),
+    /// A validated manual self-text submission finished processing; its
+    /// transcript (with source and any translation or translation error) has
+    /// been published.
+    ManualTextCompleted,
+    /// A validated manual self-text submission could not be processed at all
+    /// (for example the capture worker exited). The reason is sanitized.
+    ManualTextFailed(String),
+}
+
+/// Pending state of the manual self-text composer. At most one submission is
+/// in flight; duplicates are rejected until a completion or failure outcome
+/// arrives.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ManualTextState {
+    #[default]
+    Idle,
+    /// Validated and handed to the composition root's capture worker.
+    Pending,
+}
+
+impl ManualTextState {
+    pub fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
 }
 
 /// One speech channel as the Control view renders it.
@@ -477,6 +505,9 @@ pub struct UiSnapshot {
     pub models: Vec<ModelEntry>,
     pub probe: ProbeState,
     pub logs: Vec<LogEntry>,
+    /// Honest in-flight state of the manual self-text composer. The draft
+    /// text itself is GUI-local and never enters the snapshot.
+    pub manual_text: ManualTextState,
     /// Settings-load warning (repaired fields, read-only fallback), if any.
     pub settings_warning: Option<String>,
     /// Typed result of the most recently applied intent.
@@ -524,6 +555,13 @@ pub enum UiIntent {
         kind: ProbeKind,
     },
     ClearTranscripts,
+    /// Submit manual self text. Bypasses microphone/VAD/ASR and works while
+    /// capture is stopped or the self channel toggle is off, but always uses
+    /// the manually selected self source language and the shared self
+    /// translation/output policy. Peer manual input does not exist.
+    SubmitManualText {
+        text: String,
+    },
 }
 
 /// The application command processor: the single owner of intent validation,
@@ -539,6 +577,7 @@ pub struct UiSession {
     models: Vec<ModelEntry>,
     probe: ProbeState,
     logs: VecDeque<LogEntry>,
+    manual_text: ManualTextState,
     revision: u64,
     last_outcome: Option<IntentOutcome>,
 }
@@ -560,6 +599,7 @@ impl UiSession {
             models: initial_model_entries(),
             probe: ProbeState::Idle,
             logs: VecDeque::new(),
+            manual_text: ManualTextState::Idle,
             revision: 0,
             last_outcome: None,
         }
@@ -591,6 +631,7 @@ impl UiSession {
             models: self.models.clone(),
             probe: self.probe.clone(),
             logs: self.logs.iter().cloned().collect(),
+            manual_text: self.manual_text,
             settings_warning: self.store.warning().map(str::to_owned),
             last_outcome: self.last_outcome.clone(),
         }
@@ -642,6 +683,7 @@ impl UiSession {
                     intent: intent.clone(),
                 }
             }
+            UiIntent::SubmitManualText { text } => self.submit_manual_text(text, &intent),
         };
         if outcome.is_applied() {
             self.revision += 1;
@@ -838,6 +880,43 @@ impl UiSession {
         }
     }
 
+    /// Validate one manual self-text submission. It never requires an ASR
+    /// model, microphone, or the self capture toggle, and is allowed in every
+    /// pipeline state (active capture accepts manual commands too), but it
+    /// always requires the manually selected self source language and allows
+    /// at most one submission in flight.
+    fn submit_manual_text(&mut self, text: &str, intent: &UiIntent) -> IntentOutcome {
+        if self.manual_text.is_pending() {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "a manual text submission is already in flight".to_owned(),
+            };
+        }
+        if self.settings.transcription.self_channel.language.is_none() {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "select a self source language before sending manual text".to_owned(),
+            };
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "manual text cannot be empty".to_owned(),
+            };
+        }
+        if trimmed.chars().count() > MAX_MANUAL_TEXT_CHARS {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: format!("manual text must be at most {MAX_MANUAL_TEXT_CHARS} characters"),
+            };
+        }
+        self.manual_text = ManualTextState::Pending;
+        IntentOutcome::Applied {
+            intent: intent.clone(),
+        }
+    }
+
     fn run_probe(&mut self, kind: ProbeKind, intent: &UiIntent) -> IntentOutcome {
         if matches!(self.probe, ProbeState::Running { .. }) {
             return IntentOutcome::Rejected {
@@ -1008,6 +1087,18 @@ impl UiSession {
             CaptureEvent::Transcript(entry) => self.publish_transcript(entry),
             CaptureEvent::Log(level, message) => self.publish_log(level, message),
             CaptureEvent::Error(message) => self.publish_error(message),
+            CaptureEvent::ManualTextCompleted => {
+                if self.manual_text.is_pending() {
+                    self.manual_text = ManualTextState::Idle;
+                    self.revision += 1;
+                }
+            }
+            CaptureEvent::ManualTextFailed(reason) => {
+                if self.manual_text.is_pending() {
+                    self.manual_text = ManualTextState::Idle;
+                    self.publish_error(reason);
+                }
+            }
         }
     }
 
@@ -1738,6 +1829,106 @@ mod tests {
             parse_command(&["ui-language", "ru-RU"]).unwrap(),
             UiIntent::SetUiLanguage(UiLanguage::Russian)
         );
+    }
+
+    #[test]
+    fn manual_text_validates_boundaries_and_settles_deterministically() {
+        let (_directory, mut session) = session("manual-text");
+        // Self capture is disabled by default here: manual text must not
+        // require the self capture toggle or an ASR model.
+        session.apply(UiIntent::SetSelfEnabled(false));
+
+        // Missing self source language is rejected even with valid text.
+        let outcome = session.apply(UiIntent::SubmitManualText {
+            text: "hello".to_owned(),
+        });
+        let IntentOutcome::Rejected { reason, .. } = outcome else {
+            panic!("expected missing-language rejection");
+        };
+        assert!(reason.contains("self source language"), "{reason}");
+
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+
+        // Blank or whitespace-only text is rejected.
+        for blank in ["", "   \n\t  "] {
+            let outcome = session.apply(UiIntent::SubmitManualText {
+                text: blank.to_owned(),
+            });
+            assert!(matches!(outcome, IntentOutcome::Rejected { .. }));
+        }
+
+        // The cap counts Unicode scalar values, not UTF-8 bytes: 2,000 CJK
+        // characters (6,000 bytes) are accepted, 2,001 are rejected.
+        let exact: String = "漢".repeat(MAX_MANUAL_TEXT_CHARS);
+        let over: String = "漢".repeat(MAX_MANUAL_TEXT_CHARS + 1);
+        assert!(matches!(
+            session.apply(UiIntent::SubmitManualText { text: over }),
+            IntentOutcome::Rejected { .. }
+        ));
+        assert_eq!(session.snapshot().manual_text, ManualTextState::Idle);
+        assert!(matches!(
+            session.apply(UiIntent::SubmitManualText {
+                text: format!("  {exact}\n")
+            }),
+            IntentOutcome::Applied { .. }
+        ));
+        assert_eq!(session.snapshot().manual_text, ManualTextState::Pending);
+
+        // A duplicate submission while one is pending is rejected.
+        let duplicate = session.apply(UiIntent::SubmitManualText {
+            text: "second".to_owned(),
+        });
+        let IntentOutcome::Rejected { reason, .. } = duplicate else {
+            panic!("expected duplicate rejection");
+        };
+        assert!(reason.contains("already in flight"), "{reason}");
+        assert_eq!(session.snapshot().manual_text, ManualTextState::Pending);
+
+        // Completion settles the pending state; a late duplicate outcome is
+        // ignored and cannot clobber a newer submission.
+        session.apply_capture_event(CaptureEvent::ManualTextCompleted);
+        assert_eq!(session.snapshot().manual_text, ManualTextState::Idle);
+        assert!(matches!(
+            session.apply(UiIntent::SubmitManualText {
+                text: "next".to_owned()
+            }),
+            IntentOutcome::Applied { .. }
+        ));
+        session.apply_capture_event(CaptureEvent::ManualTextCompleted);
+        session.apply_capture_event(CaptureEvent::ManualTextCompleted);
+        assert_eq!(session.snapshot().manual_text, ManualTextState::Idle);
+
+        // Failure settles the pending state and publishes the sanitized reason.
+        session.apply(UiIntent::SubmitManualText {
+            text: "another".to_owned(),
+        });
+        session.apply_capture_event(CaptureEvent::ManualTextFailed(
+            "the capture worker exited unexpectedly".to_owned(),
+        ));
+        assert_eq!(session.snapshot().manual_text, ManualTextState::Idle);
+        assert!(
+            session
+                .snapshot()
+                .errors
+                .iter()
+                .any(|error| error.message.contains("worker exited"))
+        );
+
+        // Manual text is accepted while capture is active too.
+        session.apply(UiIntent::SetSelfEnabled(true));
+        session.apply(UiIntent::SetPeerEnabled(false));
+        session.apply(UiIntent::Start);
+        assert!(matches!(
+            session.apply(UiIntent::SubmitManualText {
+                text: "during capture".to_owned()
+            }),
+            IntentOutcome::Applied { .. }
+        ));
+        session.apply_capture_event(CaptureEvent::ManualTextCompleted);
+        assert_eq!(session.snapshot().manual_text, ManualTextState::Idle);
     }
 
     #[test]

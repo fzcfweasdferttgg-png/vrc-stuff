@@ -1196,7 +1196,7 @@ fn publish_chatbox(
     let sender = UdpOscSender::new(destination)
         .map_err(|error| format!("OSC socket could not be opened: {error}"))?;
     let mut paginator = ChatboxPaginator::new(sender, SystemClock);
-    let failures = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let failures = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed_failures = failures.clone();
     paginator.set_observer(move |event| {
         let failure = match event {
@@ -1222,7 +1222,10 @@ fn publish_chatbox(
             ChatboxEvent::FirstPageSent { .. } | ChatboxEvent::Completed { .. } => None,
         };
         if let Some(failure) = failure {
-            observed_failures.borrow_mut().push(failure);
+            observed_failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(failure);
         }
     });
     let mut published_any = false;
@@ -1246,7 +1249,9 @@ fn publish_chatbox(
         }
     }
     paginator.clear_typing_reasons();
-    let failures = failures.borrow();
+    let failures = failures
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if failures.is_empty() {
         Ok(())
     } else {

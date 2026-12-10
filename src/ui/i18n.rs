@@ -77,6 +77,10 @@ pub struct Strings {
     pub log_mode_debug: &'static str,
     pub language: &'static str,
     pub ui_language: &'static str,
+    pub manual_self_text: &'static str,
+    pub manual_placeholder: &'static str,
+    pub submit_manual: &'static str,
+    pub manual_pending: &'static str,
 }
 
 const ENGLISH: Strings = Strings {
@@ -145,6 +149,10 @@ const ENGLISH: Strings = Strings {
     log_mode_debug: "Debug",
     language: "Language",
     ui_language: "Interface language",
+    manual_self_text: "Manual self text",
+    manual_placeholder: "Type self text to translate and send to overlay and Chatbox…",
+    submit_manual: "Submit",
+    manual_pending: "Sending manual text…",
 };
 
 const KOREAN: Strings = Strings {
@@ -213,6 +221,10 @@ const KOREAN: Strings = Strings {
     log_mode_debug: "디버그",
     language: "언어",
     ui_language: "인터페이스 언어",
+    manual_self_text: "직접 입력 (내 텍스트)",
+    manual_placeholder: "번역 후 오버레이와 채팅창으로 볼 내 텍스트를 입력하세요…",
+    submit_manual: "전송",
+    manual_pending: "텍스트 전송 중…",
 };
 
 const JAPANESE: Strings = Strings {
@@ -281,6 +293,10 @@ const JAPANESE: Strings = Strings {
     log_mode_debug: "デバッグ",
     language: "言語",
     ui_language: "表示言語",
+    manual_self_text: "手入力（自分のテキスト）",
+    manual_placeholder: "翻訳してオーバーレイとチャットボックスへ送るテキストを入力…",
+    submit_manual: "送信",
+    manual_pending: "テキストを送信中…",
 };
 
 const SIMPLIFIED_CHINESE: Strings = Strings {
@@ -349,6 +365,10 @@ const SIMPLIFIED_CHINESE: Strings = Strings {
     log_mode_debug: "调试",
     language: "语言",
     ui_language: "界面语言",
+    manual_self_text: "手动输入（自己的文本）",
+    manual_placeholder: "输入要翻译并发送到悬浮层和聊天框的文本…",
+    submit_manual: "发送",
+    manual_pending: "正在发送文本…",
 };
 
 const RUSSIAN: Strings = Strings {
@@ -417,6 +437,10 @@ const RUSSIAN: Strings = Strings {
     log_mode_debug: "Отладка",
     language: "Язык",
     ui_language: "Язык интерфейса",
+    manual_self_text: "Ручной ввод (свой текст)",
+    manual_placeholder: "Введите текст для перевода и отправки в оверлей и чат…",
+    submit_manual: "Отправить",
+    manual_pending: "Отправка текста…",
 };
 
 /// The string table for one GUI locale.
@@ -526,6 +550,10 @@ mod tests {
                 ("log_mode_debug", strings.log_mode_debug),
                 ("language", strings.language),
                 ("ui_language", strings.ui_language),
+                ("manual_self_text", strings.manual_self_text),
+                ("manual_placeholder", strings.manual_placeholder),
+                ("submit_manual", strings.submit_manual),
+                ("manual_pending", strings.manual_pending),
             ] {
                 assert!(!value.trim().is_empty(), "{language:?} is missing {name}");
             }
@@ -572,6 +600,18 @@ mod tests {
             assert_ne!(
                 localized.ui_language, english.ui_language,
                 "{language:?} ui language"
+            );
+            assert_ne!(
+                localized.manual_self_text, english.manual_self_text,
+                "{language:?} manual self text"
+            );
+            assert_ne!(
+                localized.submit_manual, english.submit_manual,
+                "{language:?} submit manual"
+            );
+            assert_ne!(
+                localized.manual_pending, english.manual_pending,
+                "{language:?} manual pending"
             );
         }
     }

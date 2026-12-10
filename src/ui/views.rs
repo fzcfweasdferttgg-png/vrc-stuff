@@ -54,7 +54,7 @@ fn window_view(state: &GuiState, cx: &mut Cx<GuiState>, window: WindowKey) -> El
     let mut layer = Vec::new();
     let body = match window {
         WindowKey::Control => control::view(state, strings, kit, &mut layer),
-        WindowKey::Transcription => transcription::view(state.snapshot(), strings, kit),
+        WindowKey::Transcription => transcription::view(state, strings, kit),
         WindowKey::Settings => settings::view(state, strings, kit, &mut layer),
         WindowKey::ModelCatalog => catalog::view(state.snapshot(), strings, kit),
         WindowKey::Diagnostics => diagnostics::view(state.snapshot(), strings, kit),

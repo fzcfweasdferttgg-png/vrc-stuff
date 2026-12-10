@@ -1,23 +1,27 @@
-//! The Transcription child window: the bounded self/peer transcript and
-//! translation history with a Clear action.
+//! The Transcription child window: a manual self-text composer plus the
+//! bounded self/peer transcript and translation history with a Clear action.
 //!
-//! Manual self-text entry is a later increment and deliberately has no
-//! placeholder here. As everywhere in the GUI, this view only renders the
-//! immutable snapshot and emits typed intents.
+//! The composer draft is GUI-local visual state only. Pressing Submit (or
+//! Ctrl+Enter) emits a typed `SubmitManualText` intent; `UiSession` validates
+//! it, and the draft is cleared only when the boundary accepts it. As
+//! everywhere in the GUI, this view only renders the immutable snapshot and
+//! emits typed intents — no provider, capture, OSC, or overlay logic lives here.
 
 use rune::tok::space;
 use rune::{El, ScrollSpec, col, row, text};
-use rune_kit::Kit;
+use rune_kit::{Kit, TextArea};
 
 use super::controls::{button, error_line, note, outcome_line};
 use super::i18n::Strings;
 use super::state::GuiState;
-use crate::application::{TranscriptEntry, UiIntent, UiSnapshot};
+use crate::application::{MAX_MANUAL_TEXT_CHARS, TranscriptEntry, UiIntent, UiSnapshot};
 use crate::domain::AudioSource;
 
 /// Build the Transcription view: a Clear toolbar above the scrollable
-/// transcript/translation history, newest at the bottom.
-pub fn view(snapshot: &UiSnapshot, strings: &Strings, kit: &Kit) -> El {
+/// transcript/translation history (newest at the bottom), with the manual
+/// self-text composer pinned at the bottom.
+pub fn view(state: &GuiState, strings: &Strings, kit: &Kit) -> El {
+    let snapshot = state.snapshot();
     let toolbar = row()
         .key("transcription-toolbar")
         .h(32.0)
@@ -54,7 +58,69 @@ pub fn view(snapshot: &UiSnapshot, strings: &Strings, kit: &Kit) -> El {
                         .child(transcript_list(snapshot, strings, kit)),
                 ),
         )
+        .child(composer(state, snapshot, strings, kit))
         .child(outcome_line(snapshot, kit))
+}
+
+/// The manual self-text composer: a labeled multiline `TextArea` with the
+/// Submit action anchored at its bottom-end, plus an honest pending status or
+/// the Unicode-scalar draft count.
+fn composer(state: &GuiState, snapshot: &UiSnapshot, strings: &Strings, kit: &Kit) -> El {
+    let draft_chars = state.manual_draft().text.chars().count();
+    let submit = button(
+        kit,
+        "submit-manual-text",
+        strings.submit_manual,
+        true,
+        |state: &mut GuiState| {
+            state.submit_manual_draft();
+        },
+    );
+    let editor = TextArea::new(state.manual_draft())
+        .label(strings.manual_self_text)
+        .placeholder(strings.manual_placeholder)
+        .auto_grow(2, 4)
+        .width(None)
+        .trailing(submit)
+        .on_edit(|state: &mut GuiState| state.manual_draft_mut())
+        // TextArea: Enter inserts a newline; Ctrl+Enter submits.
+        .on_submit(|state: &mut GuiState, _tx: &mut rune::Tx| {
+            state.submit_manual_draft();
+        })
+        .on_change(|state: &mut GuiState, tx: &mut rune::Tx| {
+            // Draft and character count are GUI-local to this window.
+            state.clamp_manual_draft();
+            tx.local_only();
+        })
+        .build(kit)
+        .key("manual-input");
+    let status = if snapshot.manual_text.is_pending() {
+        text(strings.manual_pending)
+            .key("manual-status")
+            .font(kit.ty.small_medium)
+            .color(kit.c.text_muted)
+    } else {
+        text(format!("{draft_chars}/{MAX_MANUAL_TEXT_CHARS}"))
+            .key("manual-count")
+            .font(kit.ty.small)
+            .color(kit.c.text_faint)
+    };
+    col()
+        .key("manual-composer")
+        .gap(space::S1)
+        .child(
+            row()
+                .key("manual-header")
+                .justify_between()
+                .child(
+                    text(strings.manual_self_text)
+                        .key("manual-label")
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.text_muted),
+                )
+                .child(status),
+        )
+        .child(editor)
 }
 
 fn transcript_list(snapshot: &UiSnapshot, strings: &Strings, kit: &Kit) -> El {

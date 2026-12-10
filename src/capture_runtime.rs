@@ -67,6 +67,9 @@ use crate::peer_resolver::{PeerResolver, ProcessSnapshotPort};
 use crate::prompt::{InputChannel, PromptSet};
 use crate::scene::SceneSnapshotProvider;
 use crate::scene_log::{SceneLogConfig, SceneLogWorker, default_vrchat_log_directory};
+use crate::self_output::{
+    ManualTextProcessor, ManualTextRequest, NoopSelfOutput, SelfOutput, SelfOutputHandler,
+};
 use crate::self_pipeline::{
     PipelineError, SelfPipeline, TranslationStage, UtteranceTranscript, default_vad_path,
 };
@@ -80,10 +83,10 @@ use crate::vad_runtime::{
     FrameEngine, VAD_LOW_LATENCY_HANGOVER_MS, VadGating, VadGatingConfig, VadModel,
 };
 
-/// Bound of the command channel: one queued command is enough because the
-/// session gates transitions, so a second Start or Stop is never valid while
-/// one is outstanding.
-const COMMAND_CHANNEL_CAPACITY: usize = 1;
+/// Bound of the command channel: the session gates Start/Stop transitions to
+/// one each and manual text to one in flight, so a handful of queued commands
+/// is a strict upper bound. A full channel is retried on the next pump.
+const COMMAND_CHANNEL_CAPACITY: usize = 4;
 
 /// Bound of the event channel. A full channel backpressures the worker
 /// instead of growing without limit; the UI drains it every pump.
@@ -148,10 +151,14 @@ impl CaptureRunConfig {
     }
 }
 
-/// One command to the capture worker.
+/// One command to the capture worker. Manual self text and overlay opt-in
+/// changes are handled both between runs and inside an active run.
+#[derive(Debug)]
 enum CaptureCommand {
     Start(CaptureRunConfig),
     Stop,
+    ManualText(ManualTextRequest),
+    OutputConfig { overlay_enabled: bool },
 }
 
 /// A pipeline failure carrying every utterance completed before the failure.
@@ -197,6 +204,12 @@ pub trait CaptureRun: Send {
     /// End of stream: flush resamplers and seal open utterances in both
     /// enabled pipelines.
     fn flush(&mut self) -> Result<Vec<TranscriptEntry>, RunPipelineError>;
+    /// Completed self utterances from the latest `push_chunk`/`flush`, drained
+    /// by the worker into the shared self output owner (OSC + overlay).
+    /// Default: no self output (fakes that only return UI entries).
+    fn take_self_outputs(&mut self) -> Vec<SelfOutput> {
+        Vec::new()
+    }
     /// Stop auxiliary workers (the single scene tailer). Bounded.
     fn shutdown(&mut self);
 }
@@ -277,9 +290,24 @@ pub struct CaptureRuntime {
 }
 
 impl CaptureRuntime {
-    /// Spawn the worker over `factory` and return the runtime plus the UI
-    /// side's client. The only fallible step is the thread spawn.
+    /// Spawn the worker over `factory` with no-op output and an offline
+    /// manual handler (existing tests and non-GUI callers).
     pub fn new(factory: CaptureRunFactory) -> io::Result<(Self, CaptureClient)> {
+        Self::with_output(
+            factory,
+            ManualTextProcessor::offline(),
+            Box::new(NoopSelfOutput),
+        )
+    }
+
+    /// Spawn the single worker over `factory`, sharing one manual self-text
+    /// handler and one self output owner for both manual submissions and
+    /// recognized self speech — including while idle between runs.
+    pub fn with_output(
+        factory: CaptureRunFactory,
+        manual: ManualTextProcessor,
+        output: Box<dyn SelfOutputHandler>,
+    ) -> io::Result<(Self, CaptureClient)> {
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -298,7 +326,7 @@ impl CaptureRuntime {
                     shutdown: worker_shutdown,
                     wake: worker_wake,
                 };
-                worker_main(factory, command_rx, sink);
+                worker_main(factory, manual, output, command_rx, sink);
             })?;
         Ok((
             Self {
@@ -314,6 +342,9 @@ impl CaptureRuntime {
                 wake,
                 start_outstanding: false,
                 stop_outstanding: false,
+                outgoing_manual: None,
+                manual_sent: false,
+                overlay_enabled: None,
             },
         ))
     }
@@ -353,6 +384,15 @@ pub struct CaptureClient {
     start_outstanding: bool,
     /// A Stop command was sent for the current `Stopping` state.
     stop_outstanding: bool,
+    /// Validated manual submission waiting for space in the bounded command
+    /// channel (at most one; the session rejects duplicates).
+    outgoing_manual: Option<ManualTextRequest>,
+    /// The manual submission was accepted by the worker's channel and awaits
+    /// its `ManualTextCompleted`/`ManualTextFailed` outcome.
+    manual_sent: bool,
+    /// Last overlay opt-in sent to the worker; retried on the next pump when
+    /// the command channel is full.
+    overlay_enabled: Option<bool>,
 }
 
 enum Backend {
@@ -365,6 +405,7 @@ enum Backend {
     /// their outcomes locally with no worker, capture, model, or helper.
     Fake {
         on_start: Vec<CaptureEvent>,
+        on_manual: Vec<CaptureEvent>,
         queued: VecDeque<CaptureEvent>,
     },
 }
@@ -377,12 +418,71 @@ impl CaptureClient {
         *lock(&self.wake) = Some(waker);
     }
 
+    /// Queue a validated manual self-text submission for the single worker.
+    /// At most one is ever outstanding; if the bounded command channel is
+    /// full, the next `sync` retries it with bounded backpressure.
+    pub fn submit_manual(&mut self, request: ManualTextRequest) {
+        if self.manual_sent || self.outgoing_manual.is_some() {
+            return;
+        }
+        self.outgoing_manual = Some(request);
+        self.flush_manual();
+    }
+
+    fn flush_manual(&mut self) {
+        let Some(request) = &self.outgoing_manual else {
+            return;
+        };
+        match &mut self.backend {
+            Backend::Worker { commands, .. } => {
+                match commands.try_send(CaptureCommand::ManualText(request.clone())) {
+                    Ok(()) => {
+                        self.outgoing_manual = None;
+                        self.manual_sent = true;
+                    }
+                    // Bounded backpressure: retried on the next pump.
+                    Err(TrySendError::Full(_)) => {}
+                    // The pump's worker-gone check publishes ManualTextFailed.
+                    Err(TrySendError::Disconnected(_)) => {}
+                }
+            }
+            Backend::Fake {
+                on_manual, queued, ..
+            } => {
+                queued.extend(on_manual.iter().cloned());
+                self.outgoing_manual = None;
+                self.manual_sent = true;
+            }
+        }
+    }
+
     /// Reconcile the worker with the session's published pipeline state.
     /// Called from the app pump after drained outcomes were applied, so the
     /// outstanding-command flags reset before the next transition. Repeated
     /// calls are idempotent: at most one Start and one Stop are ever in
     /// flight, and a full command channel is retried on the next pump.
     pub fn sync(&mut self, snapshot: &UiSnapshot) {
+        if snapshot.manual_text.is_pending() {
+            self.flush_manual();
+        } else {
+            self.outgoing_manual = None;
+            self.manual_sent = false;
+        }
+        if self.overlay_enabled != Some(snapshot.overlay_enabled) {
+            let enabled = snapshot.overlay_enabled;
+            match &mut self.backend {
+                Backend::Worker { commands, .. } => {
+                    match commands.try_send(CaptureCommand::OutputConfig {
+                        overlay_enabled: enabled,
+                    }) {
+                        Ok(()) => self.overlay_enabled = Some(enabled),
+                        Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Disconnected(_)) => {}
+                    }
+                }
+                Backend::Fake { .. } => self.overlay_enabled = Some(enabled),
+            }
+        }
         match snapshot.pipeline {
             PipelineState::Starting if !self.start_outstanding => {
                 self.start_outstanding = true;
@@ -399,7 +499,9 @@ impl CaptureClient {
                             Err(TrySendError::Disconnected(_)) => {}
                         }
                     }
-                    Backend::Fake { on_start, queued } => {
+                    Backend::Fake {
+                        on_start, queued, ..
+                    } => {
                         queued.extend(on_start.iter().cloned());
                     }
                 }
@@ -450,15 +552,33 @@ impl CaptureClient {
 /// queues `on_start` (typically `Started`, a transcript, or a failure) and
 /// Stop queues `Stopped`. No worker, capture, model, or helper is involved.
 pub fn fake_client(on_start: Vec<CaptureEvent>) -> CaptureClient {
+    fake_client_with_manual(
+        on_start,
+        vec![CaptureEvent::ManualTextFailed(
+            "manual text output is not wired in this test client".to_owned(),
+        )],
+    )
+}
+
+/// Like [`fake_client`], with scripted outcomes for manual self-text
+/// submissions (for example `ManualTextCompleted` or a transcript + completed).
+pub fn fake_client_with_manual(
+    on_start: Vec<CaptureEvent>,
+    on_manual: Vec<CaptureEvent>,
+) -> CaptureClient {
     CaptureClient {
         backend: Backend::Fake {
             on_start,
+            on_manual,
             queued: VecDeque::new(),
         },
         alive: Arc::new(AtomicBool::new(true)),
         wake: Arc::new(Mutex::new(None)),
         start_outstanding: false,
         stop_outstanding: false,
+        outgoing_manual: None,
+        manual_sent: false,
+        overlay_enabled: None,
     }
 }
 
@@ -466,9 +586,13 @@ pub fn fake_client(on_start: Vec<CaptureEvent>) -> CaptureClient {
 const PUBLISH_RETRY: Duration = Duration::from_millis(20);
 
 /// The worker thread: one run at a time, commands only between runs, so
-/// there is never a duplicate worker or a second concurrent run.
+/// there is never a duplicate worker or a second concurrent run. Manual
+/// self-text submissions and the shared self output owner are driven here
+/// both while idle and inside an active run.
 fn worker_main(
     mut factory: CaptureRunFactory,
+    mut manual: ManualTextProcessor,
+    mut output: Box<dyn SelfOutputHandler>,
     commands: Receiver<CaptureCommand>,
     sink: EventSink,
 ) {
@@ -486,8 +610,9 @@ fn worker_main(
                             run.shutdown();
                             break;
                         }
-                        if !run_capture(&mut *run, &commands, &sink) {
-                            break;
+                        if !run_capture(&mut *run, &mut manual, &mut *output, &commands, &sink) {
+                            finish_output(&mut *output, &sink);
+                            return;
                         }
                     }
                     Err(reason) => {
@@ -505,10 +630,67 @@ fn worker_main(
                     break;
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(CaptureCommand::ManualText(request)) => {
+                if !process_manual_text(&request, &mut manual, &mut *output, &sink) {
+                    break;
+                }
+            }
+            Ok(CaptureCommand::OutputConfig { overlay_enabled }) => {
+                if !publish_output_errors(output.set_overlay_enabled(overlay_enabled), &sink) {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                // While idle between runs, OSC pagination and overlay expiry
+                // /supervision keep advancing on this same worker.
+                if !publish_output_errors(output.poll(), &sink) {
+                    break;
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    finish_output(&mut *output, &sink);
+}
+
+fn publish_output_errors(errors: Vec<String>, sink: &EventSink) -> bool {
+    errors
+        .into_iter()
+        .all(|error| sink.publish(CaptureEvent::Error(error)))
+}
+
+fn finish_output(output: &mut dyn SelfOutputHandler, sink: &EventSink) {
+    let _ = publish_output_errors(output.shutdown(), sink);
+}
+
+/// Process one validated manual self-text submission on the capture worker:
+/// translate (or preserve the source), publish the transcript, route through
+/// the SAME self output owner as recognized speech, and always settle the
+/// session's pending state deterministically.
+fn process_manual_text(
+    request: &ManualTextRequest,
+    manual: &mut ManualTextProcessor,
+    output: &mut dyn SelfOutputHandler,
+    sink: &EventSink,
+) -> bool {
+    let (entry, self_output) = manual.handle(request);
+    if !sink.publish(CaptureEvent::Transcript(entry)) {
+        return false;
+    }
+    if !publish_output_errors(output.publish(&self_output), sink) {
+        return false;
+    }
+    sink.publish(CaptureEvent::ManualTextCompleted)
+}
+
+fn publish_self_outputs(
+    outputs: Vec<SelfOutput>,
+    output: &mut dyn SelfOutputHandler,
+    sink: &EventSink,
+) -> bool {
+    outputs
+        .into_iter()
+        .all(|item| publish_output_errors(output.publish(&item), sink))
 }
 
 /// One capture run: poll, feed the pipelines, and publish until a stop is
@@ -516,6 +698,8 @@ fn worker_main(
 /// the UI is gone (a send failed) so the worker exits after teardown.
 fn run_capture(
     run: &mut dyn CaptureRun,
+    manual: &mut ManualTextProcessor,
+    output: &mut dyn SelfOutputHandler,
     commands: &Receiver<CaptureCommand>,
     sink: &EventSink,
 ) -> bool {
@@ -529,6 +713,18 @@ fn run_capture(
                 // The session gates duplicate starts; one is never queued
                 // behind an active run.
                 CaptureCommand::Start(_) => {}
+                // Active capture accepts manual commands on the same worker
+                // and routes them through the same output owner.
+                CaptureCommand::ManualText(request) => {
+                    if !process_manual_text(&request, manual, output, sink) {
+                        return false;
+                    }
+                }
+                CaptureCommand::OutputConfig { overlay_enabled } => {
+                    if !publish_output_errors(output.set_overlay_enabled(overlay_enabled), sink) {
+                        return false;
+                    }
+                }
             }
         }
         if stop_requested || sink.shutdown.load(Ordering::SeqCst) {
@@ -539,9 +735,12 @@ fn run_capture(
             return false;
         }
         for chunk in poll.chunks {
-            if !push_chunk(run, chunk, sink) {
+            if !push_chunk(run, chunk, output, sink) {
                 return false;
             }
+        }
+        if !publish_output_errors(output.poll(), sink) {
+            return false;
         }
         if poll.self_failure.is_some() || poll.peer_end.is_some() {
             self_failure = poll.self_failure;
@@ -558,7 +757,7 @@ fn run_capture(
         return false;
     }
     for chunk in poll.chunks {
-        if !push_chunk(run, chunk, sink) {
+        if !push_chunk(run, chunk, output, sink) {
             return false;
         }
     }
@@ -576,7 +775,7 @@ fn run_capture(
         self_failure = stop.self_failure;
     }
     for chunk in run.take() {
-        if !push_chunk(run, chunk, sink) {
+        if !push_chunk(run, chunk, output, sink) {
             return false;
         }
     }
@@ -584,6 +783,10 @@ fn run_capture(
         run_end = stop.peer_end;
     }
     publish_pipeline_result(run.flush(), sink);
+    if !publish_self_outputs(run.take_self_outputs(), output, sink) {
+        run.shutdown();
+        return false;
+    }
     run.shutdown();
     if stop_requested || sink.shutdown.load(Ordering::SeqCst) {
         // A requested stop is a clean end even when a source failed at the
@@ -634,18 +837,25 @@ fn publish_pipeline_result(
 }
 
 /// Feed one chunk through the pipeline selected by its source, publishing
-/// completed transcripts and sanitized errors. A pipeline failure never ends
+/// completed transcripts and sanitized errors and routing recognized self
+/// utterances into the shared self output owner. A pipeline failure never ends
 /// the run: completed utterances are preserved and the error is reported
 /// beside them, matching the CLI smoke's semantics. False means the UI is
 /// gone.
-fn push_chunk(run: &mut dyn CaptureRun, chunk: AudioChunk, sink: &EventSink) -> bool {
+fn push_chunk(
+    run: &mut dyn CaptureRun,
+    chunk: AudioChunk,
+    output: &mut dyn SelfOutputHandler,
+    sink: &EventSink,
+) -> bool {
     publish_pipeline_result(run.push_chunk(chunk), sink)
+        && publish_self_outputs(run.take_self_outputs(), output, sink)
 }
 
 /// Map one immutable self utterance to the Control view's entry. A
 /// translation failure rides beside the source text as a sanitized error;
 /// the untranslated text is never substituted for a missing translation.
-fn self_transcript_entry(transcript: UtteranceTranscript) -> TranscriptEntry {
+pub(crate) fn self_transcript_entry(transcript: &UtteranceTranscript) -> TranscriptEntry {
     let (translation, target_language, error) = match &transcript.translation {
         Some(Ok(translation)) => (
             Some(translation.text.clone()),
@@ -657,7 +867,7 @@ fn self_transcript_entry(transcript: UtteranceTranscript) -> TranscriptEntry {
     };
     TranscriptEntry {
         source: AudioSource::SelfSource,
-        text: transcript.report.text,
+        text: transcript.report.text.clone(),
         translation,
         target_language,
         error,
@@ -665,7 +875,7 @@ fn self_transcript_entry(transcript: UtteranceTranscript) -> TranscriptEntry {
 }
 
 /// Map one immutable peer transcript to the Control view's entry.
-fn peer_transcript_entry(transcript: PeerTranscript) -> TranscriptEntry {
+fn peer_transcript_entry(transcript: &PeerTranscript) -> TranscriptEntry {
     let (translation, target_language, error) = match &transcript.translation {
         Some(Ok(translation)) => (
             Some(translation.text.clone()),
@@ -677,7 +887,7 @@ fn peer_transcript_entry(transcript: PeerTranscript) -> TranscriptEntry {
     };
     TranscriptEntry {
         source: AudioSource::Peer,
-        text: transcript.report.text,
+        text: transcript.report.text.clone(),
         translation,
         target_language,
         error,
@@ -942,7 +1152,16 @@ impl CaptureAdapters {
 /// and the opt-in shared translation/scene seam, all resolved from the
 /// portable [`AppPaths`].
 pub fn native_capture_factory(paths: AppPaths, runtimes: Arc<AsrRuntimes>) -> CaptureRunFactory {
-    let history = TranslationHistory::new();
+    native_capture_factory_with_history(paths, runtimes, TranslationHistory::new())
+}
+
+/// Like [`native_capture_factory`], sharing one [`TranslationHistory`] with
+/// the manual self-text handler constructed by the composition root.
+pub fn native_capture_factory_with_history(
+    paths: AppPaths,
+    runtimes: Arc<AsrRuntimes>,
+    history: TranslationHistory,
+) -> CaptureRunFactory {
     let mut adapters = CaptureAdapters::native(&paths);
     Box::new(move |config| {
         build_native_run_with(&paths, &runtimes, &history, config, &mut adapters)
@@ -1140,6 +1359,8 @@ pub fn build_native_run_with(
         peer,
         self_pipeline,
         peer_pipeline,
+        self_language: config_language(&config.self_channel),
+        pending_self: Vec::new(),
         scene,
         stopped_chunks: VecDeque::new(),
     }))
@@ -1159,8 +1380,36 @@ struct NativeCaptureRun {
     peer: Option<Box<dyn PeerSource>>,
     self_pipeline: Option<SelfPipeline<Box<dyn FrameEngine + Send>, AsrHandle>>,
     peer_pipeline: Option<PeerPipeline<Box<dyn FrameEngine + Send>, AsrHandle>>,
+    self_language: String,
+    /// Recognized self utterances awaiting the worker's shared output owner.
+    pending_self: Vec<SelfOutput>,
     scene: Option<Box<dyn ScenePort>>,
     stopped_chunks: VecDeque<AudioChunk>,
+}
+
+impl NativeCaptureRun {
+    fn collect_self(
+        &mut self,
+        result: Result<Vec<UtteranceTranscript>, PipelineError>,
+    ) -> Result<Vec<TranscriptEntry>, RunPipelineError> {
+        let (items, failure) = match result {
+            Ok(items) => (items, None),
+            Err(PipelineError { error, completed }) => (completed, Some(error)),
+        };
+        let mut entries = Vec::with_capacity(items.len());
+        for utterance in &items {
+            self.pending_self
+                .push(SelfOutput::from_utterance(utterance, &self.self_language));
+            entries.push(self_transcript_entry(utterance));
+        }
+        match failure {
+            Some(error) => Err(RunPipelineError {
+                error,
+                completed: entries,
+            }),
+            None => Ok(entries),
+        }
+    }
 }
 
 impl CaptureRun for NativeCaptureRun {
@@ -1191,17 +1440,8 @@ impl CaptureRun for NativeCaptureRun {
                         completed: Vec::new(),
                     });
                 };
-                pipeline
-                    .push_chunk(chunk)
-                    .map(|items| items.into_iter().map(self_transcript_entry).collect())
-                    .map_err(|error: PipelineError| RunPipelineError {
-                        error: error.error,
-                        completed: error
-                            .completed
-                            .into_iter()
-                            .map(self_transcript_entry)
-                            .collect(),
-                    })
+                let result = pipeline.push_chunk(chunk);
+                self.collect_self(result)
             }
             AudioSource::Peer => {
                 let Some(pipeline) = &mut self.peer_pipeline else {
@@ -1212,14 +1452,10 @@ impl CaptureRun for NativeCaptureRun {
                 };
                 pipeline
                     .push_chunk(chunk)
-                    .map(|items| items.into_iter().map(peer_transcript_entry).collect())
+                    .map(|items| items.iter().map(peer_transcript_entry).collect())
                     .map_err(|error| RunPipelineError {
                         error: error.error,
-                        completed: error
-                            .completed
-                            .into_iter()
-                            .map(peer_transcript_entry)
-                            .collect(),
+                        completed: error.completed.iter().map(peer_transcript_entry).collect(),
                     })
             }
         }
@@ -1259,19 +1495,20 @@ impl CaptureRun for NativeCaptureRun {
         let mut completed = Vec::new();
         let mut failures = Vec::new();
         if let Some(pipeline) = &mut self.self_pipeline {
-            match pipeline.flush() {
-                Ok(items) => completed.extend(items.into_iter().map(self_transcript_entry)),
+            let flushed = pipeline.flush();
+            match self.collect_self(flushed) {
+                Ok(items) => completed.extend(items),
                 Err(error) => {
-                    completed.extend(error.completed.into_iter().map(self_transcript_entry));
+                    completed.extend(error.completed);
                     failures.push(format!("self pipeline: {}", error.error));
                 }
             }
         }
         if let Some(pipeline) = &mut self.peer_pipeline {
             match pipeline.flush() {
-                Ok(items) => completed.extend(items.into_iter().map(peer_transcript_entry)),
+                Ok(items) => completed.extend(items.iter().map(peer_transcript_entry)),
                 Err(error) => {
-                    completed.extend(error.completed.into_iter().map(peer_transcript_entry));
+                    completed.extend(error.completed.iter().map(peer_transcript_entry));
                     failures.push(format!("peer pipeline: {}", error.error));
                 }
             }
@@ -1284,6 +1521,10 @@ impl CaptureRun for NativeCaptureRun {
                 completed,
             })
         }
+    }
+
+    fn take_self_outputs(&mut self) -> Vec<SelfOutput> {
+        std::mem::take(&mut self.pending_self)
     }
 
     fn shutdown(&mut self) {
@@ -2607,6 +2848,10 @@ mod tests {
 
     impl FakeProvider {
         fn start(responses: Vec<String>) -> Self {
+            Self::start_with_delay(responses, Duration::ZERO)
+        }
+
+        fn start_with_delay(responses: Vec<String>, delay: Duration) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let records = Arc::new(Mutex::new(Vec::new()));
@@ -2616,6 +2861,9 @@ mod tests {
                     let (mut stream, _) = listener.accept().unwrap();
                     let request = read_request(&mut stream);
                     server_records.lock().unwrap().push(request);
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -3172,5 +3420,307 @@ mod tests {
             drop(runtime);
             runtimes.shutdown(Duration::from_secs(1));
         }
+    }
+
+    // --- Manual self text + shared self output owner on one worker ---------
+
+    #[derive(Debug)]
+    struct RecordedSelfOutput {
+        utterance_id: u64,
+        text: String,
+        chatbox_text: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct OutputProbe {
+        published: Mutex<Vec<RecordedSelfOutput>>,
+        overlay_toggles: Mutex<Vec<bool>>,
+        polls: AtomicUsize,
+        shutdowns: AtomicUsize,
+    }
+
+    struct RecordingOutput(Arc<OutputProbe>);
+
+    impl SelfOutputHandler for RecordingOutput {
+        fn set_overlay_enabled(&mut self, enabled: bool) -> Vec<String> {
+            lock(&self.0.overlay_toggles).push(enabled);
+            Vec::new()
+        }
+
+        fn publish(&mut self, output: &SelfOutput) -> Vec<String> {
+            lock(&self.0.published).push(RecordedSelfOutput {
+                utterance_id: output.utterance_id,
+                text: output.text.clone(),
+                chatbox_text: output.chatbox_text.clone(),
+            });
+            Vec::new()
+        }
+
+        fn poll(&mut self) -> Vec<String> {
+            self.0.polls.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+
+        fn shutdown(&mut self) -> Vec<String> {
+            self.0.shutdowns.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+    }
+
+    fn manual_request(session: &mut UiSession, text: &str) {
+        let outcome = session.apply(UiIntent::SubmitManualText {
+            text: text.to_owned(),
+        });
+        assert!(
+            outcome.is_applied(),
+            "manual submission must validate: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn manual_text_runs_while_stopped_with_self_disabled_and_no_asr_or_provider() {
+        let (_directory, mut session) = self_session("manual-stopped");
+        session.apply(UiIntent::SetSelfEnabled(false));
+        let probe = Arc::new(OutputProbe::default());
+        let factory = fake_factory(Arc::new(Probe::default()), vec![]);
+        let manual = ManualTextProcessor::with_loader(
+            Box::new(|| panic!("no provider may load when translation is disabled")),
+            TranslationHistory::new(),
+        );
+        let (runtime, mut client) = CaptureRuntime::with_output(
+            factory,
+            manual,
+            Box::new(RecordingOutput(Arc::clone(&probe))),
+        )
+        .unwrap();
+
+        session.apply(UiIntent::SubmitManualText {
+            text: "  typed while stopped\n".to_owned(),
+        });
+        client.submit_manual(ManualTextRequest {
+            text: "typed while stopped".to_owned(),
+            source_language: "en".to_owned(),
+            translation_target: None,
+        });
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            !snapshot.manual_text.is_pending() && snapshot.transcripts.len() == 1
+        }));
+        assert_eq!(session.snapshot().pipeline, PipelineState::Stopped);
+        assert_eq!(
+            session.snapshot().transcripts[0].text,
+            "typed while stopped"
+        );
+        assert_eq!(session.snapshot().transcripts[0].error, None);
+        let published = lock(&probe.published);
+        assert_eq!(published.len(), 1);
+        assert!(published[0].utterance_id >= crate::self_output::MANUAL_UTTERANCE_BASE);
+        assert_eq!(
+            published[0].chatbox_text.as_deref(),
+            Some("typed while stopped")
+        );
+        drop(runtime);
+        assert_eq!(probe.shutdowns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn active_capture_manual_and_recognized_self_share_output_and_history_and_peer_is_excluded() {
+        let (harness, runtimes) =
+            TestHarness::new("worker-shared-self-output", &[(DEFAULT_ASR_MODEL, b"asr")]);
+        harness.copy_prompts();
+        let ok = |text: &str| {
+            format!(
+                "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":{}}}}}]}}",
+                serde_json::to_string(text).unwrap()
+            )
+        };
+        // Request 0: manual text; Request 1: recognized self; Request 2: peer.
+        // Delaying each response slightly lets the manual submission complete
+        // before the second (non-empty) microphone poll reaches ASR.
+        let provider = FakeProvider::start_with_delay(
+            vec![
+                ok("translated manual"),
+                ok("translated recognized self"),
+                ok("translated peer"),
+            ],
+            Duration::from_millis(30),
+        );
+        std::fs::create_dir_all(harness.paths.settings_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &harness.paths.settings_file,
+            serde_json::to_vec(&serde_json::json!({
+                "translation": {
+                    "providers": {
+                        "primary": {
+                            "protocol": "openai",
+                            "base_url": provider.url,
+                            "model": "test-translator",
+                            "secret": "translation_primary"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &harness.paths.secrets_file,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "values": { "translation_primary": "test-secret" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        lock(&harness.state).mic_poll_chunks =
+            vec![Vec::new(), vec![sixteen_khz(AudioSource::SelfSource, 1, 2)]].into();
+        lock(&harness.state).peer_polls = vec![PeerPoll {
+            chunks: vec![sixteen_khz(AudioSource::Peer, 1, 3)],
+            run_end: None,
+        }]
+        .into();
+        let mut adapters = harness.adapters(false, false, false);
+        let paths = harness.paths.clone();
+        let history = TranslationHistory::new();
+        let worker_history = history.clone();
+        let worker_runtimes = Arc::clone(&runtimes);
+        let factory: CaptureRunFactory = Box::new(move |config| {
+            build_native_run_with(
+                &paths,
+                &worker_runtimes,
+                &worker_history,
+                config,
+                &mut adapters,
+            )
+        });
+        let output_probe = Arc::new(OutputProbe::default());
+        let manual = ManualTextProcessor::portable(harness.paths.clone(), history.clone());
+        let (runtime, mut client) = CaptureRuntime::with_output(
+            factory,
+            manual,
+            Box::new(RecordingOutput(Arc::clone(&output_probe))),
+        )
+        .unwrap();
+
+        let (_directory, mut session) = self_session("worker-shared-self-output-session");
+        session.apply(UiIntent::SetPeerEnabled(true));
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::Peer,
+            language: Some("ko".to_owned()),
+        });
+        session.apply(UiIntent::SetTargetLanguage {
+            source: AudioSource::SelfSource,
+            language: "en".to_owned(),
+        });
+        session.apply(UiIntent::SetTargetLanguage {
+            source: AudioSource::Peer,
+            language: "en".to_owned(),
+        });
+        session.apply(UiIntent::SetTranslationEnabled(true));
+        session.apply(UiIntent::SetOverlayEnabled(true));
+
+        session.apply(UiIntent::Start);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Running
+        }));
+
+        // Submit manual text while capture is active.
+        manual_request(&mut session, "manual during capture");
+        let snapshot = session.snapshot();
+        client.submit_manual(ManualTextRequest {
+            text: "manual during capture".to_owned(),
+            source_language: snapshot.self_channel.source_language.unwrap(),
+            translation_target: Some(snapshot.translation.self_target.clone()),
+        });
+        // Before Stop, peer stays open in its VAD session; self + manual
+        // have completed (2 entries).
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            !snapshot.manual_text.is_pending() && snapshot.transcripts.len() == 2
+        }));
+
+        session.apply(UiIntent::Stop);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Stopped && snapshot.transcripts.len() == 3
+        }));
+        drop(runtime);
+
+        let published = lock(&output_probe.published);
+        let texts: Vec<&str> = published.iter().map(|item| item.text.as_str()).collect();
+        assert!(
+            texts.contains(&"en:1024"),
+            "recognized self used shared output"
+        );
+        assert!(
+            texts.contains(&"manual during capture"),
+            "manual text used the same output owner while running"
+        );
+        assert!(
+            session
+                .snapshot()
+                .transcripts
+                .iter()
+                .any(|entry| entry.source == AudioSource::Peer && entry.text.starts_with("ko:")),
+            "peer transcript was published to the UI history"
+        );
+        assert_eq!(
+            published.len(),
+            2,
+            "peer output never reached the self output owner: {published:?}"
+        );
+        assert_eq!(lock(&output_probe.overlay_toggles).as_slice(), &[true]);
+        assert!(output_probe.shutdowns.load(Ordering::SeqCst) == 1);
+
+        let requests = provider.finish();
+        assert_eq!(requests.len(), 3);
+        // The recognized self request saw the manual submission in the shared
+        // history (plus the earlier recognized self utterance), proving the
+        // manual handler and capture factory share one TranslationHistory.
+        let recognized_user = requests[1].body["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            recognized_user.contains("- [self] \"manual during capture\""),
+            "manual source was recorded in the shared history: {recognized_user}"
+        );
+        let final_snapshot = session.snapshot();
+        let manual_entry = final_snapshot
+            .transcripts
+            .iter()
+            .find(|entry| entry.text == "manual during capture")
+            .unwrap();
+        assert_eq!(
+            manual_entry.translation.as_deref(),
+            Some("translated manual")
+        );
+        runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_worker_panic_during_manual_translation_marks_the_client_gone() {
+        let (_directory, mut session) = self_session("manual-panic");
+        let factory = fake_factory(Arc::new(Probe::default()), vec![]);
+        let manual = ManualTextProcessor::with_loader(
+            Box::new(|| -> Result<LoadedTranslationProviders, String> {
+                panic!("scripted manual provider panic")
+            }),
+            TranslationHistory::new(),
+        );
+        let (runtime, mut client) =
+            CaptureRuntime::with_output(factory, manual, Box::new(NoopSelfOutput)).unwrap();
+        session.apply(UiIntent::SubmitManualText {
+            text: "boom".to_owned(),
+        });
+        client.submit_manual(ManualTextRequest {
+            text: "boom".to_owned(),
+            source_language: "en".to_owned(),
+            translation_target: Some("en".to_owned()),
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.worker_gone() {
+            assert!(
+                Instant::now() < deadline,
+                "the panicking worker never exited"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(runtime);
     }
 }

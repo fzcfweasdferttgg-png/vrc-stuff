@@ -333,7 +333,7 @@ pub struct ChatboxPaginator<S: OscSender, C: ChatboxClock> {
     pending: VecDeque<PendingPublication>,
     typing_reasons: BTreeSet<String>,
     typing_sent: bool,
-    observer: Option<Box<dyn FnMut(ChatboxEvent)>>,
+    observer: Option<Box<dyn FnMut(ChatboxEvent) + Send>>,
 }
 
 impl<S: OscSender, C: ChatboxClock> ChatboxPaginator<S, C> {
@@ -380,7 +380,7 @@ impl<S: OscSender, C: ChatboxClock> ChatboxPaginator<S, C> {
     }
 
     /// Subscribe to paginator transitions; one observer at a time.
-    pub fn set_observer(&mut self, observer: impl FnMut(ChatboxEvent) + 'static) {
+    pub fn set_observer(&mut self, observer: impl FnMut(ChatboxEvent) + Send + 'static) {
         self.observer = Some(Box::new(observer));
     }
 
@@ -599,6 +599,7 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Debug, PartialEq)]
     enum Sent {
@@ -677,11 +678,24 @@ mod tests {
         (paginator, sender, clock)
     }
 
-    fn observe(paginator: &mut TestPaginator) -> Rc<RefCell<Vec<ChatboxEvent>>> {
-        let events = Rc::new(RefCell::new(Vec::new()));
+    fn observe(paginator: &mut TestPaginator) -> Arc<Mutex<Vec<ChatboxEvent>>> {
+        let events = Arc::new(Mutex::new(Vec::new()));
         let captured = events.clone();
-        paginator.set_observer(move |event| captured.borrow_mut().push(event));
+        paginator.set_observer(move |event| {
+            captured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event);
+        });
         events
+    }
+
+    fn observed(
+        events: &Arc<Mutex<Vec<ChatboxEvent>>>,
+    ) -> std::sync::MutexGuard<'_, Vec<ChatboxEvent>> {
+        events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn ascii_word(len: usize) -> String {
@@ -699,7 +713,7 @@ mod tests {
             &[Sent::Chatbox("Hello VRChat".to_string())]
         );
         assert_eq!(
-            events.borrow().as_slice(),
+            observed(&events).as_slice(),
             &[
                 ChatboxEvent::FirstPageSent {
                     publication_id: 1,
@@ -786,7 +800,7 @@ mod tests {
         paginator.process_due();
         assert_eq!(sender.chatbox_pages().len(), 3);
         assert_eq!(
-            events.borrow().last(),
+            observed(&events).last(),
             Some(&ChatboxEvent::Completed { publication_id: 5 })
         );
     }
@@ -894,7 +908,7 @@ mod tests {
 
         assert_eq!(paginator.backlog().pending_messages, 2);
         assert_eq!(
-            events.borrow().as_slice(),
+            observed(&events).as_slice(),
             &[
                 ChatboxEvent::FirstPageSent {
                     publication_id: 1,
@@ -944,7 +958,8 @@ mod tests {
         assert!(pages.contains(&"fresh message".to_string()));
         assert!(
             events
-                .borrow()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(&ChatboxEvent::Expired { publication_id: 2 })
         );
     }
@@ -1017,7 +1032,7 @@ mod tests {
         sender.fail.set(true);
         paginator.publish(Channel::SelfUser, 7, &ascii_word(MAX_PAGE_CHARS + 5));
         assert_eq!(
-            events.borrow().as_slice(),
+            observed(&events).as_slice(),
             &[ChatboxEvent::PageSendFailed {
                 publication_id: 7,
                 page_index: 0
@@ -1028,11 +1043,7 @@ mod tests {
         clock.advance(PAGE_INTERVAL);
         paginator.process_due();
         assert_eq!(sender.chatbox_pages(), vec![ascii_word(5)]);
-        assert!(
-            events
-                .borrow()
-                .contains(&ChatboxEvent::Completed { publication_id: 7 })
-        );
+        assert!(observed(&events).contains(&ChatboxEvent::Completed { publication_id: 7 }));
     }
 
     #[test]
@@ -1044,7 +1055,7 @@ mod tests {
             .set_typing_reason(TYPING_REASON_TRANSLATION, true)
             .unwrap();
         assert_eq!(
-            events.borrow().as_slice(),
+            observed(&events).as_slice(),
             &[ChatboxEvent::TypingSendFailed]
         );
 
@@ -1075,7 +1086,8 @@ mod tests {
         paginator.process_due();
         assert_eq!(sender.chatbox_pages().len(), 1); // only the first page
         let dropped: Vec<u64> = events
-            .borrow()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter_map(|event| match event {
                 ChatboxEvent::Dropped { publication_id } => Some(*publication_id),

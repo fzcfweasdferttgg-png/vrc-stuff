@@ -214,7 +214,7 @@ where
     child: Option<OverlayChild>,
     /// Monotonic seconds for presenter time injection; production anchors at
     /// sink start, tests inject a controllable clock.
-    clock: Box<dyn FnMut() -> f64>,
+    clock: Box<dyn FnMut() -> f64 + Send>,
     restart_used: bool,
     /// Terminal child failure (restart exhausted or restart failed).
     failure: Option<OverlayProcessFailure>,
@@ -241,7 +241,7 @@ where
     pub fn start_with_clock(
         factory: F,
         config: OverlaySinkConfig,
-        clock: Box<dyn FnMut() -> f64>,
+        clock: Box<dyn FnMut() -> f64 + Send>,
     ) -> Result<Self, OverlaySinkError> {
         let presenter = OverlayPresenter::new(config.presenter.clone());
         let bridge_config = OverlayBridgeConfig {
@@ -553,11 +553,9 @@ pub fn sanitize_overlay_error(message: &str) -> String {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use std::cell::Cell;
     use std::collections::VecDeque;
     use std::io;
     use std::path::Path;
-    use std::rc::Rc;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -972,12 +970,12 @@ mod tests {
         let dir = test_dir("pacing");
         let handle = FakeChildHandle::new(vec![ready_event()], FakeExit::OnTerminate(0));
         let factory = ScriptedFactory::new(vec![handle]);
-        let now = Rc::new(Cell::new(0.0_f64));
-        let clock_now = Rc::clone(&now);
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock_now = Arc::clone(&now);
         let mut sink = OverlaySink::start_with_clock(
             factory,
             test_config(&dir),
-            Box::new(move || clock_now.get()),
+            Box::new(move || clock_now.load(Ordering::Relaxed) as f64),
         )
         .expect("start");
 
@@ -993,7 +991,7 @@ mod tests {
         assert_eq!(queued.outcome, UpdateOutcome::Queued);
         assert_eq!(sink.bridge.snapshot().blocks.len(), 2);
 
-        now.set(2.0);
+        now.store(2, Ordering::Relaxed);
         sink.poll().expect("poll");
         let snapshot = sink.bridge.snapshot();
         assert_eq!(snapshot.blocks.len(), 2);

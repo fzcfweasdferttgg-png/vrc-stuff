@@ -204,8 +204,13 @@ impl fmt::Display for ProviderError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TranslationError {
     NoProviders,
+    /// A sanitized provider/prompt configuration or loading error (never
+    /// credentials, full URLs, or request payloads).
+    Configuration(String),
     Stale,
-    AllProvidersFailed { failures: Vec<ProviderError> },
+    AllProvidersFailed {
+        failures: Vec<ProviderError>,
+    },
 }
 
 impl TranslationError {
@@ -218,6 +223,9 @@ impl fmt::Display for TranslationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoProviders => formatter.write_str("no translation provider is configured"),
+            Self::Configuration(reason) => {
+                write!(formatter, "translation is unavailable: {reason}")
+            }
             Self::Stale => formatter.write_str("translation completion was stale and discarded"),
             Self::AllProvidersFailed { failures } => {
                 formatter.write_str("all translation providers failed")?;

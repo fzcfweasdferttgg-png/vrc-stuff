@@ -308,6 +308,43 @@ fn every_gui_locale_renders_the_control_window() {
     }
 }
 
+#[test]
+fn every_gui_locale_renders_the_transcription_composer() {
+    let dir = snapshot_dir();
+    for language in ALL_LOCALES {
+        let mut session = UiSession::new(SettingsStore::load(&std::env::temp_dir().join(format!(
+            "hex-vrc-gui-manual-locale-{}-{}",
+            language.code(),
+            std::process::id()
+        ))));
+        session.apply(UiIntent::SetUiLanguage(language));
+        session.apply(UiIntent::SetSourceLanguage {
+            source: hex_vrc::domain::AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        let mut rt = runtime_themed(GuiState::new(session), true);
+        open_child(&mut rt, WindowKey::Transcription);
+        rt.update(|state, _| state.manual_draft_mut().replace_text("hello manual"));
+        let Some((width, height, pixels)) = rt
+            .with_window("transcription", |w| {
+                w.frame(FRAME);
+                render_rt(w)
+            })
+            .flatten()
+        else {
+            eprintln!("no usable GPU adapter; skipping locale composer snapshot rendering");
+            return;
+        };
+        rune::render::write_png(
+            &dir.join(format!("transcription-{}-dark.png", language.code())),
+            width,
+            height,
+            &pixels,
+        )
+        .unwrap();
+    }
+}
+
 // ---- Accessibility -------------------------------------------------------
 
 fn assert_accessible_window(rt: &Runtime<GuiState>, window: WindowKey) {
@@ -395,7 +432,8 @@ fn every_control_in_all_five_windows_has_an_accessible_name() {
         );
     }
 
-    // Transcription renders the self/peer transcript + translation history.
+    // Transcription renders the self/peer transcript + translation history
+    // and names its manual self-text composer and Submit action.
     open_child(&mut rt, WindowKey::Transcription);
     rt.with_window("transcription", |w| {
         assert_accessible_window(w, WindowKey::Transcription);
@@ -404,6 +442,17 @@ fn every_control_in_all_five_windows_has_an_accessible_name() {
         let clear = node_by_key(&all, "clear-transcripts");
         assert_eq!(clear["role"].as_str(), Some("button"));
         assert_eq!(clear["name"].as_str(), Some("Clear"));
+        let manual = node_by_key(&all, "manual-input");
+        assert_eq!(manual["role"].as_str(), Some("group"));
+        let multiline = all
+            .iter()
+            .copied()
+            .find(|node| node["role"].as_str() == Some("multiline-text-input"))
+            .expect("the composer exposes a multiline text input");
+        assert_eq!(multiline["name"].as_str(), Some("Manual self text"));
+        let submit = node_by_key(&all, "submit-manual-text");
+        assert_eq!(submit["role"].as_str(), Some("button"));
+        assert_eq!(submit["name"].as_str(), Some("Submit"));
         assert!(w.find("transcript-0").is_some());
         assert!(w.find("transcript-1").is_some());
         assert!(w.find("empty").is_none());
@@ -875,6 +924,254 @@ fn transcription_clear_button_clears_history_through_the_boundary() {
         assert!(w.find("transcript-0").is_none());
     })
     .unwrap();
+}
+
+// ---- Manual self-text composer ---------------------------------------------
+
+/// Click the inner text editor of `TextArea` keyed `manual-input`.
+fn click_manual_editor(w: &mut Runtime<GuiState>) {
+    let rect = w
+        .elements()
+        .into_iter()
+        .find(|e| e.path.contains("manual-input") && e.path.ends_with("/input"))
+        .expect("the manual TextArea mounts an inner input")
+        .rect;
+    let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+    w.pointer_down(x, y);
+    w.pointer_up(x, y);
+    w.frame(FRAME);
+}
+
+#[test]
+fn manual_composer_pastes_submits_through_the_boundary_and_clears_draft() {
+    let mut state = scene("control");
+    state.set_capture_client(hex_vrc::capture_runtime::fake_client_with_manual(
+        vec![],
+        vec![CaptureEvent::ManualTextCompleted],
+    ));
+    let mut rt = runtime(state);
+    open_child(&mut rt, WindowKey::Transcription);
+    rt.with_window("transcription", |w| {
+        click_manual_editor(w);
+        w.paste("  hello from paste  ");
+        w.frame(FRAME);
+        assert_eq!(w.state.manual_draft().text, "  hello from paste  ");
+        assert_eq!(
+            w.state.pending_intents(),
+            0,
+            "editing never queues an intent"
+        );
+        click(w, "submit-manual-text");
+        assert_eq!(
+            w.state.pending_intents(),
+            1,
+            "Submit only queues a typed UiIntent before the primary pump"
+        );
+        assert_eq!(w.state.manual_draft().text, "  hello from paste  ");
+    })
+    .unwrap();
+
+    // The primary pump validates the intent, clears the accepted draft, and
+    // settles the fake worker's ManualTextCompleted outcome.
+    rt.frame(FRAME);
+    assert_eq!(rt.state.pending_intents(), 0);
+    assert!(rt.state.manual_draft().text.is_empty());
+    assert_eq!(
+        rt.state.snapshot().manual_text,
+        hex_vrc::application::ManualTextState::Idle
+    );
+    assert!(matches!(
+        rt.state.snapshot().last_outcome,
+        Some(IntentOutcome::Applied { .. })
+    ));
+
+    // Rune's max_len clips a 2,100-character paste to the 2,000-scalar cap.
+    rt.with_window("transcription", |w| {
+        click_manual_editor(w);
+        w.paste("漢".repeat(2_100));
+        w.frame(FRAME);
+        assert_eq!(w.state.manual_draft().text.chars().count(), 2_000);
+    })
+    .unwrap();
+}
+
+#[test]
+fn rejected_manual_submission_keeps_the_draft_and_explains_why() {
+    let mut state = GuiState::bare();
+    state.set_capture_client(fake_client(vec![]));
+    let mut rt = runtime(state);
+    open_child(&mut rt, WindowKey::Transcription);
+    rt.with_window("transcription", |w| {
+        w.update(|state, _| state.manual_draft_mut().replace_text("keep this draft"));
+        click(w, "submit-manual-text");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    let snapshot = rt.state.snapshot();
+    assert_eq!(
+        snapshot.manual_text,
+        hex_vrc::application::ManualTextState::Idle
+    );
+    let Some(outcome) = &snapshot.last_outcome else {
+        panic!("the rejection was published");
+    };
+    let IntentOutcome::Rejected { reason, .. } = outcome else {
+        panic!("expected rejection, got {outcome:?}");
+    };
+    assert!(reason.contains("self source language"), "{reason}");
+    assert_eq!(
+        rt.state.manual_draft().text,
+        "keep this draft",
+        "a rejected submission never clears the user's draft"
+    );
+}
+
+#[test]
+fn duplicate_manual_submission_is_rejected_while_pending_and_keeps_new_draft() {
+    use hex_vrc::self_output::ManualTextProcessor;
+    use hex_vrc::translation_history::TranslationHistory;
+
+    let released = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let manual = ManualTextProcessor::with_loader(
+        Box::new({
+            let entered = Arc::clone(&entered);
+            let released = Arc::clone(&released);
+            move || {
+                entered.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !released.load(Ordering::SeqCst) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the loader gate was never released"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err("scripted provider failure".to_owned())
+            }
+        }),
+        TranslationHistory::new(),
+    );
+    let (capture, client) = hex_vrc::capture_runtime::CaptureRuntime::with_output(
+        Box::new(|_config| Ok(Box::new(QuietRun))),
+        manual,
+        Box::new(hex_vrc::self_output::NoopSelfOutput),
+    )
+    .unwrap();
+    let mut state = scene("control");
+    state.set_capture_client(client);
+    let mut rt = runtime(state);
+    rt.update(|state, _| state.emit(UiIntent::SetTranslationEnabled(true)));
+    rt.frame(FRAME);
+    open_child(&mut rt, WindowKey::Transcription);
+    rt.with_window("transcription", |w| {
+        w.update(|state, _| state.manual_draft_mut().replace_text("first submission"));
+        click(w, "submit-manual-text");
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered.load(Ordering::SeqCst) {
+        rt.frame(FRAME);
+        assert!(Instant::now() < deadline, "the manual worker never started");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.snapshot().manual_text,
+        hex_vrc::application::ManualTextState::Pending
+    );
+    assert!(rt.state.manual_draft().text.is_empty());
+
+    // While the first submission is in flight, a second one is rejected and
+    // the new draft stays intact.
+    rt.with_window("transcription", |w| {
+        w.update(|state, _| state.manual_draft_mut().replace_text("second submission"));
+        click(w, "submit-manual-text");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    let outcome = rt.state.snapshot().last_outcome.clone().unwrap();
+    let IntentOutcome::Rejected { reason, .. } = outcome else {
+        panic!("expected duplicate rejection, got {outcome:?}");
+    };
+    assert!(reason.contains("already in flight"), "{reason}");
+    assert_eq!(rt.state.manual_draft().text, "second submission");
+
+    released.store(true, Ordering::SeqCst);
+    assert!(pump_until(&mut rt, |state| {
+        state.snapshot().manual_text == hex_vrc::application::ManualTextState::Idle
+            && state
+                .snapshot()
+                .transcripts
+                .last()
+                .is_some_and(|entry| entry.text == "first submission" && entry.error.is_some())
+    }));
+    assert_eq!(rt.state.manual_draft().text, "second submission");
+    drop(capture);
+}
+
+#[test]
+fn a_panicking_manual_worker_cannot_leave_pending_stuck() {
+    use hex_vrc::self_output::ManualTextProcessor;
+    use hex_vrc::translation_history::TranslationHistory;
+
+    let manual = ManualTextProcessor::with_loader(
+        Box::new(
+            || -> Result<hex_vrc::translation_providers::LoadedTranslationProviders, String> {
+                panic!("scripted manual provider panic")
+            },
+        ),
+        TranslationHistory::new(),
+    );
+    let (capture, client) = hex_vrc::capture_runtime::CaptureRuntime::with_output(
+        Box::new(|_config| Ok(Box::new(QuietRun))),
+        manual,
+        Box::new(hex_vrc::self_output::NoopSelfOutput),
+    )
+    .unwrap();
+    let mut state = scene("control");
+    state.set_capture_client(client);
+    let mut rt = runtime(state);
+    rt.update(|state, _| state.emit(UiIntent::SetTranslationEnabled(true)));
+    rt.frame(FRAME);
+    open_child(&mut rt, WindowKey::Transcription);
+    rt.with_window("transcription", |w| {
+        w.update(|state, _| state.manual_draft_mut().replace_text("boom"));
+        click(w, "submit-manual-text");
+    })
+    .unwrap();
+    assert!(pump_until(&mut rt, |state| {
+        state.snapshot().manual_text == hex_vrc::application::ManualTextState::Idle
+            && state
+                .snapshot()
+                .errors
+                .iter()
+                .any(|error| error.message.contains("worker exited unexpectedly"))
+    }));
+    drop(capture);
+}
+
+#[test]
+fn manual_submission_without_a_capture_client_fails_cleanly() {
+    let mut rt = runtime(scene("control"));
+    open_child(&mut rt, WindowKey::Transcription);
+    rt.with_window("transcription", |w| {
+        w.update(|state, _| state.manual_draft_mut().replace_text("orphan"));
+        click(w, "submit-manual-text");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.snapshot().manual_text,
+        hex_vrc::application::ManualTextState::Idle
+    );
+    assert!(
+        rt.state
+            .snapshot()
+            .errors
+            .iter()
+            .any(|error| error.message.contains("not wired"))
+    );
 }
 
 #[test]
