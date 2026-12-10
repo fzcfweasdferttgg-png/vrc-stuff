@@ -1,22 +1,40 @@
-//! Self-channel composition: VAD events -> complete utterances -> ASR,
-//! with an optional translation stage after ASR.
+//! Self-channel composition: live microphone [`AudioChunk`]s -> stateful
+//! 16 kHz mono resampling -> an independent self VAD session -> complete
+//! utterances -> ASR, with an optional translation stage after ASR.
+//!
+//! Live chunks follow the exact same stream rules as
+//! [`PeerPipeline`](crate::peer_pipeline::PeerPipeline) through the shared
+//! `ChunkStream`: a new capture epoch, a discontinuity flag, or a sample-rate
+//! change seals pre-gap speech as
+//! [`SpeechEndReason::SourceDiscontinuity`](crate::vad_runtime::SpeechEndReason::SourceDiscontinuity)
+//! before the triggering chunk is processed, and bounded utterance rollover
+//! seals as [`SpeechEndReason::DeliveryDeadline`](crate::vad_runtime::SpeechEndReason::DeliveryDeadline)
+//! while preserving the VAD's unscored partial-frame carry. Unlike peer, the
+//! self VAD's hangover also seals utterances naturally
+//! ([`SpeechEndReason::Silence`](crate::vad_runtime::SpeechEndReason::Silence)). The sample-based
+//! [`SelfPipeline::push_samples`] API remains unchanged for offline/WAV use.
 
 use transcribe_cpp::CancelToken;
 
+use crate::chunk_stream::ChunkStream;
+use crate::domain::{AudioChunk, AudioSource};
 use crate::prompt::{InputChannel, PeerRequestKind, PromptSet};
+use crate::resample::TARGET_SAMPLE_RATE;
 use crate::scene::SceneSnapshotProvider;
 use crate::transcribe::{BackendSelection, GgufModel, TranscriptionReport};
 use crate::translate::{ProviderSlot, TranslationError, TranslationRequest, Translator};
 use crate::translation_history::TranslationHistory;
-use crate::utterance::{
-    Assembled, UtteranceAssembler, finish_batch_failures, record_batch_failure,
-};
+use crate::utterance::{Assembled, finish_batch_failures, record_batch_failure};
 use crate::vad::installed_puripuly_path;
 use crate::vad_runtime::{
     FrameEngine, VadEvent, VadFailure, VadGating, VadGatingConfig, VadModel, VadSessionEngine,
 };
 use std::path::Path;
 use std::sync::Arc;
+
+/// Default cap on one self utterance's audio: 30 s at 16 kHz, the ASR decode
+/// window. Checked between chunks, like the peer pipeline's rollover cap.
+pub const MAX_SELF_UTTERANCE_SAMPLES: usize = 30 * TARGET_SAMPLE_RATE as usize;
 
 pub trait SpeechTranscriber {
     fn transcribe(
@@ -99,8 +117,8 @@ impl UtteranceTranscript {
 /// `_scene_participant_count` rule). Without a provider the stage behaves
 /// exactly as before and emits no scene block.
 pub struct TranslationStage {
-    translator: Translator,
-    prompts: PromptSet,
+    translator: Arc<Translator>,
+    prompts: Arc<PromptSet>,
     source_name: String,
     target_name: String,
     channel: InputChannel,
@@ -113,6 +131,30 @@ impl TranslationStage {
     pub fn new(
         translator: Translator,
         prompts: PromptSet,
+        source_name: impl Into<String>,
+        target_name: impl Into<String>,
+        channel: InputChannel,
+        source_specified: bool,
+    ) -> Self {
+        Self::from_shared(
+            Arc::new(translator),
+            Arc::new(prompts),
+            source_name,
+            target_name,
+            channel,
+            source_specified,
+        )
+    }
+
+    /// Build a stage over shared provider and prompt handles so the self and
+    /// peer stages of one capture run load providers and prompt resources at
+    /// most once. Prompts are immutable; the translator's interior locks make
+    /// the handle thread-safe. Callers that share one [`Translator`] across
+    /// channels must serialize `translate` calls (the capture worker does)
+    /// because each call advances the translator's latest-request generation.
+    pub fn from_shared(
+        translator: Arc<Translator>,
+        prompts: Arc<PromptSet>,
         source_name: impl Into<String>,
         target_name: impl Into<String>,
         channel: InputChannel,
@@ -218,21 +260,19 @@ impl std::fmt::Display for PipelineError {
 impl std::error::Error for PipelineError {}
 
 pub struct SelfPipeline<E: FrameEngine, T: SpeechTranscriber> {
-    gating: VadGating<E>,
+    stream: ChunkStream<E>,
     transcriber: T,
     language: String,
     translation: Option<TranslationStage>,
-    assembler: UtteranceAssembler,
 }
 
 impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
     pub fn new(gating: VadGating<E>, transcriber: T, language: impl Into<String>) -> Self {
         Self {
-            gating,
+            stream: ChunkStream::new(gating, MAX_SELF_UTTERANCE_SAMPLES, "self"),
             transcriber,
             language: language.into(),
             translation: None,
-            assembler: UtteranceAssembler::default(),
         }
     }
 
@@ -242,20 +282,167 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
         self
     }
 
+    /// Override the utterance-length cap. Primarily for deterministic tests.
+    pub fn with_max_utterance_samples(mut self, max_utterance_samples: usize) -> Self {
+        self.stream.set_max_utterance_samples(max_utterance_samples);
+        self
+    }
+
+    /// The capture epoch currently being consumed, if any.
+    pub fn capture_epoch(&self) -> Option<u64> {
+        self.stream.epoch()
+    }
+
     pub fn push_samples(
         &mut self,
         samples: &[f32],
     ) -> Result<Vec<UtteranceTranscript>, PipelineError> {
-        match self.gating.push_samples(samples) {
+        match self.stream.gating_mut().push_samples(samples) {
             Ok(events) => self.consume(events),
             Err(failure) => Err(self.salvage(failure)),
         }
     }
 
+    /// Resample one self microphone chunk to 16 kHz mono, score it through
+    /// the self VAD session, and transcribe every utterance the events seal.
+    /// A discontinuity seal that fails does not drop the triggering chunk:
+    /// the chunk is still processed, and failures are aggregated in a stable
+    /// order (the seal failure first, then the new chunk's).
+    pub fn push_chunk(
+        &mut self,
+        chunk: AudioChunk,
+    ) -> Result<Vec<UtteranceTranscript>, PipelineError> {
+        if chunk.source != AudioSource::SelfSource {
+            // Microphone and process-audio clocks are never merged.
+            return Err(PipelineError {
+                error: "the self pipeline received a non-self audio chunk".into(),
+                completed: Vec::new(),
+            });
+        }
+        let mut completed = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        if let Some((_audio_epoch, event)) = self.stream.check_discontinuity(&chunk) {
+            let sealed = self.consume(vec![event]);
+            self.stream.clear_assembler();
+            match sealed {
+                Ok(mut utterances) => completed.append(&mut utterances),
+                Err(error) => {
+                    completed.extend(error.completed);
+                    failures.push(error.error);
+                }
+            }
+        }
+        let resampled = match self.stream.resample(&chunk.samples, chunk.sample_rate) {
+            Ok(resampled) => resampled,
+            Err(error) => {
+                failures.push(error);
+                return Err(PipelineError {
+                    error: failures.join("; "),
+                    completed,
+                });
+            }
+        };
+        match self.stream.gating_mut().push_samples(&resampled) {
+            Ok(events) => match self.consume(events) {
+                Ok(mut utterances) => completed.append(&mut utterances),
+                Err(error) => {
+                    completed.extend(error.completed);
+                    failures.push(error.error);
+                    return Err(PipelineError {
+                        error: failures.join("; "),
+                        completed,
+                    });
+                }
+            },
+            Err(failure) => {
+                let salvaged = self.salvage(failure);
+                completed.extend(salvaged.completed);
+                failures.push(salvaged.error);
+                return Err(PipelineError {
+                    error: failures.join("; "),
+                    completed,
+                });
+            }
+        }
+        if let Some((_epoch, event)) = self.stream.rollover() {
+            match self.consume(vec![event]) {
+                Ok(mut utterances) => completed.append(&mut utterances),
+                Err(error) => {
+                    completed.extend(error.completed);
+                    failures.push(error.error);
+                }
+            }
+        }
+        if failures.is_empty() {
+            Ok(completed)
+        } else {
+            Err(PipelineError {
+                error: failures.join("; "),
+                completed,
+            })
+        }
+    }
+
+    /// End of stream: drain any live resampler tail into the VAD, then score
+    /// the zero-padded final frame and seal any active utterance as
+    /// [`SpeechEndReason::SourceEof`]. When only [`Self::push_samples`] was
+    /// used there is no resampler, so this behaves exactly as before.
     pub fn flush(&mut self) -> Result<Vec<UtteranceTranscript>, PipelineError> {
-        match self.gating.flush() {
-            Ok(events) => self.consume(events),
-            Err(failure) => Err(self.salvage(failure)),
+        let mut completed = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        match self.stream.finish_resampler() {
+            Ok(Some(tail)) => match self.stream.gating_mut().push_samples(&tail) {
+                Ok(events) => match self.consume(events) {
+                    Ok(mut utterances) => completed.append(&mut utterances),
+                    Err(error) => {
+                        completed.extend(error.completed);
+                        failures.push(error.error);
+                        return Err(PipelineError {
+                            error: failures.join("; "),
+                            completed,
+                        });
+                    }
+                },
+                Err(failure) => {
+                    let salvaged = self.salvage(failure);
+                    completed.extend(salvaged.completed);
+                    failures.push(salvaged.error);
+                    return Err(PipelineError {
+                        error: failures.join("; "),
+                        completed,
+                    });
+                }
+            },
+            Ok(None) => {}
+            Err(error) => {
+                failures.push(error);
+                return Err(PipelineError {
+                    error: failures.join("; "),
+                    completed,
+                });
+            }
+        }
+        match self.stream.gating_mut().flush() {
+            Ok(events) => match self.consume(events) {
+                Ok(mut utterances) => completed.append(&mut utterances),
+                Err(error) => {
+                    completed.extend(error.completed);
+                    failures.push(error.error);
+                }
+            },
+            Err(failure) => {
+                let salvaged = self.salvage(failure);
+                completed.extend(salvaged.completed);
+                failures.push(salvaged.error);
+            }
+        }
+        if failures.is_empty() {
+            Ok(completed)
+        } else {
+            Err(PipelineError {
+                error: failures.join("; "),
+                completed,
+            })
         }
     }
 
@@ -278,12 +465,15 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
     }
 
     pub fn reset(&mut self) {
-        self.gating.reset();
-        self.assembler.reset();
+        self.stream.reset();
     }
 
     pub fn gating(&self) -> &VadGating<E> {
-        &self.gating
+        self.stream.gating()
+    }
+
+    pub fn gating_mut(&mut self) -> &mut VadGating<E> {
+        self.stream.gating_mut()
     }
 
     /// Assemble and transcribe every utterance in `events`. Failures (ASR
@@ -298,8 +488,9 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
         let mut completed = Vec::new();
         let mut failures: Vec<String> = Vec::new();
         let mut suppressed_failures = 0;
+        let (_, assembler) = self.stream.parts();
         for event in events {
-            match self.assembler.push(event) {
+            match assembler.push(event) {
                 Assembled::Pending => {}
                 Assembled::Desync(message) => {
                     record_batch_failure(&mut failures, &mut suppressed_failures, message);
@@ -502,9 +693,9 @@ mod tests {
         pipeline: &mut SelfPipeline<FakeEngine, T>,
     ) -> UtteranceTranscript {
         let mut completed = Vec::new();
-        pipeline.gating.engine_mut().probability = 0.99;
+        pipeline.gating_mut().engine_mut().probability = 0.99;
         completed.extend(pipeline.push_samples(&[0.5; 512]).unwrap());
-        pipeline.gating.engine_mut().probability = 0.0;
+        pipeline.gating_mut().engine_mut().probability = 0.0;
         completed.extend(pipeline.push_samples(&[0.0; 512]).unwrap());
         completed.extend(pipeline.flush().unwrap());
         assert_eq!(completed.len(), 1);
@@ -817,6 +1008,205 @@ mod tests {
         assert_eq!(completed.report.text, "en:1024");
         assert_eq!(completed.translation, None);
         assert_eq!(completed.chatbox_text(), Some("en:1024"));
+    }
+
+    /// Frame engine that records every scored frame for chunk-accounting
+    /// assertions.
+    struct RecordingEngine {
+        script: std::collections::VecDeque<Result<f32, VadError>>,
+        scored: Vec<Vec<f32>>,
+    }
+
+    impl RecordingEngine {
+        fn scripted(probabilities: &[f32]) -> Self {
+            Self {
+                script: probabilities.iter().map(|&p| Ok(p)).collect(),
+                scored: Vec::new(),
+            }
+        }
+    }
+
+    impl FrameEngine for RecordingEngine {
+        fn frame_samples(&self) -> usize {
+            512
+        }
+
+        fn score_frame(&mut self, frame: &[f32]) -> Result<f32, VadError> {
+            assert_eq!(frame.len(), 512);
+            self.scored.push(frame.to_vec());
+            self.script.pop_front().unwrap_or(Ok(0.0))
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    fn chunk_pipeline(probabilities: &[f32]) -> SelfPipeline<RecordingEngine, StubTranscriber> {
+        let gating = VadGating::new(
+            RecordingEngine::scripted(probabilities),
+            VadGatingConfig::self_capture(1),
+        )
+        .unwrap();
+        SelfPipeline::new(gating, StubTranscriber, "en")
+    }
+
+    fn self_chunk(
+        epoch: u64,
+        first_sample: u64,
+        sample_rate: u32,
+        samples: Vec<f32>,
+    ) -> AudioChunk {
+        AudioChunk {
+            source: AudioSource::SelfSource,
+            capture_epoch: epoch,
+            first_sample,
+            sample_rate,
+            discontinuity: false,
+            samples,
+        }
+    }
+
+    #[test]
+    fn native_rate_chunks_seal_on_hangover_and_flush() {
+        let mut pipeline = chunk_pipeline(&[0.99, 0.0]);
+        let first = pipeline
+            .push_chunk(self_chunk(4, 0, TARGET_SAMPLE_RATE, vec![0.5; 1024]))
+            .unwrap();
+        assert_eq!(first.len(), 1, "one onset frame plus one hangover frame");
+        assert_eq!(first[0].report.text, "en:1024");
+        // A partial trailing frame is scored zero-padded by the EOF flush.
+        pipeline
+            .push_chunk(self_chunk(4, 1024, TARGET_SAMPLE_RATE, vec![0.5; 100]))
+            .unwrap();
+        pipeline.gating_mut().engine_mut().script.extend([Ok(0.99)]);
+        let flushed = pipeline.flush().unwrap();
+        assert_eq!(flushed.len(), 1);
+        // 1024-sample pre-roll ring from before the onset plus the 512-sample
+        // zero-padded tail frame.
+        assert_eq!(flushed[0].report.text, "en:1536");
+        assert_eq!(pipeline.capture_epoch(), Some(4));
+    }
+
+    #[test]
+    fn native_rate_48khz_chunks_match_the_one_shot_resample() {
+        let source: Vec<f32> = (0..48_000)
+            .map(|index| (index as f32 * 0.01).sin() * 0.5)
+            .collect();
+        let expected = crate::resample::resample(&source, 48_000).unwrap();
+        let mut pipeline = chunk_pipeline(&[]);
+        for (index, part) in source.chunks(7_321).enumerate() {
+            pipeline
+                .push_chunk(self_chunk(1, (index * 7_321) as u64, 48_000, part.to_vec()))
+                .unwrap();
+        }
+        pipeline.flush().unwrap();
+        let flat: Vec<f32> = pipeline
+            .gating()
+            .engine()
+            .scored
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(flat.len(), expected.len().div_ceil(512) * 512);
+        assert_eq!(&flat[..expected.len()], &expected[..]);
+    }
+
+    #[test]
+    fn discontinuity_seals_pre_gap_speech_and_keeps_the_triggering_chunk() {
+        let mut pipeline = chunk_pipeline(&[0.99, 0.99, 0.99]);
+        // 512 samples of speech open utterance 1.
+        pipeline
+            .push_chunk(self_chunk(1, 0, TARGET_SAMPLE_RATE, vec![0.5; 512]))
+            .unwrap();
+        let mut flagged = self_chunk(1, 512, TARGET_SAMPLE_RATE, vec![0.5; 1024]);
+        flagged.discontinuity = true;
+        let completed = pipeline.push_chunk(flagged).unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].report.text, "en:512");
+        // The triggering chunk's 1024 samples started a fresh utterance.
+        let flushed = pipeline.flush().unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].report.text, "en:1024");
+
+        // A sample-rate change within the same epoch behaves identically.
+        let mut pipeline = chunk_pipeline(&[0.99, 0.99, 0.99, 0.99]);
+        pipeline
+            .push_chunk(self_chunk(1, 0, TARGET_SAMPLE_RATE, vec![0.5; 1024]))
+            .unwrap();
+        let completed = pipeline
+            .push_chunk(self_chunk(1, 1024, 48_000, vec![0.5; 3_072]))
+            .unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].report.text, "en:1024");
+        let flushed = pipeline.flush().unwrap();
+        assert_eq!(flushed.len(), 1);
+        // 3072 samples at 48 kHz = 1024 at 16 kHz, one full frame + tail.
+        assert_eq!(flushed[0].report.text, "en:1024");
+    }
+
+    #[test]
+    fn failed_discontinuity_seal_does_not_drop_the_new_epoch_chunk() {
+        let gating = VadGating::new(
+            RecordingEngine::scripted(&[0.99, 0.99, 0.0, 0.99, 0.99]),
+            VadGatingConfig::self_capture(1),
+        )
+        .unwrap();
+        let mut pipeline = SelfPipeline::new(gating, FailFirstTranscriber { calls: 0 }, "en");
+        pipeline
+            .push_chunk(self_chunk(1, 0, TARGET_SAMPLE_RATE, vec![0.5; 1024]))
+            .unwrap();
+        let error = pipeline
+            .push_chunk(self_chunk(2, 0, TARGET_SAMPLE_RATE, vec![0.5; 1024]))
+            .unwrap_err();
+        assert!(error.error.contains("ASR failed for utterance 1"));
+        assert!(error.completed.is_empty());
+        let completed = pipeline.flush().unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].utterance_id, 2);
+        assert_eq!(completed[0].report.text, "en:1024");
+    }
+
+    #[test]
+    fn rollover_seals_at_the_cap_and_preserves_unscored_carry() {
+        let mut pipeline = chunk_pipeline(&[0.99; 8]).with_max_utterance_samples(2048);
+        let mut first = vec![0.5; 4 * 512];
+        first.extend([0.7; 200]);
+        let sealed = pipeline
+            .push_chunk(self_chunk(1, 0, TARGET_SAMPLE_RATE, first))
+            .unwrap();
+        assert_eq!(sealed.len(), 1);
+        assert_eq!(sealed[0].report.text, "en:2048");
+
+        let mut second = vec![0.8; 312];
+        second.extend([0.5; 2 * 512]);
+        assert!(
+            pipeline
+                .push_chunk(self_chunk(1, 2248, TARGET_SAMPLE_RATE, second))
+                .unwrap()
+                .is_empty()
+        );
+        let mut carried = vec![0.7; 200];
+        carried.extend([0.8; 312]);
+        assert_eq!(pipeline.gating().engine().scored[4], carried);
+        let flushed = pipeline.flush().unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].utterance_id, 2);
+        assert_eq!(flushed[0].report.text, "en:1536");
+    }
+
+    #[test]
+    fn a_non_self_chunk_is_rejected_without_touching_state() {
+        let mut pipeline = chunk_pipeline(&[0.99, 0.0]);
+        let mut wrong = self_chunk(1, 0, TARGET_SAMPLE_RATE, vec![0.5; 1024]);
+        wrong.source = AudioSource::Peer;
+        let error = pipeline.push_chunk(wrong).unwrap_err();
+        assert!(error.error.contains("non-self"));
+        assert_eq!(pipeline.capture_epoch(), None);
+        let completed = pipeline
+            .push_chunk(self_chunk(1, 0, TARGET_SAMPLE_RATE, vec![0.5; 1024]))
+            .unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].report.text, "en:1024");
     }
 
     #[test]

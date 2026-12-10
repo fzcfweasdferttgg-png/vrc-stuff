@@ -182,6 +182,20 @@ pub trait FrameEngine {
     fn reset(&mut self);
 }
 
+impl<T: FrameEngine + ?Sized> FrameEngine for Box<T> {
+    fn frame_samples(&self) -> usize {
+        (**self).frame_samples()
+    }
+
+    fn score_frame(&mut self, frame: &[f32]) -> Result<f32, VadError> {
+        (**self).score_frame(frame)
+    }
+
+    fn reset(&mut self) {
+        (**self).reset();
+    }
+}
+
 /// The shared Silero GGUF, loaded once per model key on CPU.
 pub struct VadModel {
     model: Model,

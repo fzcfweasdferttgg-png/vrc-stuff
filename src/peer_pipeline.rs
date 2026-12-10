@@ -50,17 +50,15 @@ use std::path::Path;
 
 use transcribe_cpp::CancelToken;
 
+use crate::chunk_stream::ChunkStream;
 use crate::domain::{AudioChunk, AudioSource};
-use crate::resample::{StreamingResampler, TARGET_SAMPLE_RATE};
+use crate::resample::TARGET_SAMPLE_RATE;
 use crate::self_pipeline::{SpeechTranscriber, TranslationStage, UtteranceTranslation};
 use crate::transcribe::{BackendSelection, GgufModel, TranscriptionReport};
 use crate::translate::TranslationError;
-use crate::utterance::{
-    Assembled, UtteranceAssembler, finish_batch_failures, record_batch_failure,
-};
+use crate::utterance::{Assembled, finish_batch_failures, record_batch_failure};
 use crate::vad_runtime::{
-    FrameEngine, SpeechEndReason, VadEvent, VadFailure, VadGating, VadGatingConfig, VadModel,
-    VadSessionEngine,
+    FrameEngine, VadEvent, VadFailure, VadGating, VadGatingConfig, VadModel, VadSessionEngine,
 };
 
 /// Default cap on one peer utterance's audio: 30 s at 16 kHz, the ASR
@@ -108,29 +106,19 @@ impl std::fmt::Display for PeerPipelineError {
 impl std::error::Error for PeerPipelineError {}
 
 pub struct PeerPipeline<E: FrameEngine, T: SpeechTranscriber> {
-    gating: VadGating<E>,
+    stream: ChunkStream<E>,
     transcriber: T,
     language: String,
     translation: Option<TranslationStage>,
-    assembler: UtteranceAssembler,
-    resampler: Option<StreamingResampler>,
-    epoch: Option<u64>,
-    sample_rate: Option<u32>,
-    max_utterance_samples: usize,
 }
 
 impl<E: FrameEngine, T: SpeechTranscriber> PeerPipeline<E, T> {
     pub fn new(gating: VadGating<E>, transcriber: T, language: impl Into<String>) -> Self {
         Self {
-            gating,
+            stream: ChunkStream::new(gating, MAX_PEER_UTTERANCE_SAMPLES, "peer"),
             transcriber,
             language: language.into(),
             translation: None,
-            assembler: UtteranceAssembler::default(),
-            resampler: None,
-            epoch: None,
-            sample_rate: None,
-            max_utterance_samples: MAX_PEER_UTTERANCE_SAMPLES,
         }
     }
 
@@ -145,17 +133,17 @@ impl<E: FrameEngine, T: SpeechTranscriber> PeerPipeline<E, T> {
     /// Override the utterance-length cap (see the module docs). Primarily
     /// for deterministic tests and future tuning.
     pub fn with_max_utterance_samples(mut self, max_utterance_samples: usize) -> Self {
-        self.max_utterance_samples = max_utterance_samples.max(1);
+        self.stream.set_max_utterance_samples(max_utterance_samples);
         self
     }
 
     /// The capture epoch currently being consumed, if any.
     pub fn capture_epoch(&self) -> Option<u64> {
-        self.epoch
+        self.stream.epoch()
     }
 
     pub fn gating(&self) -> &VadGating<E> {
-        &self.gating
+        self.stream.gating()
     }
 
     /// Resample one peer chunk to 16 kHz mono, score it through the peer
@@ -177,52 +165,25 @@ impl<E: FrameEngine, T: SpeechTranscriber> PeerPipeline<E, T> {
         }
         let mut completed = Vec::new();
         let mut failures: Vec<String> = Vec::new();
-        if self.epoch != Some(chunk.capture_epoch)
-            || chunk.discontinuity
-            || self.sample_rate != Some(chunk.sample_rate)
-        {
-            // A failed seal must not drop the triggering chunk: the chunk
-            // belongs to the new epoch and is processed below.
-            if let Err(error) = self.seal_for_discontinuity(&mut completed) {
+        if let Some((audio_epoch, event)) = self.stream.check_discontinuity(&chunk) {
+            let sealed = self.consume(vec![event], audio_epoch, &mut completed);
+            self.stream.clear_assembler();
+            if let Err(error) = sealed {
                 failures.push(error);
             }
-            self.epoch = Some(chunk.capture_epoch);
-            self.sample_rate = Some(chunk.sample_rate);
         }
-        if self.resampler.is_none() {
-            match StreamingResampler::new(chunk.sample_rate) {
-                Ok(resampler) => self.resampler = Some(resampler),
-                Err(error) => {
-                    failures.push(format!("could not create the peer resampler: {error}"));
-                    return Err(PeerPipelineError {
-                        error: failures.join("; "),
-                        completed,
-                    });
-                }
-            }
-        }
-        let Some(resampler) = self.resampler.as_mut() else {
-            // Unreachable after the initialization above; kept panic-free.
-            failures.push("the peer resampler is unavailable".into());
-            return Err(PeerPipelineError {
-                error: failures.join("; "),
-                completed,
-            });
-        };
-        let resampled = match resampler.push(&chunk.samples) {
+        let resampled = match self.stream.resample(&chunk.samples, chunk.sample_rate) {
             Ok(resampled) => resampled,
             Err(error) => {
-                // The resampler rejects non-finite audio before any state
-                // changes, so the stream stays usable after this error.
-                failures.push(format!("peer audio resampling failed: {error}"));
+                failures.push(error);
                 return Err(PeerPipelineError {
                     error: failures.join("; "),
                     completed,
                 });
             }
         };
-        let epoch = chunk.capture_epoch;
-        match self.gating.push_samples(&resampled) {
+        let epoch = self.stream.epoch().unwrap_or_default();
+        match self.stream.gating_mut().push_samples(&resampled) {
             Ok(events) => {
                 if let Err(error) = self.consume(events, epoch, &mut completed) {
                     failures.push(error);
@@ -241,7 +202,9 @@ impl<E: FrameEngine, T: SpeechTranscriber> PeerPipeline<E, T> {
                 });
             }
         }
-        if let Err(error) = self.rollover(&mut completed) {
+        if let Some((epoch, event)) = self.stream.rollover()
+            && let Err(error) = self.consume(vec![event], epoch, &mut completed)
+        {
             failures.push(error);
         }
         if failures.is_empty() {
@@ -263,26 +226,20 @@ impl<E: FrameEngine, T: SpeechTranscriber> PeerPipeline<E, T> {
     /// discontinuity seal.
     pub fn flush(&mut self) -> Result<Vec<PeerTranscript>, PeerPipelineError> {
         let mut completed = Vec::new();
-        let epoch = self.epoch.unwrap_or_default();
-        if let Some(resampler) = self.resampler.take() {
-            match resampler.finish() {
-                Ok(tail) => match self.gating.push_samples(&tail) {
-                    Ok(events) => {
-                        if let Err(error) = self.consume(events, epoch, &mut completed) {
-                            return Err(PeerPipelineError { error, completed });
-                        }
+        let epoch = self.stream.epoch().unwrap_or_default();
+        match self.stream.finish_resampler() {
+            Ok(Some(tail)) => match self.stream.gating_mut().push_samples(&tail) {
+                Ok(events) => {
+                    if let Err(error) = self.consume(events, epoch, &mut completed) {
+                        return Err(PeerPipelineError { error, completed });
                     }
-                    Err(failure) => return Err(self.salvage(failure, epoch, completed)),
-                },
-                Err(error) => {
-                    return Err(PeerPipelineError {
-                        error: format!("peer audio resampling failed: {error}"),
-                        completed,
-                    });
                 }
-            }
+                Err(failure) => return Err(self.salvage(failure, epoch, completed)),
+            },
+            Ok(None) => {}
+            Err(error) => return Err(PeerPipelineError { error, completed }),
         }
-        match self.gating.flush() {
+        match self.stream.gating_mut().flush() {
             Ok(events) => {
                 if let Err(error) = self.consume(events, epoch, &mut completed) {
                     return Err(PeerPipelineError { error, completed });
@@ -297,58 +254,7 @@ impl<E: FrameEngine, T: SpeechTranscriber> PeerPipeline<E, T> {
     /// epoch tracking. Owner-initiated teardown; the discontinuity path in
     /// [`Self::push_chunk`] is the one that preserves pre-gap speech.
     pub fn reset(&mut self) {
-        self.gating.reset();
-        self.assembler.reset();
-        self.resampler = None;
-        self.epoch = None;
-        self.sample_rate = None;
-    }
-
-    /// Discontinuity rule: seal the active utterance (pre-gap audio) as
-    /// [`SpeechEndReason::SourceDiscontinuity`] and transcribe it, then
-    /// reset every stream state so no audio crosses the gap. The sealed
-    /// transcript is stamped with the epoch its audio belongs to. A
-    /// transcription failure comes back as a plain error string with the
-    /// completions left in `completed`, so the caller can still process the
-    /// chunk that triggered the discontinuity.
-    fn seal_for_discontinuity(
-        &mut self,
-        completed: &mut Vec<PeerTranscript>,
-    ) -> Result<(), String> {
-        // The sealed audio belongs to the epoch that is ending; with no
-        // previous epoch no utterance can be active, so the stamp is unused.
-        let audio_epoch = self.epoch.unwrap_or_default();
-        let event = self
-            .gating
-            .seal_active(SpeechEndReason::SourceDiscontinuity);
-        let result = match event {
-            Some(event) => self.consume(vec![event], audio_epoch, completed),
-            None => Ok(()),
-        };
-        // seal_active already reset the gating. Reset the rest even when
-        // transcription failed, so a failure cannot leave stream state that
-        // would mix audio across the gap; any desynced assembler leftover is
-        // dropped (its desync was already reported).
-        self.assembler.reset();
-        self.resampler = None;
-        self.epoch = None;
-        self.sample_rate = None;
-        result
-    }
-
-    /// Utterance-length cap: seal and transcribe the open utterance when it
-    /// reaches `max_utterance_samples`; capture then continues fresh. The
-    /// continuing seal preserves the VAD's unscored partial-frame carry, so
-    /// pushed-but-unscored audio lands in the next utterance.
-    fn rollover(&mut self, completed: &mut Vec<PeerTranscript>) -> Result<(), String> {
-        if self.assembler.buffered_samples() < self.max_utterance_samples {
-            return Ok(());
-        }
-        if let Some(event) = self.gating.seal_active_continuing() {
-            let epoch = self.epoch.unwrap_or_default();
-            self.consume(vec![event], epoch, completed)?;
-        }
-        Ok(())
+        self.stream.reset();
     }
 
     /// Consume whatever the failed VAD batch emitted before the failure (the
@@ -387,8 +293,9 @@ impl<E: FrameEngine, T: SpeechTranscriber> PeerPipeline<E, T> {
     ) -> Result<(), String> {
         let mut failures: Vec<String> = Vec::new();
         let mut suppressed_failures = 0;
+        let (_, assembler) = self.stream.parts();
         for event in events {
-            match self.assembler.push(event) {
+            match assembler.push(event) {
                 Assembled::Pending => {}
                 Assembled::Desync(message) => {
                     record_batch_failure(&mut failures, &mut suppressed_failures, message);
@@ -468,6 +375,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::vad_runtime::SpeechEndReason;
     use crate::vad_runtime::VadError;
     use std::collections::VecDeque;
 

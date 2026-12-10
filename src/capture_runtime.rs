@@ -1,46 +1,46 @@
 //! The composition root's capture runtime: typed Start/Stop intents drive
-//! the real peer path — native helper → [`PeerCaptureAdapter`] →
-//! [`PeerPipeline`] — on one owned worker thread, and every result flows
-//! back to the application session as typed [`CaptureEvent`]s.
+//! one combined self + peer capture run — default microphone through
+//! [`MicCapture`] and/or the native peer helper through [`PeerCaptureAdapter`],
+//! feeding independent [`SelfPipeline`] / [`PeerPipeline`] instances — on one
+//! owned worker thread. Every result flows back to the application session as
+//! typed [`CaptureEvent`]s.
 //!
 //! The GUI boundary is structural (`docs/architecture.md`): views and
 //! [`UiSession`](crate::application::UiSession) never own capture, model,
 //! provider, or overlay lifecycle. This module is the other half of that
 //! boundary. The composition root builds one [`CaptureRuntime`] with a
-//! [`PeerRunFactory`] and hands the UI its [`CaptureClient`] — the single
+//! [`CaptureRunFactory`] and hands the UI its [`CaptureClient`] — the single
 //! owner of the bounded channel ends, not cloneable — and the client
 //! reconciles the worker with the session's published pipeline state:
 //!
 //! - `Starting` sends one bounded `Start` command carrying a
-//!   [`PeerRunConfig`] read from the published snapshot; `Stopping` sends one
-//!   `Stop`. Repeated syncs never queue a duplicate, so Start/Stop are
+//!   [`CaptureRunConfig`] read from the published snapshot; `Stopping` sends
+//!   one `Stop`. Repeated syncs never queue a duplicate, so Start/Stop are
 //!   idempotent and there is never more than one worker or one run.
-//! - The worker builds the run (verified VAD, shared ASR acquire, optional
-//!   translation stage) before capture starts, so a model failure never
-//!   captures audio. It then polls capture, feeds the pipeline, and
-//!   publishes transcripts, sanitized errors, and lifecycle outcomes over a
-//!   bounded channel; a full channel backpressures the worker, and a
-//!   disconnected UI tears the run down. Every successfully published event
-//!   wakes the UI through the installed [`WakeFn`] so a resting window pumps
-//!   immediately; backpressure retries never wake.
-//! - Teardown is bounded and lossless: the helper stop drains its stop-time
-//!   tail into the chunk queue (existing adapter contract), the pipeline is
-//!   flushed, and auxiliary workers (the VRChat scene tailer) are shut down
-//!   before `Stopped` is published. The worst-case wait is the existing
-//!   helper stop timeout plus one in-flight ASR inference (the runtime's
-//!   inference timeout); nothing blocks forever.
+//! - The worker prepares every enabled ASR model (sharing equal
+//!   [`ModelKey`](crate::domain::ModelKey)s through [`AsrRuntimes`]), one
+//!   verified VAD model with independent self/peer gating sessions, and any
+//!   opt-in translation stages BEFORE either capture source starts. A failure
+//!   in either channel fails `Start` without capturing audio; a source that
+//!   fails to open after the other started tears the first one down.
+//! - The worker then polls both sources, routes each [`AudioChunk`] by its
+//!   `AudioSource`, and publishes transcripts, sanitized errors, diagnostics,
+//!   and lifecycle outcomes over a bounded channel; a full channel
+//!   backpressures the worker, and a disconnected UI tears the run down.
+//!   Every successfully published event wakes the UI through the installed
+//!   [`WakeFn`] so a resting window pumps immediately; backpressure retries
+//!   never wake.
+//! - Teardown is bounded and lossless: microphone callbacks are paused FIRST,
+//!   then both the microphone queue and the peer helper's stop-time tail are
+//!   drained into their pipelines, resamplers/VAD/ASR are flushed, completed
+//!   transcripts are published, and the single VRChat scene tailer (if any)
+//!   is shut down before `Stopped` is published.
 //!
-//! Translation follows the existing peer policy exactly: disabled means no
-//! stage, no provider, no network, and no VRChat log is ever read; enabled
-//! builds the peer [`TranslationStage`](crate::self_pipeline::TranslationStage)
-//! from the portable settings/secrets files with the shared in-memory
-//! history, attaches the read-only scene seam only when providers are
-//! actually configured, and publishes sanitized errors. Peer output is never
-//! routed to OSC.
-//!
-//! The shared [`AsrRuntimes`] registry is injected by the composition root,
-//! so a later self channel acquiring the same `ModelKey` shares the loaded
-//! model instead of duplicating it.
+//! Translation follows the existing policy: disabled means no stage, no
+//! provider, no network, and no VRChat log is ever read. Enabled builds only
+//! the stages for enabled sources, loading providers and prompt resources at
+//! most once per run behind narrow `Arc` handles and sharing one bounded
+//! in-memory [`TranslationHistory`]. Peer output is never routed to OSC.
 
 use std::collections::VecDeque;
 use std::io;
@@ -52,23 +52,32 @@ use std::time::Duration;
 
 use crate::application::{CaptureEvent, LogLevel, PipelineState, TranscriptEntry, UiSnapshot};
 use crate::asr_runtime::{AsrHandle, AsrRuntimes, model_key};
-use crate::domain::{AudioChunk, AudioSource};
+use crate::cpal_input::{DEFAULT_QUEUE_CHUNKS as MIC_QUEUE_CHUNKS, MicCapture};
+use crate::domain::{AudioChunk, AudioSource, ModelKey};
 use crate::paths::AppPaths;
-use crate::peer_capture::{PeerCaptureAdapter, PeerPoll, PeerRunEnd};
+use crate::peer_capture::{
+    PeerCaptureAdapter, PeerCaptureHelperFactory, PeerCaptureTarget, PeerPoll, PeerRunEnd,
+};
 use crate::peer_native::{
     NativePeerFactory, NativeProcessSnapshotPort, detect_platform_support, peer_helper_path,
 };
-use crate::peer_pipeline::{PeerPipeline, PeerPipelineError, PeerTranscript};
-use crate::peer_resolver::PeerResolver;
-use crate::prompt::InputChannel;
+use crate::peer_pipeline::{PeerPipeline, PeerTranscript};
+use crate::peer_resolver::{PeerResolver, ProcessSnapshotPort};
+use crate::prompt::{InputChannel, PromptSet};
+use crate::scene::SceneSnapshotProvider;
 use crate::scene_log::{SceneLogConfig, SceneLogWorker, default_vrchat_log_directory};
-use crate::self_pipeline::default_vad_path;
+use crate::self_pipeline::{
+    PipelineError, SelfPipeline, TranslationStage, UtteranceTranscript, default_vad_path,
+};
 use crate::transcribe::BackendSelection;
 use crate::translation_history::TranslationHistory;
 use crate::translation_providers::{
-    OptionalProviders, build_translation_stage, load_optional_translation_providers,
+    LoadedTranslationProviders, OptionalProviders, build_shared_translation_stage,
+    load_optional_translation_providers,
 };
-use crate::vad_runtime::{VadGatingConfig, VadModel, VadSessionEngine};
+use crate::vad_runtime::{
+    FrameEngine, VAD_LOW_LATENCY_HANGOVER_MS, VadGating, VadGatingConfig, VadModel,
+};
 
 /// Bound of the command channel: one queued command is enough because the
 /// session gates transitions, so a second Start or Stop is never valid while
@@ -87,84 +96,112 @@ const IDLE_POLL: Duration = Duration::from_millis(50);
 const RUN_POLL: Duration = Duration::from_millis(10);
 
 /// The catalog id of the first ASR artifact (Whisper large-v3-turbo), used
-/// when the peer channel has no model selected. Must match
+/// when a channel has no model selected. Must match
 /// `model_catalog::ModelDefinition::by_id`.
 pub const DEFAULT_ASR_MODEL: &str = "whisper-large-v3-turbo";
 
-/// The start failure reported when only the self channel is enabled: this
-/// increment wires the peer path, and pretending to capture the microphone
-/// would be worse than a clear error.
-const PEER_ONLY_MESSAGE: &str =
-    "self capture is not wired in this build yet; enable the peer channel to capture VRChat audio";
-
-/// Everything one peer run needs, read from the published snapshot when the
-/// session enters `Starting`. Source language stays manually selected; the
-/// translation stage is built only when the snapshot says translation is
-/// enabled, so a disabled translation never starts a provider or network
-/// path.
+/// One enabled channel's configuration, read from the published snapshot.
+/// Source language stays manually selected; `translation_target` is `Some`
+/// only when translation is enabled in the snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PeerRunConfig {
-    pub peer_enabled: bool,
-    pub self_enabled: bool,
+pub struct ChannelRunConfig {
     pub source_language: String,
     /// Catalog artifact id; `None` resolves to [`DEFAULT_ASR_MODEL`].
     pub model: Option<String>,
-    pub translation: Option<PeerTranslationConfig>,
+    pub translation_target: Option<String>,
 }
 
-/// The opt-in peer translation configuration.
+/// Everything one combined self + peer run needs, read from the published
+/// snapshot when the session enters `Starting`. A `None` channel is disabled:
+/// self-only never resolves or starts the peer helper, and peer-only never
+/// opens a microphone.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PeerTranslationConfig {
-    pub target_language: String,
+pub struct CaptureRunConfig {
+    pub self_channel: Option<ChannelRunConfig>,
+    pub peer_channel: Option<ChannelRunConfig>,
 }
 
-impl PeerRunConfig {
-    fn from_snapshot(snapshot: &UiSnapshot) -> Self {
+impl CaptureRunConfig {
+    pub fn from_snapshot(snapshot: &UiSnapshot) -> Self {
+        let translation = snapshot.translation.enabled;
+        let channel =
+            |enabled: bool, source: &crate::application::ChannelSnapshot, target: &str| {
+                enabled.then(|| ChannelRunConfig {
+                    source_language: source.source_language.clone().unwrap_or_default(),
+                    model: source.model.clone(),
+                    translation_target: translation.then(|| target.to_owned()),
+                })
+            };
         Self {
-            peer_enabled: snapshot.peer_channel.enabled,
-            self_enabled: snapshot.self_channel.enabled,
-            source_language: snapshot
-                .peer_channel
-                .source_language
-                .clone()
-                .unwrap_or_default(),
-            model: snapshot.peer_channel.model.clone(),
-            translation: snapshot.translation.enabled.then(|| PeerTranslationConfig {
-                target_language: snapshot.translation.peer_target.clone(),
-            }),
+            self_channel: channel(
+                snapshot.self_channel.enabled,
+                &snapshot.self_channel,
+                &snapshot.translation.self_target,
+            ),
+            peer_channel: channel(
+                snapshot.peer_channel.enabled,
+                &snapshot.peer_channel,
+                &snapshot.translation.peer_target,
+            ),
         }
     }
 }
 
 /// One command to the capture worker.
 enum CaptureCommand {
-    Start(PeerRunConfig),
+    Start(CaptureRunConfig),
     Stop,
 }
 
-/// One built peer run: the capture adapter plus the pipeline, driven by the
-/// worker. The trait keeps the runtime testable with scripted fakes and
-/// keeps concrete adapters out of the worker loop.
-pub trait PeerRun: Send {
-    /// Nonblocking capture poll: drain helper events into chunks.
-    fn poll(&mut self) -> PeerPoll;
-    /// Feed one chunk through resampling, VAD, and ASR.
-    fn push_chunk(&mut self, chunk: AudioChunk) -> Result<Vec<PeerTranscript>, PeerPipelineError>;
-    /// Stop capture; the helper's stop-time tail lands in the chunk queue.
-    fn stop(&mut self) -> Option<PeerRunEnd>;
-    /// Drain queued chunks, including the stop-time tail.
+/// A pipeline failure carrying every utterance completed before the failure.
+#[derive(Debug, PartialEq)]
+pub struct RunPipelineError {
+    pub error: String,
+    pub completed: Vec<TranscriptEntry>,
+}
+
+/// Outcome of one nonblocking poll across the enabled capture sources.
+#[derive(Debug, Default)]
+pub struct CapturePoll {
+    pub chunks: Vec<AudioChunk>,
+    pub peer_end: Option<PeerRunEnd>,
+    /// Sanitized non-fatal diagnostics (for example microphone queue loss).
+    pub warnings: Vec<String>,
+}
+
+/// Outcome of stopping the enabled capture sources.
+#[derive(Debug, Default)]
+pub struct CaptureStop {
+    pub peer_end: Option<PeerRunEnd>,
+    pub warnings: Vec<String>,
+}
+
+/// One built capture run: the enabled capture adapters plus their pipelines,
+/// driven by the single worker. The trait keeps the runtime testable with
+/// scripted fakes and keeps concrete adapters out of the worker loop.
+pub trait CaptureRun: Send {
+    /// Nonblocking capture poll: drain both sources' bounded queues.
+    fn poll(&mut self) -> CapturePoll;
+    /// Route one chunk by `AudioChunk::source` through its channel pipeline.
+    fn push_chunk(&mut self, chunk: AudioChunk) -> Result<Vec<TranscriptEntry>, RunPipelineError>;
+    /// Stop capture; microphone callbacks pause before the stop-time tails
+    /// are drained by [`Self::take`].
+    fn stop(&mut self) -> CaptureStop;
+    /// Drain queued chunks, including the stop-time tails.
     fn take(&mut self) -> Vec<AudioChunk>;
-    /// End of stream: flush the resampler and seal the open utterance.
-    fn flush(&mut self) -> Result<Vec<PeerTranscript>, PeerPipelineError>;
-    /// Stop auxiliary workers (the scene tailer). Bounded.
+    /// End of stream: flush resamplers and seal open utterances in both
+    /// enabled pipelines.
+    fn flush(&mut self) -> Result<Vec<TranscriptEntry>, RunPipelineError>;
+    /// Stop auxiliary workers (the single scene tailer). Bounded.
     fn shutdown(&mut self);
 }
 
-/// Builds one peer run from the published configuration. The production
-/// factory ([`native_peer_factory`]) loads the verified VAD, acquires the
-/// shared ASR handle, and wires the native helper; tests inject scripted
-/// fakes. A failure here is a start failure: capture never began.
-pub type PeerRunFactory = Box<dyn FnMut(&PeerRunConfig) -> Result<Box<dyn PeerRun>, String> + Send>;
+/// Builds one combined capture run from the published configuration. The
+/// production factory ([`native_capture_factory`]) prepares models, VAD
+/// sessions, and optional translation before opening capture; tests inject
+/// scripted fakes. A failure here is a start failure: no capture survives.
+pub type CaptureRunFactory =
+    Box<dyn FnMut(&CaptureRunConfig) -> Result<Box<dyn CaptureRun>, String> + Send>;
 
 /// The wake callback a UI installs so a published event rouses a resting
 /// window. Defined generically (the Rune `Waker` is exactly this shape) so
@@ -237,7 +274,7 @@ pub struct CaptureRuntime {
 impl CaptureRuntime {
     /// Spawn the worker over `factory` and return the runtime plus the UI
     /// side's client. The only fallible step is the thread spawn.
-    pub fn new(factory: PeerRunFactory) -> io::Result<(Self, CaptureClient)> {
+    pub fn new(factory: CaptureRunFactory) -> io::Result<(Self, CaptureClient)> {
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -346,7 +383,7 @@ impl CaptureClient {
                 self.start_outstanding = true;
                 match &mut self.backend {
                     Backend::Worker { commands, .. } => {
-                        let config = PeerRunConfig::from_snapshot(snapshot);
+                        let config = CaptureRunConfig::from_snapshot(snapshot);
                         match commands.try_send(CaptureCommand::Start(config)) {
                             Ok(()) => {}
                             // A queued command from the previous cycle is
@@ -425,24 +462,22 @@ const PUBLISH_RETRY: Duration = Duration::from_millis(20);
 
 /// The worker thread: one run at a time, commands only between runs, so
 /// there is never a duplicate worker or a second concurrent run.
-fn worker_main(mut factory: PeerRunFactory, commands: Receiver<CaptureCommand>, sink: EventSink) {
+fn worker_main(
+    mut factory: CaptureRunFactory,
+    commands: Receiver<CaptureCommand>,
+    sink: EventSink,
+) {
     while !sink.shutdown.load(Ordering::SeqCst) {
         match commands.recv_timeout(IDLE_POLL) {
             Ok(CaptureCommand::Start(config)) => {
                 if sink.shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                if !config.peer_enabled {
-                    if !sink.publish(CaptureEvent::StartFailed(PEER_ONLY_MESSAGE.to_owned())) {
-                        break;
-                    }
-                    continue;
-                }
                 match factory(&config) {
                     Ok(mut run) => {
                         if !sink.publish(CaptureEvent::Started) {
                             // The UI is gone: tear the fresh run down and exit.
-                            run.stop();
+                            let _ = run.stop();
                             run.shutdown();
                             break;
                         }
@@ -471,11 +506,11 @@ fn worker_main(mut factory: PeerRunFactory, commands: Receiver<CaptureCommand>, 
     }
 }
 
-/// One capture run: poll, feed the pipeline, and publish until a stop is
+/// One capture run: poll, feed the pipelines, and publish until a stop is
 /// requested or the run ends, then tear down losslessly. Returns false when
 /// the UI is gone (a send failed) so the worker exits after teardown.
 fn run_capture(
-    run: &mut dyn PeerRun,
+    run: &mut dyn CaptureRun,
     commands: &Receiver<CaptureCommand>,
     sink: &EventSink,
 ) -> bool {
@@ -494,58 +529,49 @@ fn run_capture(
             break;
         }
         let poll = run.poll();
+        if !publish_warnings(&poll.warnings, sink) {
+            return false;
+        }
         for chunk in poll.chunks {
             if !push_chunk(run, chunk, sink) {
                 return false;
             }
         }
-        if poll.run_end.is_some() {
-            run_end = poll.run_end;
+        if poll.peer_end.is_some() {
+            run_end = poll.peer_end;
             break;
         }
         thread::sleep(RUN_POLL);
     }
-    // Teardown mirrors the bounded CLI smoke: drain what arrived between the
-    // last poll and the stop, stop the helper (its stop-time tail lands in
-    // the queue), drain that tail, then flush the pipeline. Captured audio
-    // is never discarded silently.
+    // Teardown is lossless: drain what arrived between the last poll and the
+    // stop, stop both sources (pausing microphone callbacks first so their
+    // stop-time tails land in the queues), drain those tails, then flush the
+    // pipelines. Captured audio is never discarded silently.
     let poll = run.poll();
+    if !publish_warnings(&poll.warnings, sink) {
+        return false;
+    }
     for chunk in poll.chunks {
         if !push_chunk(run, chunk, sink) {
             return false;
         }
     }
     if run_end.is_none() {
-        run_end = poll.run_end;
+        run_end = poll.peer_end;
     }
-    let stop_end = run.stop();
+    let stop = run.stop();
+    if !publish_warnings(&stop.warnings, sink) {
+        return false;
+    }
     for chunk in run.take() {
         if !push_chunk(run, chunk, sink) {
             return false;
         }
     }
     if run_end.is_none() {
-        run_end = stop_end;
+        run_end = stop.peer_end;
     }
-    match run.flush() {
-        Ok(transcripts) => {
-            for transcript in transcripts {
-                if !sink.publish(transcript_event(transcript)) {
-                    return false;
-                }
-            }
-        }
-        Err(error) => {
-            for transcript in error.completed {
-                if !sink.publish(transcript_event(transcript)) {
-                    return false;
-                }
-            }
-            if !sink.publish(CaptureEvent::Error(error.error)) {
-                return false;
-            }
-        }
-    }
+    publish_pipeline_result(run.flush(), sink);
     run.shutdown();
     if stop_requested || sink.shutdown.load(Ordering::SeqCst) {
         // A requested stop is a clean end even when the drained tail carried
@@ -564,29 +590,43 @@ fn run_capture(
     }
 }
 
-/// Feed one chunk through the pipeline, publishing completed transcripts
-/// and sanitized errors. A pipeline failure never ends the run: completed
-/// utterances are preserved and the error is reported beside them, matching
-/// the CLI smoke's semantics. False means the UI is gone.
-fn push_chunk(run: &mut dyn PeerRun, chunk: AudioChunk, sink: &EventSink) -> bool {
-    match run.push_chunk(chunk) {
+fn publish_warnings(warnings: &[String], sink: &EventSink) -> bool {
+    warnings
+        .iter()
+        .all(|warning| sink.publish(CaptureEvent::Log(LogLevel::Warn, warning.clone())))
+}
+
+fn publish_pipeline_result(
+    result: Result<Vec<TranscriptEntry>, RunPipelineError>,
+    sink: &EventSink,
+) -> bool {
+    match result {
         Ok(transcripts) => transcripts
             .into_iter()
-            .all(|transcript| sink.publish(transcript_event(transcript))),
+            .all(|transcript| sink.publish(CaptureEvent::Transcript(transcript))),
         Err(error) => {
             error
                 .completed
                 .into_iter()
-                .all(|transcript| sink.publish(transcript_event(transcript)))
+                .all(|transcript| sink.publish(CaptureEvent::Transcript(transcript)))
                 && sink.publish(CaptureEvent::Error(error.error))
         }
     }
 }
 
-/// Map one immutable peer transcript to the Control view's entry. A
+/// Feed one chunk through the pipeline selected by its source, publishing
+/// completed transcripts and sanitized errors. A pipeline failure never ends
+/// the run: completed utterances are preserved and the error is reported
+/// beside them, matching the CLI smoke's semantics. False means the UI is
+/// gone.
+fn push_chunk(run: &mut dyn CaptureRun, chunk: AudioChunk, sink: &EventSink) -> bool {
+    publish_pipeline_result(run.push_chunk(chunk), sink)
+}
+
+/// Map one immutable self utterance to the Control view's entry. A
 /// translation failure rides beside the source text as a sanitized error;
 /// the untranslated text is never substituted for a missing translation.
-fn transcript_event(transcript: PeerTranscript) -> CaptureEvent {
+fn self_transcript_entry(transcript: UtteranceTranscript) -> TranscriptEntry {
     let (translation, target_language, error) = match &transcript.translation {
         Some(Ok(translation)) => (
             Some(translation.text.clone()),
@@ -596,13 +636,33 @@ fn transcript_event(transcript: PeerTranscript) -> CaptureEvent {
         Some(Err(error)) => (None, None, Some(error.to_string())),
         None => (None, None, None),
     };
-    CaptureEvent::Transcript(TranscriptEntry {
+    TranscriptEntry {
+        source: AudioSource::SelfSource,
+        text: transcript.report.text,
+        translation,
+        target_language,
+        error,
+    }
+}
+
+/// Map one immutable peer transcript to the Control view's entry.
+fn peer_transcript_entry(transcript: PeerTranscript) -> TranscriptEntry {
+    let (translation, target_language, error) = match &transcript.translation {
+        Some(Ok(translation)) => (
+            Some(translation.text.clone()),
+            Some(translation.target_language.clone()),
+            None,
+        ),
+        Some(Err(error)) => (None, None, Some(error.to_string())),
+        None => (None, None, None),
+    };
+    TranscriptEntry {
         source: AudioSource::Peer,
         text: transcript.report.text,
         translation,
         target_language,
         error,
-    })
+    }
 }
 
 /// The sanitized reason a run ended on its own. Helper reasons are already
@@ -616,142 +676,579 @@ fn run_end_message(end: &PeerRunEnd) -> String {
     }
 }
 
-/// The production [`PeerRunFactory`]: verified artifact loading, the shared
-/// ASR registry, the native helper, and the opt-in translation/scene seam,
-/// all resolved from the portable [`AppPaths`]. The shared
-/// [`TranslationHistory`] lives here so every run — and a later self stage —
-/// sees one bounded in-memory context.
-pub fn native_peer_factory(paths: AppPaths, runtimes: Arc<AsrRuntimes>) -> PeerRunFactory {
-    let history = TranslationHistory::new();
-    Box::new(move |config| build_native_run(&paths, &runtimes, &history, config))
+/// Microphone poll result: newly drained chunks plus queue/host loss
+/// observed since the previous poll or stop.
+#[derive(Debug, Default)]
+pub struct MicPoll {
+    pub chunks: Vec<AudioChunk>,
+    pub dropped_chunks: u64,
+    pub stream_errors: u64,
 }
 
-/// Build one real peer run. The model loads before capture starts, so audio
-/// is never captured for a model that cannot transcribe it; every failure
-/// here is a start failure with a sanitized reason.
-fn build_native_run(
-    paths: &AppPaths,
-    runtimes: &AsrRuntimes,
-    history: &TranslationHistory,
-    config: &PeerRunConfig,
-) -> Result<Box<dyn PeerRun>, String> {
-    let artifact = config
-        .model
-        .clone()
-        .unwrap_or_else(|| DEFAULT_ASR_MODEL.to_owned());
-    // CPU is the always-available baseline; backend/device selection arrives
-    // with the Settings window. The key is what a later self channel shares.
-    let key = model_key(artifact, &BackendSelection::Cpu);
-    let transcriber = runtimes
-        .acquire(&key)
-        .map_err(|error| format!("the ASR model could not be prepared: {error}"))?;
-    let vad = VadModel::load_verified(&default_vad_path(&paths.models_dir))
-        .map_err(|error| format!("the VAD model could not be loaded: {error}"))?;
-    let gating = vad
-        .open_gating(VadGatingConfig::peer_capture())
-        .map_err(|error| format!("the peer VAD session could not start: {error}"))?;
-
-    let helper = peer_helper_path(&paths.native_dir);
-    let (translation, scene_worker) = match &config.translation {
-        // Translation disabled: no stage, no provider, no network, and no
-        // VRChat log is read.
-        None => (None, None),
-        Some(translation) => {
-            let loaded = match load_optional_translation_providers(paths)? {
-                OptionalProviders::Ready(loaded) => *loaded,
-                OptionalProviders::NotConfigured => {
-                    return Err(
-                        "translation is enabled but no providers are configured under \
-                         translation.providers in settings.json"
-                            .to_owned(),
-                    );
-                }
-                OptionalProviders::Unusable(problems) => {
-                    return Err(format!(
-                        "translation is enabled but no usable translation provider exists: {}",
-                        problems.join("; ")
-                    ));
-                }
-            };
-            for problem in &loaded.problems {
-                log::warn!("ignoring translation provider ({problem})");
-            }
-            let stage = build_translation_stage(
-                loaded,
-                &config.source_language,
-                &translation.target_language,
-                InputChannel::Peer,
-            )
-            .with_history(history.clone());
-            // The scene seam is best-effort and only exists because
-            // translation is configured: a tailer that cannot start leaves
-            // the stage without a participant count, never failing the run.
-            let (stage, worker) = match default_vrchat_log_directory() {
-                Some(log_directory) => {
-                    let snapshots = NativeProcessSnapshotPort::new(helper.clone());
-                    match SceneLogWorker::start(SceneLogConfig::new(log_directory), snapshots) {
-                        Ok(worker) => (stage.with_scene_provider(worker.provider()), Some(worker)),
-                        Err(error) => {
-                            log::warn!("the VRChat scene tailer could not start: {error}");
-                            (stage, None)
-                        }
-                    }
-                }
-                None => (stage, None),
-            };
-            (Some(stage), worker)
-        }
-    };
-
-    let resolver = PeerResolver::new(
-        NativeProcessSnapshotPort::new(helper.clone()),
-        detect_platform_support(),
-    );
-    let adapter = PeerCaptureAdapter::new(resolver, NativePeerFactory::new(helper));
-    let pipeline = PeerPipeline::new(gating, transcriber, config.source_language.clone());
-    let pipeline = match translation {
-        Some(stage) => pipeline.with_translation(stage),
-        None => pipeline,
-    };
-    Ok(Box::new(NativePeerRun {
-        adapter,
-        pipeline,
-        scene_worker,
-    }))
+/// Microphone stop result: the stop-time tail plus any remaining loss and
+/// sanitized pause error.
+#[derive(Debug, Default)]
+pub struct MicStop {
+    pub chunks: Vec<AudioChunk>,
+    pub dropped_chunks: u64,
+    pub stream_errors: u64,
+    pub pause_error: Option<String>,
 }
 
-/// The real peer run: native helper capture plus the peer pipeline, with
-/// the optional scene tailer owned alongside.
-struct NativePeerRun {
-    adapter: PeerCaptureAdapter<NativeProcessSnapshotPort, NativePeerFactory>,
-    pipeline: PeerPipeline<VadSessionEngine, AsrHandle>,
-    scene_worker: Option<SceneLogWorker>,
+/// The narrow microphone port owned by the combined native run.
+pub trait MicrophonePort: Send {
+    fn poll(&mut self) -> MicPoll;
+    /// Pause callbacks first, then drain buffered chunks including the tail.
+    fn stop(&mut self) -> MicStop;
 }
 
-impl PeerRun for NativePeerRun {
-    fn poll(&mut self) -> PeerPoll {
-        self.adapter.poll()
+/// Production microphone adapter over [`MicCapture`].
+pub struct CpalMicrophone {
+    capture: Option<MicCapture>,
+    reported_dropped: u64,
+    reported_errors: u64,
+}
+
+impl CpalMicrophone {
+    pub fn open(epoch: u64) -> Result<Self, String> {
+        let capture = MicCapture::start_default(epoch, MIC_QUEUE_CHUNKS)
+            .map_err(|error| format!("microphone capture could not start: {error}"))?;
+        Ok(Self {
+            capture: Some(capture),
+            reported_dropped: 0,
+            reported_errors: 0,
+        })
+    }
+}
+
+fn mic_loss_warning(dropped: u64, errors: u64) -> Option<String> {
+    (dropped > 0 || errors > 0).then(|| {
+        format!(
+            "microphone capture reported {dropped} dropped chunk(s) and {errors} stream error(s); affected audio is marked as a discontinuity"
+        )
+    })
+}
+
+impl MicrophonePort for CpalMicrophone {
+    fn poll(&mut self) -> MicPoll {
+        let Some(capture) = &self.capture else {
+            return MicPoll::default();
+        };
+        let dropped = capture.dropped_chunks();
+        let errors = capture.stream_errors();
+        let poll = MicPoll {
+            chunks: capture.drain(),
+            dropped_chunks: dropped.saturating_sub(self.reported_dropped),
+            stream_errors: errors.saturating_sub(self.reported_errors),
+        };
+        self.reported_dropped = dropped;
+        self.reported_errors = errors;
+        poll
     }
 
-    fn push_chunk(&mut self, chunk: AudioChunk) -> Result<Vec<PeerTranscript>, PeerPipelineError> {
-        self.pipeline.push_chunk(chunk)
+    fn stop(&mut self) -> MicStop {
+        let Some(capture) = self.capture.take() else {
+            return MicStop::default();
+        };
+        let outcome = capture.stop();
+        let stop = MicStop {
+            chunks: outcome.chunks,
+            dropped_chunks: outcome.dropped_chunks.saturating_sub(self.reported_dropped),
+            stream_errors: outcome.stream_errors.saturating_sub(self.reported_errors),
+            pause_error: outcome.pause_error,
+        };
+        self.reported_dropped = outcome.dropped_chunks;
+        self.reported_errors = outcome.stream_errors;
+        stop
+    }
+}
+
+/// The narrow peer capture port owned by the combined native run.
+pub trait PeerSource: Send {
+    fn poll(&mut self) -> PeerPoll;
+    fn stop(&mut self) -> Option<PeerRunEnd>;
+    fn take(&mut self) -> Vec<AudioChunk>;
+}
+
+impl<P, F> PeerSource for PeerCaptureAdapter<P, F>
+where
+    P: ProcessSnapshotPort + Send + 'static,
+    F: PeerCaptureHelperFactory + 'static,
+{
+    fn poll(&mut self) -> PeerPoll {
+        PeerCaptureAdapter::poll(self)
     }
 
     fn stop(&mut self) -> Option<PeerRunEnd> {
-        self.adapter.stop()
+        PeerCaptureAdapter::stop(self)
     }
 
     fn take(&mut self) -> Vec<AudioChunk> {
-        self.adapter.take()
+        PeerCaptureAdapter::take(self)
     }
+}
 
-    fn flush(&mut self) -> Result<Vec<PeerTranscript>, PeerPipelineError> {
-        self.pipeline.flush()
+/// Opens independent VAD gating sessions from one loaded VAD model.
+pub trait VadOpener: Send + Sync {
+    fn open(&self, source: AudioSource) -> Result<VadGating<Box<dyn FrameEngine + Send>>, String>;
+}
+
+struct ModelVadOpener(VadModel);
+
+impl VadOpener for ModelVadOpener {
+    fn open(&self, source: AudioSource) -> Result<VadGating<Box<dyn FrameEngine + Send>>, String> {
+        let engine = self.0.open_engine()?;
+        let config = match source {
+            AudioSource::SelfSource => VadGatingConfig::self_capture(VAD_LOW_LATENCY_HANGOVER_MS),
+            AudioSource::Peer => VadGatingConfig::peer_capture(),
+        };
+        VadGating::new(Box::new(engine), config)
+    }
+}
+
+/// Owns the VRChat scene tailer behind the translation stage's read-only
+/// snapshot provider.
+pub trait ScenePort: Send {
+    fn provider(&self) -> Arc<dyn SceneSnapshotProvider>;
+    fn shutdown(&mut self);
+}
+
+struct NativeScene(SceneLogWorker);
+
+impl ScenePort for NativeScene {
+    fn provider(&self) -> Arc<dyn SceneSnapshotProvider> {
+        self.0.provider()
     }
 
     fn shutdown(&mut self) {
-        if let Some(worker) = &mut self.scene_worker {
-            worker.shutdown();
+        self.0.shutdown();
+    }
+}
+
+/// Monotonic per-factory microphone epoch counter. Every start attempt gets
+/// a fresh epoch so audio from an earlier run can never be merged into a
+/// restarted capture (`MicCapture::start_default` requires a fresh epoch).
+/// Owned by the single capture worker's factory closure; no atomic needed.
+#[derive(Clone, Debug)]
+struct MicEpochs(u64);
+
+impl MicEpochs {
+    fn new() -> Self {
+        Self(1)
+    }
+
+    fn next(&mut self) -> u64 {
+        let epoch = self.0;
+        self.0 = self.0.saturating_add(1);
+        epoch
+    }
+}
+
+/// The side-effecting source/VAD/scene constructors used by
+/// [`build_native_run_with`]. Production wires the native adapters; tests
+/// inject deterministic hardware-free fakes.
+pub struct CaptureAdapters {
+    pub open_microphone: Box<dyn FnMut() -> Result<Box<dyn MicrophonePort>, String> + Send>,
+    pub start_peer: Box<dyn FnMut() -> Result<Box<dyn PeerSource>, String> + Send>,
+    pub load_vad: Box<dyn FnMut() -> Result<Box<dyn VadOpener>, String> + Send>,
+    pub start_scene: Box<dyn FnMut() -> Option<Box<dyn ScenePort>> + Send>,
+}
+
+impl CaptureAdapters {
+    fn native(paths: &AppPaths) -> Self {
+        let helper = peer_helper_path(&paths.native_dir);
+        let peer_helper = helper.clone();
+        let scene_helper = helper.clone();
+        let models_dir = paths.models_dir.clone();
+        let mut mic_epochs = MicEpochs::new();
+        Self {
+            open_microphone: Box::new(move || {
+                let epoch = mic_epochs.next();
+                CpalMicrophone::open(epoch).map(|mic| Box::new(mic) as Box<dyn MicrophonePort>)
+            }),
+            start_peer: Box::new(move || {
+                let resolver = PeerResolver::new(
+                    NativeProcessSnapshotPort::new(peer_helper.clone()),
+                    detect_platform_support(),
+                );
+                let mut adapter =
+                    PeerCaptureAdapter::new(resolver, NativePeerFactory::new(peer_helper.clone()));
+                adapter
+                    .start(PeerCaptureTarget::VrchatProcess)
+                    .map_err(|error| error.to_string())?;
+                Ok(Box::new(adapter) as Box<dyn PeerSource>)
+            }),
+            load_vad: Box::new(move || {
+                let path = default_vad_path(&models_dir);
+                VadModel::load_verified(&path)
+                    .map(|model| Box::new(ModelVadOpener(model)) as Box<dyn VadOpener>)
+                    .map_err(|error| format!("the VAD model could not be loaded: {error}"))
+            }),
+            start_scene: Box::new(move || {
+                let log_directory = default_vrchat_log_directory()?;
+                let snapshots = NativeProcessSnapshotPort::new(scene_helper.clone());
+                match SceneLogWorker::start(SceneLogConfig::new(log_directory), snapshots) {
+                    Ok(worker) => Some(Box::new(NativeScene(worker)) as Box<dyn ScenePort>),
+                    Err(error) => {
+                        log::warn!("the VRChat scene tailer could not start: {error}");
+                        None
+                    }
+                }
+            }),
+        }
+    }
+}
+
+/// The production [`CaptureRunFactory`]: verified artifact loading, the
+/// shared ASR registry, default microphone capture, the native peer helper,
+/// and the opt-in shared translation/scene seam, all resolved from the
+/// portable [`AppPaths`].
+pub fn native_capture_factory(paths: AppPaths, runtimes: Arc<AsrRuntimes>) -> CaptureRunFactory {
+    let history = TranslationHistory::new();
+    let mut adapters = CaptureAdapters::native(&paths);
+    Box::new(move |config| {
+        build_native_run_with(&paths, &runtimes, &history, config, &mut adapters)
+    })
+}
+
+fn prepare_asr(
+    runtimes: &AsrRuntimes,
+    channel: Option<&ChannelRunConfig>,
+    label: &str,
+) -> Result<Option<AsrHandle>, String> {
+    let Some(channel) = channel else {
+        return Ok(None);
+    };
+    if channel.source_language.trim().is_empty() {
+        return Err(format!("select a {label} source language before starting"));
+    }
+    let artifact = channel
+        .model
+        .clone()
+        .unwrap_or_else(|| DEFAULT_ASR_MODEL.to_owned());
+    let key: ModelKey = model_key(artifact, &BackendSelection::Cpu);
+    runtimes
+        .acquire(&key)
+        .map(Some)
+        .map_err(|error| format!("the {label} ASR model could not be prepared: {error}"))
+}
+
+fn load_run_translation(
+    paths: &AppPaths,
+    config: &CaptureRunConfig,
+) -> Result<Option<LoadedTranslationProviders>, String> {
+    let enabled = config
+        .self_channel
+        .as_ref()
+        .and_then(|channel| channel.translation_target.as_ref())
+        .is_some()
+        || config
+            .peer_channel
+            .as_ref()
+            .and_then(|channel| channel.translation_target.as_ref())
+            .is_some();
+    if !enabled {
+        // Translation disabled: no provider load, no network, no scene tailer.
+        return Ok(None);
+    }
+    match load_optional_translation_providers(paths)? {
+        OptionalProviders::Ready(loaded) => Ok(Some(*loaded)),
+        OptionalProviders::NotConfigured => Err(
+            "translation is enabled but no providers are configured under \
+             translation.providers in settings.json"
+                .to_owned(),
+        ),
+        OptionalProviders::Unusable(problems) => Err(format!(
+            "translation is enabled but no usable translation provider exists: {}",
+            problems.join("; ")
+        )),
+    }
+}
+
+/// Build one real combined run. All enabled ASR owners, independent VAD
+/// sessions, and optional translation stages are prepared BEFORE either
+/// microphone or process capture starts. If starting one source fails after
+/// the other started, the first source is stopped before returning the error.
+pub fn build_native_run_with(
+    paths: &AppPaths,
+    runtimes: &AsrRuntimes,
+    history: &TranslationHistory,
+    config: &CaptureRunConfig,
+    adapters: &mut CaptureAdapters,
+) -> Result<Box<dyn CaptureRun>, String> {
+    if config.self_channel.is_none() && config.peer_channel.is_none() {
+        return Err("enable the self or peer channel before starting".to_owned());
+    }
+    let self_asr = prepare_asr(runtimes, config.self_channel.as_ref(), "self")?;
+    let peer_asr = prepare_asr(runtimes, config.peer_channel.as_ref(), "peer")?;
+
+    // One verified VAD model load; independent gating sessions per channel.
+    let vad = (adapters.load_vad)()?;
+    let self_gating = match config.self_channel.as_ref() {
+        Some(_) => Some(vad.open(AudioSource::SelfSource)?),
+        None => None,
+    };
+    let peer_gating = match config.peer_channel.as_ref() {
+        Some(_) => Some(vad.open(AudioSource::Peer)?),
+        None => None,
+    };
+
+    // Providers and prompts load at most once per run; the self and peer
+    // stages share the handles plus one bounded history and one scene port.
+    let mut scene: Option<Box<dyn ScenePort>> = None;
+    let mut self_stage: Option<TranslationStage> = None;
+    let mut peer_stage: Option<TranslationStage> = None;
+    if let Some(loaded) = load_run_translation(paths, config)? {
+        for problem in &loaded.problems {
+            log::warn!("ignoring translation provider ({problem})");
+        }
+        let translator = Arc::new(loaded.translator);
+        let prompts: Arc<PromptSet> = Arc::new(loaded.prompts);
+        scene = (adapters.start_scene)();
+        let scene_provider = scene.as_ref().map(|port| port.provider());
+        if let (Some(channel), Some(target)) = (
+            config.self_channel.as_ref(),
+            config
+                .self_channel
+                .as_ref()
+                .and_then(|channel| channel.translation_target.as_ref()),
+        ) {
+            let mut stage = build_shared_translation_stage(
+                Arc::clone(&translator),
+                Arc::clone(&prompts),
+                &channel.source_language,
+                target,
+                InputChannel::SelfUser,
+            )
+            .with_history(history.clone());
+            if let Some(provider) = &scene_provider {
+                stage = stage.with_scene_provider(Arc::clone(provider));
+            }
+            self_stage = Some(stage);
+        }
+        if let (Some(channel), Some(target)) = (
+            config.peer_channel.as_ref(),
+            config
+                .peer_channel
+                .as_ref()
+                .and_then(|channel| channel.translation_target.as_ref()),
+        ) {
+            let mut stage = build_shared_translation_stage(
+                Arc::clone(&translator),
+                Arc::clone(&prompts),
+                &channel.source_language,
+                target,
+                InputChannel::Peer,
+            )
+            .with_history(history.clone());
+            if let Some(provider) = &scene_provider {
+                stage = stage.with_scene_provider(Arc::clone(provider));
+            }
+            peer_stage = Some(stage);
+        }
+    }
+
+    let self_pipeline = match (self_asr, self_gating) {
+        (Some(asr), Some(gating)) => {
+            let pipeline = SelfPipeline::new(gating, asr, config_language(&config.self_channel));
+            Some(match self_stage {
+                Some(stage) => pipeline.with_translation(stage),
+                None => pipeline,
+            })
+        }
+        _ => None,
+    };
+    let peer_pipeline = match (peer_asr, peer_gating) {
+        (Some(asr), Some(gating)) => {
+            let pipeline = PeerPipeline::new(gating, asr, config_language(&config.peer_channel));
+            Some(match peer_stage {
+                Some(stage) => pipeline.with_translation(stage),
+                None => pipeline,
+            })
+        }
+        _ => None,
+    };
+
+    let peer = match config.peer_channel.as_ref() {
+        Some(_) => match (adapters.start_peer)() {
+            Ok(peer) => Some(peer),
+            Err(error) => {
+                if let Some(port) = &mut scene {
+                    port.shutdown();
+                }
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+    let microphone = match config.self_channel.as_ref() {
+        Some(_) => match (adapters.open_microphone)() {
+            Ok(microphone) => Some(microphone),
+            Err(error) => {
+                if let Some(mut peer) = peer {
+                    let _ = peer.stop();
+                }
+                if let Some(port) = &mut scene {
+                    port.shutdown();
+                }
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+
+    Ok(Box::new(NativeCaptureRun {
+        microphone,
+        peer,
+        self_pipeline,
+        peer_pipeline,
+        scene,
+        stopped_chunks: VecDeque::new(),
+    }))
+}
+
+fn config_language(channel: &Option<ChannelRunConfig>) -> String {
+    channel
+        .as_ref()
+        .map(|channel| channel.source_language.clone())
+        .unwrap_or_default()
+}
+
+/// The real combined run: optional microphone and peer capture adapters,
+/// independent self/peer pipelines, and the optional single scene tailer.
+struct NativeCaptureRun {
+    microphone: Option<Box<dyn MicrophonePort>>,
+    peer: Option<Box<dyn PeerSource>>,
+    self_pipeline: Option<SelfPipeline<Box<dyn FrameEngine + Send>, AsrHandle>>,
+    peer_pipeline: Option<PeerPipeline<Box<dyn FrameEngine + Send>, AsrHandle>>,
+    scene: Option<Box<dyn ScenePort>>,
+    stopped_chunks: VecDeque<AudioChunk>,
+}
+
+impl CaptureRun for NativeCaptureRun {
+    fn poll(&mut self) -> CapturePoll {
+        let mut poll = CapturePoll::default();
+        if let Some(microphone) = &mut self.microphone {
+            let mic = microphone.poll();
+            if let Some(warning) = mic_loss_warning(mic.dropped_chunks, mic.stream_errors) {
+                poll.warnings.push(warning);
+            }
+            poll.chunks.extend(mic.chunks);
+        }
+        if let Some(peer) = &mut self.peer {
+            let peer_poll = peer.poll();
+            poll.chunks.extend(peer_poll.chunks);
+            poll.peer_end = peer_poll.run_end;
+        }
+        poll
+    }
+
+    fn push_chunk(&mut self, chunk: AudioChunk) -> Result<Vec<TranscriptEntry>, RunPipelineError> {
+        match chunk.source {
+            AudioSource::SelfSource => {
+                let Some(pipeline) = &mut self.self_pipeline else {
+                    return Err(RunPipelineError {
+                        error: "microphone audio arrived while the self channel is disabled".into(),
+                        completed: Vec::new(),
+                    });
+                };
+                pipeline
+                    .push_chunk(chunk)
+                    .map(|items| items.into_iter().map(self_transcript_entry).collect())
+                    .map_err(|error: PipelineError| RunPipelineError {
+                        error: error.error,
+                        completed: error
+                            .completed
+                            .into_iter()
+                            .map(self_transcript_entry)
+                            .collect(),
+                    })
+            }
+            AudioSource::Peer => {
+                let Some(pipeline) = &mut self.peer_pipeline else {
+                    return Err(RunPipelineError {
+                        error: "peer audio arrived while the peer channel is disabled".into(),
+                        completed: Vec::new(),
+                    });
+                };
+                pipeline
+                    .push_chunk(chunk)
+                    .map(|items| items.into_iter().map(peer_transcript_entry).collect())
+                    .map_err(|error| RunPipelineError {
+                        error: error.error,
+                        completed: error
+                            .completed
+                            .into_iter()
+                            .map(peer_transcript_entry)
+                            .collect(),
+                    })
+            }
+        }
+    }
+
+    fn stop(&mut self) -> CaptureStop {
+        let mut stop = CaptureStop::default();
+        if let Some(mut microphone) = self.microphone.take() {
+            let outcome = microphone.stop();
+            if let Some(error) = outcome.pause_error {
+                stop.warnings.push(error);
+            }
+            if let Some(warning) = mic_loss_warning(outcome.dropped_chunks, outcome.stream_errors) {
+                stop.warnings.push(warning);
+            }
+            self.stopped_chunks.extend(outcome.chunks);
+        }
+        if let Some(peer) = &mut self.peer {
+            // Keep the stopped adapter alive until `take`: `PeerCaptureAdapter::stop`
+            // drains the helper's stop-time tail into the adapter's own chunk
+            // queue, so dropping it here would silently discard that audio.
+            stop.peer_end = peer.stop();
+        }
+        stop
+    }
+
+    fn take(&mut self) -> Vec<AudioChunk> {
+        let mut chunks: Vec<AudioChunk> = self.stopped_chunks.drain(..).collect();
+        if let Some(peer) = &mut self.peer {
+            chunks.extend(peer.take());
+        }
+        chunks
+    }
+
+    fn flush(&mut self) -> Result<Vec<TranscriptEntry>, RunPipelineError> {
+        let mut completed = Vec::new();
+        let mut failures = Vec::new();
+        if let Some(pipeline) = &mut self.self_pipeline {
+            match pipeline.flush() {
+                Ok(items) => completed.extend(items.into_iter().map(self_transcript_entry)),
+                Err(error) => {
+                    completed.extend(error.completed.into_iter().map(self_transcript_entry));
+                    failures.push(format!("self pipeline: {}", error.error));
+                }
+            }
+        }
+        if let Some(pipeline) = &mut self.peer_pipeline {
+            match pipeline.flush() {
+                Ok(items) => completed.extend(items.into_iter().map(peer_transcript_entry)),
+                Err(error) => {
+                    completed.extend(error.completed.into_iter().map(peer_transcript_entry));
+                    failures.push(format!("peer pipeline: {}", error.error));
+                }
+            }
+        }
+        if failures.is_empty() {
+            Ok(completed)
+        } else {
+            Err(RunPipelineError {
+                error: failures.join("; "),
+                completed,
+            })
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(mut scene) = self.scene.take() {
+            scene.shutdown();
         }
     }
 }
@@ -762,10 +1259,21 @@ mod tests {
 
     use super::*;
     use crate::application::{UiIntent, UiSession};
+    use crate::artifact::ArtifactSpec;
+    use crate::asr_runtime::{
+        AsrArtifact, AsrArtifactCatalog, AsrEngineLoader, AsrRuntimeConfig, Engine,
+    };
+    use crate::paths::AppPaths;
+    use crate::peer_capture::PeerPoll;
+    use crate::peer_resolver::{PlatformSupport, ProcessSnapshot, ScriptedSnapshots};
     use crate::settings::SettingsStore;
     use crate::transcribe::TranscriptionReport;
+    use crate::vad_runtime::{FrameEngine, VadError};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
@@ -796,34 +1304,42 @@ mod tests {
     /// Shared observations for a fake factory and its runs.
     #[derive(Default)]
     struct Probe {
-        configs: Mutex<Vec<PeerRunConfig>>,
+        configs: Mutex<Vec<CaptureRunConfig>>,
         builds: AtomicUsize,
         polls: AtomicUsize,
         stopped: AtomicBool,
         shutdown: AtomicBool,
     }
 
-    /// A scripted peer run: each poll pops one scripted [`PeerPoll`], then
-    /// idles; every pushed chunk completes one transcript.
+    /// A scripted run: each poll pops one scripted [`CapturePoll`], then
+    /// idles; every pushed chunk completes one transcript. `stop` moves the
+    /// scripted stop-time tail into `take`.
     struct FakeRun {
         probe: Arc<Probe>,
-        polls: VecDeque<PeerPoll>,
+        polls: VecDeque<CapturePoll>,
+        stop_tail: VecDeque<AudioChunk>,
         next_utterance: u64,
     }
 
     impl FakeRun {
-        fn new(probe: Arc<Probe>, polls: Vec<PeerPoll>) -> Self {
+        fn new(probe: Arc<Probe>, polls: Vec<CapturePoll>) -> Self {
             Self {
                 probe,
                 polls: polls.into(),
+                stop_tail: VecDeque::new(),
                 next_utterance: 1,
             }
         }
+
+        fn with_stop_tail(mut self, chunks: Vec<AudioChunk>) -> Self {
+            self.stop_tail = chunks.into();
+            self
+        }
     }
 
-    fn chunk(epoch: u64) -> AudioChunk {
+    fn chunk(source: AudioSource, epoch: u64) -> AudioChunk {
         AudioChunk {
-            source: AudioSource::Peer,
+            source,
             capture_epoch: epoch,
             first_sample: 0,
             sample_rate: 48_000,
@@ -832,45 +1348,42 @@ mod tests {
         }
     }
 
-    impl PeerRun for FakeRun {
-        fn poll(&mut self) -> PeerPoll {
+    impl CaptureRun for FakeRun {
+        fn poll(&mut self) -> CapturePoll {
             self.probe.polls.fetch_add(1, Ordering::SeqCst);
-            self.polls.pop_front().unwrap_or(PeerPoll {
-                chunks: Vec::new(),
-                run_end: None,
-            })
+            self.polls.pop_front().unwrap_or_default()
         }
 
         fn push_chunk(
             &mut self,
             chunk: AudioChunk,
-        ) -> Result<Vec<PeerTranscript>, PeerPipelineError> {
+        ) -> Result<Vec<TranscriptEntry>, RunPipelineError> {
             let utterance_id = self.next_utterance;
             self.next_utterance += 1;
-            Ok(vec![PeerTranscript {
-                utterance_id,
-                capture_epoch: chunk.capture_epoch,
-                report: TranscriptionReport {
-                    text: format!("peer:{}", chunk.samples.len()),
-                    detected_language: Some("ko".to_owned()),
-                    audio_seconds: chunk.samples.len() as f64 / 48_000.0,
-                    decode_seconds: 0.0,
-                    real_time_factor: 0.0,
-                },
+            Ok(vec![TranscriptEntry {
+                source: chunk.source,
+                text: format!(
+                    "{:?}:{}:{}",
+                    chunk.source,
+                    utterance_id,
+                    chunk.samples.len()
+                ),
                 translation: None,
+                target_language: None,
+                error: None,
             }])
         }
 
-        fn stop(&mut self) -> Option<PeerRunEnd> {
+        fn stop(&mut self) -> CaptureStop {
             self.probe.stopped.store(true, Ordering::SeqCst);
-            None
+            CaptureStop::default()
         }
 
         fn take(&mut self) -> Vec<AudioChunk> {
-            Vec::new()
+            self.stop_tail.drain(..).collect()
         }
 
-        fn flush(&mut self) -> Result<Vec<PeerTranscript>, PeerPipelineError> {
+        fn flush(&mut self) -> Result<Vec<TranscriptEntry>, RunPipelineError> {
             Ok(Vec::new())
         }
 
@@ -880,7 +1393,7 @@ mod tests {
     }
 
     /// A factory that builds one [`FakeRun`] per start and records configs.
-    fn fake_factory(probe: Arc<Probe>, polls: Vec<PeerPoll>) -> PeerRunFactory {
+    fn fake_factory(probe: Arc<Probe>, polls: Vec<CapturePoll>) -> CaptureRunFactory {
         let polls = Mutex::new(polls);
         Box::new(move |config| {
             probe.configs.lock().unwrap().push(config.clone());
@@ -929,15 +1442,27 @@ mod tests {
         (directory, session)
     }
 
+    fn self_session(label: &str) -> (TestDirectory, UiSession) {
+        let directory = TestDirectory::new(label);
+        let store = SettingsStore::load(&directory.path().join("settings.json"));
+        let mut session = UiSession::new(store);
+        session.apply(UiIntent::SetPeerEnabled(false));
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        (directory, session)
+    }
+
     #[test]
     fn start_runs_the_peer_path_and_stop_tears_it_down() {
         let (_directory, mut session) = peer_session("lifecycle");
         let probe = Arc::new(Probe::default());
         let factory = fake_factory(
             Arc::clone(&probe),
-            vec![PeerPoll {
-                chunks: vec![chunk(1)],
-                run_end: None,
+            vec![CapturePoll {
+                chunks: vec![chunk(AudioSource::Peer, 1)],
+                ..CapturePoll::default()
             }],
         );
         let (runtime, mut client) = CaptureRuntime::new(factory).unwrap();
@@ -950,9 +1475,10 @@ mod tests {
         assert_eq!(probe.builds.load(Ordering::SeqCst), 1);
         let configs = probe.configs.lock().unwrap();
         assert_eq!(configs.len(), 1);
-        assert_eq!(configs[0].source_language, "ko");
-        assert!(configs[0].peer_enabled);
-        assert_eq!(configs[0].translation, None);
+        assert_eq!(configs[0].self_channel, None);
+        let peer = configs[0].peer_channel.as_ref().unwrap();
+        assert_eq!(peer.source_language, "ko");
+        assert_eq!(peer.translation_target, None);
         drop(configs);
 
         // The scripted chunk became a published peer transcript.
@@ -962,10 +1488,53 @@ mod tests {
         let transcripts = &session.snapshot().transcripts;
         assert_eq!(transcripts.len(), 1);
         assert_eq!(transcripts[0].source, AudioSource::Peer);
-        assert_eq!(transcripts[0].text, "peer:960");
+        assert_eq!(transcripts[0].text, "Peer:1:960");
 
         session.apply(UiIntent::Stop);
         assert_eq!(session.snapshot().pipeline, PipelineState::Stopping);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Stopped
+        }));
+        assert!(probe.stopped.load(Ordering::SeqCst));
+        assert!(probe.shutdown.load(Ordering::SeqCst));
+        drop(runtime);
+    }
+
+    #[test]
+    fn self_only_start_runs_the_microphone_path_and_publishes_self_transcripts() {
+        let (_directory, mut session) = self_session("self-lifecycle");
+        let probe = Arc::new(Probe::default());
+        let factory = fake_factory(
+            Arc::clone(&probe),
+            vec![CapturePoll {
+                chunks: vec![chunk(AudioSource::SelfSource, 1)],
+                ..CapturePoll::default()
+            }],
+        );
+        let (runtime, mut client) = CaptureRuntime::new(factory).unwrap();
+
+        session.apply(UiIntent::Start);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Running
+        }));
+        let configs = probe.configs.lock().unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].peer_channel, None);
+        assert_eq!(
+            configs[0].self_channel.as_ref().unwrap().source_language,
+            "en"
+        );
+        drop(configs);
+
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            !snapshot.transcripts.is_empty()
+        }));
+        let transcripts = &session.snapshot().transcripts;
+        assert_eq!(transcripts.len(), 1);
+        assert_eq!(transcripts[0].source, AudioSource::SelfSource);
+        assert_eq!(transcripts[0].text, "SelfSource:1:960");
+
+        session.apply(UiIntent::Stop);
         assert!(pump_until(&mut session, &mut client, |snapshot| {
             snapshot.pipeline == PipelineState::Stopped
         }));
@@ -1016,7 +1585,6 @@ mod tests {
         assert!(pump_until(&mut session, &mut client, |snapshot| {
             snapshot.pipeline == PipelineState::Running
         }));
-        // Syncing while Running and a repeated Start intent change nothing.
         session.apply(UiIntent::Start);
         for _ in 0..5 {
             pump(&mut session, &mut client);
@@ -1033,16 +1601,17 @@ mod tests {
         let factory = fake_factory(
             Arc::clone(&probe),
             vec![
-                PeerPoll {
-                    chunks: vec![chunk(1)],
-                    run_end: None,
+                CapturePoll {
+                    chunks: vec![chunk(AudioSource::Peer, 1)],
+                    ..CapturePoll::default()
                 },
-                PeerPoll {
+                CapturePoll {
                     chunks: Vec::new(),
-                    run_end: Some(PeerRunEnd::SourceFailure {
+                    peer_end: Some(PeerRunEnd::SourceFailure {
                         instance_id: "100:5".to_owned(),
                         reason: "wasapi glitch".to_owned(),
                     }),
+                    ..CapturePoll::default()
                 },
             ],
         );
@@ -1070,7 +1639,7 @@ mod tests {
     fn a_model_failure_before_capture_fails_the_start() {
         let (_directory, mut session) = peer_session("model-failure");
         let builds = Arc::new(AtomicUsize::new(0));
-        let factory: PeerRunFactory = {
+        let factory: CaptureRunFactory = {
             let builds = Arc::clone(&builds);
             Box::new(move |_config| {
                 builds.fetch_add(1, Ordering::SeqCst);
@@ -1084,7 +1653,6 @@ mod tests {
             snapshot.pipeline == PipelineState::Failed
         }));
         assert_eq!(builds.load(Ordering::SeqCst), 1);
-        // No run was ever built, so capture never started.
         let snapshot = session.snapshot();
         assert!(snapshot.transcripts.is_empty());
         assert!(
@@ -1093,7 +1661,6 @@ mod tests {
                 .iter()
                 .any(|error| error.message.contains("could not be prepared"))
         );
-        // A retry is allowed from Failed and fails the same way.
         session.apply(UiIntent::Start);
         assert!(pump_until(&mut session, &mut client, |snapshot| {
             snapshot.pipeline == PipelineState::Failed
@@ -1112,12 +1679,9 @@ mod tests {
         assert!(pump_until(&mut session, &mut client, |snapshot| {
             snapshot.pipeline == PipelineState::Running
         }));
-        // Simulate the process exit: the client and runtime go away.
         drop(client);
         drop(runtime);
 
-        // A new session over the same settings file: the manual source
-        // language persisted, but the pipeline state is in-memory only.
         let store = SettingsStore::load(&directory.path().join("settings.json"));
         let mut restarted = UiSession::new(store);
         assert_eq!(restarted.snapshot().pipeline, PipelineState::Stopped);
@@ -1154,40 +1718,11 @@ mod tests {
         }));
         let configs = probe.configs.lock().unwrap();
         assert_eq!(
-            configs[0].translation,
-            Some(PeerTranslationConfig {
-                target_language: "en".to_owned(),
-            })
+            configs[0].peer_channel.as_ref().unwrap().translation_target,
+            Some("en".to_owned())
         );
+        assert_eq!(configs[0].self_channel, None);
         drop(configs);
-        drop(runtime);
-    }
-
-    #[test]
-    fn a_start_without_the_peer_channel_fails_cleanly() {
-        let directory = TestDirectory::new("peer-only");
-        let store = SettingsStore::load(&directory.path().join("settings.json"));
-        let mut session = UiSession::new(store);
-        session.apply(UiIntent::SetPeerEnabled(false));
-        session.apply(UiIntent::SetSourceLanguage {
-            source: AudioSource::SelfSource,
-            language: Some("en".to_owned()),
-        });
-        let probe = Arc::new(Probe::default());
-        let (runtime, mut client) =
-            CaptureRuntime::new(fake_factory(Arc::clone(&probe), vec![])).unwrap();
-        session.apply(UiIntent::Start);
-        assert!(pump_until(&mut session, &mut client, |snapshot| {
-            snapshot.pipeline == PipelineState::Failed
-        }));
-        assert_eq!(probe.builds.load(Ordering::SeqCst), 0);
-        assert!(
-            session
-                .snapshot()
-                .errors
-                .iter()
-                .any(|error| error.message.contains("peer channel"))
-        );
         drop(runtime);
     }
 
@@ -1197,8 +1732,6 @@ mod tests {
         let probe = Arc::new(Probe::default());
         let (runtime, mut client) =
             CaptureRuntime::new(fake_factory(Arc::clone(&probe), vec![])).unwrap();
-        // Both intents land before the first sync: the worker only ever sees
-        // the stop, acknowledges it, and the session settles Stopped.
         session.apply(UiIntent::Start);
         session.apply(UiIntent::Stop);
         assert_eq!(session.snapshot().pipeline, PipelineState::Stopping);
@@ -1235,7 +1768,7 @@ mod tests {
         let gate = Arc::new(Gate {
             released: AtomicBool::new(false),
         });
-        let factory: PeerRunFactory = {
+        let factory: CaptureRunFactory = {
             let probe = Arc::clone(&probe);
             let gate = Arc::clone(&gate);
             Box::new(move |config| {
@@ -1248,16 +1781,15 @@ mod tests {
         let (runtime, mut client) = CaptureRuntime::new(factory).unwrap();
 
         session.apply(UiIntent::Start);
-        pump(&mut session, &mut client); // sync sends Start; the worker builds.
+        pump(&mut session, &mut client);
         let deadline = Instant::now() + Duration::from_secs(5);
         while probe.builds.load(Ordering::SeqCst) == 0 {
             assert!(Instant::now() < deadline, "the build never started");
             thread::sleep(Duration::from_millis(1));
         }
-        // The stop lands while the model is still loading.
         session.apply(UiIntent::Stop);
         assert_eq!(session.snapshot().pipeline, PipelineState::Stopping);
-        pump(&mut session, &mut client); // sync sends Stop.
+        pump(&mut session, &mut client);
         gate.release();
         assert!(pump_until(&mut session, &mut client, |snapshot| {
             snapshot.pipeline == PipelineState::Stopped
@@ -1268,18 +1800,38 @@ mod tests {
     }
 
     #[test]
+    fn a_panicking_worker_marks_the_client_gone_and_drops_cleanly() {
+        let (_directory, mut session) = peer_session("worker-panic");
+        let factory: CaptureRunFactory = Box::new(|_config| panic!("synthetic factory panic"));
+        let (runtime, mut client) = CaptureRuntime::new(factory).unwrap();
+        session.apply(UiIntent::Start);
+        pump(&mut session, &mut client);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.worker_gone() {
+            assert!(
+                Instant::now() < deadline,
+                "the panicking worker never exited"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(runtime);
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
     fn dropping_the_runtime_is_bounded_even_when_the_ui_stopped_draining() {
         let (_directory, mut session) = peer_session("bounded-teardown");
         let probe = Arc::new(Probe::default());
-        // One poll floods the event channel past its capacity; the client
-        // never drains, so the worker blocks in publish until shutdown
-        // releases it.
-        let chunks = (0..100).map(|_| chunk(1)).collect();
+        let chunks = (0..100).map(|_| chunk(AudioSource::Peer, 1)).collect();
         let factory = fake_factory(
             Arc::clone(&probe),
-            vec![PeerPoll {
+            vec![CapturePoll {
                 chunks,
-                run_end: None,
+                ..CapturePoll::default()
             }],
         );
         let (runtime, mut client) = CaptureRuntime::new(factory).unwrap();
@@ -1291,9 +1843,7 @@ mod tests {
             })
         });
         session.apply(UiIntent::Start);
-        pump(&mut session, &mut client); // sync sends Start.
-        // The channel fills after exactly its capacity in successful
-        // publishes; the worker then blocks in backpressure.
+        pump(&mut session, &mut client);
         let deadline = Instant::now() + Duration::from_secs(5);
         while wakes.load(Ordering::SeqCst) < EVENT_CHANNEL_CAPACITY {
             assert!(Instant::now() < deadline, "the channel never filled");
@@ -1341,5 +1891,1113 @@ mod tests {
         pump(&mut session, &mut client);
         assert_eq!(session.snapshot().pipeline, PipelineState::Stopped);
         assert!(!client.worker_gone());
+    }
+
+    // --- Native combined-run integration with hardware-free ports ---
+
+    struct ScriptedVadEngine {
+        frame_samples: usize,
+        probabilities: VecDeque<f32>,
+        scored: Arc<AtomicUsize>,
+    }
+
+    impl FrameEngine for ScriptedVadEngine {
+        fn frame_samples(&self) -> usize {
+            self.frame_samples
+        }
+
+        fn score_frame(&mut self, _frame: &[f32]) -> Result<f32, VadError> {
+            self.scored.fetch_add(1, Ordering::SeqCst);
+            Ok(self.probabilities.pop_front().unwrap_or(0.99))
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    #[derive(Clone)]
+    struct FakeVadOpener {
+        self_opened: Arc<AtomicUsize>,
+        peer_opened: Arc<AtomicUsize>,
+        self_scored: Arc<AtomicUsize>,
+        peer_scored: Arc<AtomicUsize>,
+        fail: bool,
+    }
+
+    impl FakeVadOpener {
+        fn new() -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let self_opened = Arc::new(AtomicUsize::new(0));
+            let peer_opened = Arc::new(AtomicUsize::new(0));
+            let self_scored = Arc::new(AtomicUsize::new(0));
+            let peer_scored = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    self_opened: Arc::clone(&self_opened),
+                    peer_opened: Arc::clone(&peer_opened),
+                    self_scored: Arc::clone(&self_scored),
+                    peer_scored: Arc::clone(&peer_scored),
+                    fail: false,
+                },
+                self_opened,
+                peer_opened,
+            )
+        }
+    }
+
+    impl VadOpener for FakeVadOpener {
+        fn open(
+            &self,
+            source: AudioSource,
+        ) -> Result<VadGating<Box<dyn FrameEngine + Send>>, String> {
+            if self.fail {
+                return Err("scripted VAD session failure".to_owned());
+            }
+            let (opened, scored) = match source {
+                AudioSource::SelfSource => (&self.self_opened, Arc::clone(&self.self_scored)),
+                AudioSource::Peer => (&self.peer_opened, Arc::clone(&self.peer_scored)),
+            };
+            opened.fetch_add(1, Ordering::SeqCst);
+            let config = match source {
+                AudioSource::SelfSource => VadGatingConfig::self_capture(1),
+                AudioSource::Peer => VadGatingConfig::peer_capture(),
+            };
+            VadGating::new(
+                Box::new(ScriptedVadEngine {
+                    frame_samples: 512,
+                    probabilities: match source {
+                        // Speech onset followed by silence so self hangover seals.
+                        AudioSource::SelfSource => VecDeque::from([0.99, 0.0]),
+                        AudioSource::Peer => VecDeque::new(),
+                    },
+                    scored,
+                }),
+                config,
+            )
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeSourceState {
+        mic_opens: usize,
+        peer_starts: usize,
+        mic_stops: usize,
+        peer_stops: usize,
+        mic_poll_chunks: VecDeque<Vec<AudioChunk>>,
+        mic_stop_tail: Vec<AudioChunk>,
+        peer_polls: VecDeque<PeerPoll>,
+        peer_take: Vec<AudioChunk>,
+        scene_starts: usize,
+        scene_shutdowns: usize,
+        order: Vec<&'static str>,
+    }
+
+    struct FakeMic {
+        state: Arc<Mutex<FakeSourceState>>,
+        polls: VecDeque<Vec<AudioChunk>>,
+        stop_tail: Vec<AudioChunk>,
+    }
+
+    impl MicrophonePort for FakeMic {
+        fn poll(&mut self) -> MicPoll {
+            let chunks = self.polls.pop_front().unwrap_or_default();
+            MicPoll {
+                chunks,
+                dropped_chunks: 0,
+                stream_errors: 0,
+            }
+        }
+
+        fn stop(&mut self) -> MicStop {
+            let mut state = lock(&self.state);
+            state.mic_stops += 1;
+            state.order.push("mic-stop");
+            MicStop {
+                chunks: std::mem::take(&mut self.stop_tail),
+                dropped_chunks: 0,
+                stream_errors: 0,
+                pause_error: None,
+            }
+        }
+    }
+
+    struct FakePeer {
+        state: Arc<Mutex<FakeSourceState>>,
+        polls: VecDeque<PeerPoll>,
+        tail: Vec<AudioChunk>,
+    }
+
+    impl PeerSource for FakePeer {
+        fn poll(&mut self) -> PeerPoll {
+            self.polls.pop_front().unwrap_or(PeerPoll {
+                chunks: Vec::new(),
+                run_end: None,
+            })
+        }
+
+        fn stop(&mut self) -> Option<PeerRunEnd> {
+            let mut state = lock(&self.state);
+            state.peer_stops += 1;
+            state.order.push("peer-stop");
+            None
+        }
+
+        fn take(&mut self) -> Vec<AudioChunk> {
+            std::mem::take(&mut self.tail)
+        }
+    }
+
+    struct FakeScene {
+        state: Arc<Mutex<FakeSourceState>>,
+        scene: Arc<dyn SceneSnapshotProvider>,
+    }
+
+    impl ScenePort for FakeScene {
+        fn provider(&self) -> Arc<dyn SceneSnapshotProvider> {
+            Arc::clone(&self.scene)
+        }
+
+        fn shutdown(&mut self) {
+            lock(&self.state).scene_shutdowns += 1;
+        }
+    }
+
+    struct TestHarness {
+        directory: TestDirectory,
+        paths: AppPaths,
+        state: Arc<Mutex<FakeSourceState>>,
+        load_vad_calls: Arc<AtomicUsize>,
+        loader_calls: Arc<AtomicUsize>,
+    }
+
+    impl TestHarness {
+        fn new(label: &str, artifacts: &[(&str, &[u8])]) -> (Self, Arc<AsrRuntimes>) {
+            Self::with_runtimes(label, artifacts, 2)
+        }
+
+        fn with_runtimes(
+            label: &str,
+            artifacts: &[(&str, &[u8])],
+            max_runtimes: usize,
+        ) -> (Self, Arc<AsrRuntimes>) {
+            let directory = TestDirectory::new(label);
+            let paths = AppPaths::under_root(directory.path().join("var"));
+            let mut resolved = HashMap::new();
+            for (id, contents) in artifacts {
+                let file = directory.path().join(format!("{id}.gguf"));
+                std::fs::write(&file, contents).unwrap();
+                resolved.insert(
+                    (*id).to_owned(),
+                    AsrArtifact {
+                        path: file,
+                        spec: ArtifactSpec {
+                            bytes: contents.len() as u64,
+                            sha256: format!("{:x}", Sha256::digest(contents)),
+                        },
+                    },
+                );
+            }
+            let catalog = Arc::new(MapCatalog(resolved));
+            let loader_calls = Arc::new(AtomicUsize::new(0));
+            let loader = Arc::new(EchoLoader {
+                calls: Arc::clone(&loader_calls),
+            });
+            let runtimes = Arc::new(
+                AsrRuntimes::new(
+                    catalog,
+                    loader,
+                    AsrRuntimeConfig {
+                        max_runtimes,
+                        ..AsrRuntimeConfig::default()
+                    },
+                )
+                .unwrap(),
+            );
+            (
+                Self {
+                    directory,
+                    paths,
+                    state: Arc::new(Mutex::new(FakeSourceState::default())),
+                    load_vad_calls: Arc::new(AtomicUsize::new(0)),
+                    loader_calls,
+                },
+                runtimes,
+            )
+        }
+
+        fn adapters(&self, fail_mic: bool, fail_peer: bool, fail_vad: bool) -> CaptureAdapters {
+            let (vad, _, _) = FakeVadOpener::new();
+            let load_vad_calls = Arc::clone(&self.load_vad_calls);
+            let load_vad = Box::new(move || {
+                load_vad_calls.fetch_add(1, Ordering::SeqCst);
+                if fail_vad {
+                    return Err("scripted VAD load failure".to_owned());
+                }
+                Ok(Box::new(vad.clone()) as Box<dyn VadOpener>)
+            });
+            let mic_state = Arc::clone(&self.state);
+            let mic_tail = lock(&self.state).mic_stop_tail.clone();
+            let open_microphone = Box::new(move || {
+                if fail_mic {
+                    return Err(
+                        "microphone capture could not start: no default input device".into(),
+                    );
+                }
+                let mut state = lock(&mic_state);
+                state.mic_opens += 1;
+                state.order.push("mic-open");
+                let polls = std::mem::take(&mut state.mic_poll_chunks);
+                Ok(Box::new(FakeMic {
+                    state: Arc::clone(&mic_state),
+                    polls,
+                    stop_tail: mic_tail.clone(),
+                }) as Box<dyn MicrophonePort>)
+            });
+            let peer_state = Arc::clone(&self.state);
+            let open_peer = Box::new(move || {
+                if fail_peer {
+                    return Err("VRChat process was not found".to_owned());
+                }
+                let mut state = lock(&peer_state);
+                state.peer_starts += 1;
+                state.order.push("peer-start");
+                let polls = std::mem::take(&mut state.peer_polls);
+                let tail = std::mem::take(&mut state.peer_take);
+                Ok(Box::new(FakePeer {
+                    state: Arc::clone(&peer_state),
+                    polls,
+                    tail,
+                }) as Box<dyn PeerSource>)
+            });
+            let scene_state = Arc::clone(&self.state);
+            let start_scene = Box::new(move || {
+                lock(&scene_state).scene_starts += 1;
+                Some(Box::new(FakeScene {
+                    state: Arc::clone(&scene_state),
+                    scene: Arc::new(crate::scene::SceneSnapshot::UNAVAILABLE),
+                }) as Box<dyn ScenePort>)
+            });
+            CaptureAdapters {
+                open_microphone,
+                start_peer: open_peer,
+                load_vad,
+                start_scene,
+            }
+        }
+
+        fn copy_prompts(&self) {
+            fn copy_dir(source: &Path, target: &Path) {
+                std::fs::create_dir_all(target).unwrap();
+                for entry in std::fs::read_dir(source).unwrap() {
+                    let entry = entry.unwrap();
+                    let destination = target.join(entry.file_name());
+                    if entry.path().is_dir() {
+                        copy_dir(&entry.path(), &destination);
+                    } else {
+                        std::fs::copy(entry.path(), destination).unwrap();
+                    }
+                }
+            }
+            copy_dir(
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("assets")
+                    .join("prompts"),
+                &self.paths.prompts_dir,
+            );
+        }
+    }
+
+    struct MapCatalog(HashMap<String, AsrArtifact>);
+
+    impl AsrArtifactCatalog for MapCatalog {
+        fn resolve(&self, artifact: &str) -> Result<AsrArtifact, String> {
+            self.0
+                .get(artifact)
+                .cloned()
+                .ok_or_else(|| format!("unknown ASR model artifact: {artifact}"))
+        }
+    }
+
+    struct EchoLoader {
+        calls: Arc<AtomicUsize>,
+    }
+
+    struct EchoEngine;
+
+    impl crate::self_pipeline::SpeechTranscriber for EchoEngine {
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: &str,
+            _cancelled: &transcribe_cpp::CancelToken,
+        ) -> Result<TranscriptionReport, String> {
+            Ok(TranscriptionReport {
+                text: format!("{language}:{}", samples.len()),
+                detected_language: Some(language.to_owned()),
+                audio_seconds: samples.len() as f64 / 16_000.0,
+                decode_seconds: 0.0,
+                real_time_factor: 0.0,
+            })
+        }
+    }
+
+    impl AsrEngineLoader for EchoLoader {
+        fn load(&self, _path: &Path, _backend: &BackendSelection) -> Result<Engine, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(EchoEngine))
+        }
+    }
+
+    fn channel_config(
+        language: &str,
+        model: Option<&str>,
+        target: Option<&str>,
+    ) -> ChannelRunConfig {
+        ChannelRunConfig {
+            source_language: language.to_owned(),
+            model: model.map(str::to_owned),
+            translation_target: target.map(str::to_owned),
+        }
+    }
+
+    fn sixteen_khz(source: AudioSource, epoch: u64, frames: usize) -> AudioChunk {
+        AudioChunk {
+            source,
+            capture_epoch: epoch,
+            first_sample: 0,
+            sample_rate: 16_000,
+            discontinuity: false,
+            samples: vec![0.5; frames * 512],
+        }
+    }
+
+    #[test]
+    fn native_self_only_prepares_models_before_opening_mic_and_never_starts_peer() {
+        let (harness, runtimes) = TestHarness::new("native-self", &[(DEFAULT_ASR_MODEL, b"asr")]);
+        lock(&harness.state).mic_poll_chunks =
+            vec![vec![sixteen_khz(AudioSource::SelfSource, 1, 2)]].into();
+        let mut adapters = harness.adapters(false, false, false);
+        let config = CaptureRunConfig {
+            self_channel: Some(channel_config("en", None, None)),
+            peer_channel: None,
+        };
+        let mut run = build_native_run_with(
+            &harness.paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &config,
+            &mut adapters,
+        )
+        .unwrap();
+        {
+            let state = lock(&harness.state);
+            assert_eq!(state.mic_opens, 1);
+            assert_eq!(state.peer_starts, 0);
+            assert_eq!(state.scene_starts, 0);
+        }
+        let poll = run.poll();
+        assert_eq!(poll.chunks.len(), 1);
+        let completed = run
+            .push_chunk(poll.chunks.into_iter().next().unwrap())
+            .unwrap();
+        assert_eq!(completed.len(), 1, "self hangover seals after two frames");
+        assert_eq!(completed[0].source, AudioSource::SelfSource);
+        assert_eq!(completed[0].text, "en:1024");
+        let _ = run.stop();
+        assert!(run.take().is_empty());
+        assert!(run.flush().unwrap().is_empty());
+        run.shutdown();
+        runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn native_simultaneous_self_and_peer_share_equal_asr_and_use_independent_vad() {
+        let (harness, runtimes) =
+            TestHarness::new("native-both", &[(DEFAULT_ASR_MODEL, b"shared-asr")]);
+        lock(&harness.state).mic_poll_chunks =
+            vec![vec![sixteen_khz(AudioSource::SelfSource, 1, 2)]].into();
+        lock(&harness.state).peer_polls = vec![PeerPoll {
+            chunks: vec![sixteen_khz(AudioSource::Peer, 1, 3)],
+            run_end: None,
+        }]
+        .into();
+        let mut adapters = harness.adapters(false, false, false);
+        let config = CaptureRunConfig {
+            self_channel: Some(channel_config("en", None, None)),
+            peer_channel: Some(channel_config("ko", None, None)),
+        };
+        let mut run = build_native_run_with(
+            &harness.paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &config,
+            &mut adapters,
+        )
+        .unwrap();
+        {
+            let state = lock(&harness.state);
+            assert_eq!(state.mic_opens, 1);
+            assert_eq!(state.peer_starts, 1);
+        }
+        let poll = run.poll();
+        assert_eq!(poll.chunks.len(), 2);
+        let mut transcripts = Vec::new();
+        for chunk in poll.chunks {
+            transcripts.extend(run.push_chunk(chunk).unwrap());
+        }
+        assert_eq!(
+            transcripts.len(),
+            1,
+            "self seals on hangover, peer stays open"
+        );
+        assert_eq!(transcripts[0].source, AudioSource::SelfSource);
+        assert_eq!(transcripts[0].text, "en:1024");
+        assert_eq!(
+            harness.loader_calls.load(Ordering::SeqCst),
+            1,
+            "equal ModelKeys share one loaded ASR owner"
+        );
+        assert_eq!(harness.load_vad_calls.load(Ordering::SeqCst), 1);
+
+        let _ = run.stop();
+        let flushed = run.flush().unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].source, AudioSource::Peer);
+        assert_eq!(flushed[0].text, "ko:1536");
+        run.shutdown();
+        runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn native_peer_only_never_opens_a_microphone() {
+        let (harness, runtimes) = TestHarness::new("native-peer", &[(DEFAULT_ASR_MODEL, b"asr")]);
+        let mut adapters = harness.adapters(false, false, false);
+        let config = CaptureRunConfig {
+            self_channel: None,
+            peer_channel: Some(channel_config("ko", None, None)),
+        };
+        let mut run = build_native_run_with(
+            &harness.paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &config,
+            &mut adapters,
+        )
+        .unwrap();
+        {
+            let state = lock(&harness.state);
+            assert_eq!(state.mic_opens, 0);
+            assert_eq!(state.peer_starts, 1);
+        }
+        let _ = run.stop();
+        run.shutdown();
+        runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn native_preparation_or_admission_failure_starts_no_capture() {
+        let (harness, runtimes) = TestHarness::with_runtimes(
+            "native-admission",
+            &[
+                (DEFAULT_ASR_MODEL, b"model-one"),
+                ("second-asr", b"model-two"),
+            ],
+            1,
+        );
+        // Different keys with max_runtimes = 1: the second key is rejected.
+        let mut adapters = harness.adapters(false, false, false);
+        let config = CaptureRunConfig {
+            self_channel: Some(channel_config("en", None, None)),
+            peer_channel: Some(channel_config("ko", Some("second-asr"), None)),
+        };
+        let error = build_native_run_with(
+            &harness.paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &config,
+            &mut adapters,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("peer ASR model could not be prepared"));
+        assert_eq!(harness.load_vad_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(lock(&harness.state).peer_starts, 0);
+        assert_eq!(lock(&harness.state).mic_opens, 0);
+
+        // Unknown self model also fails before VAD or capture.
+        let (harness2, runtimes2) =
+            TestHarness::new("native-missing", &[(DEFAULT_ASR_MODEL, b"model-one")]);
+        let mut adapters2 = harness2.adapters(false, false, false);
+        let config2 = CaptureRunConfig {
+            self_channel: Some(channel_config("en", Some("missing"), None)),
+            peer_channel: Some(channel_config("ko", None, None)),
+        };
+        assert!(
+            build_native_run_with(
+                &harness2.paths,
+                &runtimes2,
+                &TranslationHistory::new(),
+                &config2,
+                &mut adapters2,
+            )
+            .is_err()
+        );
+        assert_eq!(harness2.load_vad_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(lock(&harness2.state).peer_starts, 0);
+        assert_eq!(lock(&harness2.state).mic_opens, 0);
+
+        // VAD load failure after ASR acquisition still starts no capture.
+        let mut adapters3 = harness2.adapters(false, false, true);
+        let config3 = CaptureRunConfig {
+            self_channel: Some(channel_config("en", None, None)),
+            peer_channel: None,
+        };
+        assert!(
+            build_native_run_with(
+                &harness2.paths,
+                &runtimes2,
+                &TranslationHistory::new(),
+                &config3,
+                &mut adapters3,
+            )
+            .is_err()
+        );
+        assert_eq!(lock(&harness2.state).mic_opens, 0);
+        assert_eq!(lock(&harness2.state).peer_starts, 0);
+        runtimes.shutdown(Duration::from_secs(1));
+        runtimes2.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn native_source_start_failure_rolls_back_the_other_source() {
+        let (harness, runtimes) =
+            TestHarness::new("native-rollback", &[(DEFAULT_ASR_MODEL, b"asr")]);
+        let mut adapters = harness.adapters(true, false, false);
+        let config = CaptureRunConfig {
+            self_channel: Some(channel_config("en", None, None)),
+            peer_channel: Some(channel_config("ko", None, None)),
+        };
+        let error = build_native_run_with(
+            &harness.paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &config,
+            &mut adapters,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("microphone capture could not start"));
+        {
+            let state = lock(&harness.state);
+            assert_eq!(state.peer_starts, 1);
+            assert_eq!(state.peer_stops, 1, "the started peer helper was stopped");
+            assert_eq!(state.mic_opens, 0);
+        }
+
+        let mut adapters = harness.adapters(false, true, false);
+        let error = build_native_run_with(
+            &harness.paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &config,
+            &mut adapters,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("VRChat process was not found"));
+        assert_eq!(lock(&harness.state).mic_opens, 0);
+        runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn stop_drains_the_microphone_tail_before_flushing_and_stopped() {
+        let (_directory, mut session) = self_session("stop-tail");
+        let probe = Arc::new(Probe::default());
+        let factory: CaptureRunFactory = {
+            let probe = Arc::clone(&probe);
+            Box::new(move |_config| {
+                Ok(Box::new(
+                    FakeRun::new(Arc::clone(&probe), vec![])
+                        .with_stop_tail(vec![chunk(AudioSource::SelfSource, 1)]),
+                ))
+            })
+        };
+        let (runtime, mut client) = CaptureRuntime::new(factory).unwrap();
+        session.apply(UiIntent::Start);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Running
+        }));
+        session.apply(UiIntent::Stop);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Stopped
+        }));
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.transcripts.len(), 1);
+        assert_eq!(snapshot.transcripts[0].source, AudioSource::SelfSource);
+        assert!(probe.stopped.load(Ordering::SeqCst));
+        assert!(probe.shutdown.load(Ordering::SeqCst));
+        drop(runtime);
+    }
+
+    struct RecordedRequest {
+        body: serde_json::Value,
+    }
+
+    struct FakeProvider {
+        url: String,
+        records: Arc<Mutex<Vec<RecordedRequest>>>,
+        handle: thread::JoinHandle<()>,
+    }
+
+    impl FakeProvider {
+        fn start(responses: Vec<String>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let server_records = Arc::clone(&records);
+            let handle = thread::spawn(move || {
+                for body in responses {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let request = read_request(&mut stream);
+                    server_records.lock().unwrap().push(request);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                url: format!("http://{address}"),
+                records,
+                handle,
+            }
+        }
+
+        fn finish(self) -> Vec<RecordedRequest> {
+            self.handle.join().unwrap();
+            std::mem::take(&mut *self.records.lock().unwrap())
+        }
+    }
+
+    fn read_request(stream: &mut TcpStream) -> RecordedRequest {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0);
+            bytes.extend_from_slice(&buffer[..read]);
+            if let Some(position) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let headers = std::str::from_utf8(&bytes[..header_end]).unwrap();
+        let content_length = headers
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while bytes.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0);
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        let body = serde_json::from_slice(&bytes[header_end..header_end + content_length]).unwrap();
+        RecordedRequest { body }
+    }
+
+    #[test]
+    fn native_translation_maps_per_channel_languages_and_shares_one_provider_and_history() {
+        let (harness, runtimes) =
+            TestHarness::new("native-translate", &[(DEFAULT_ASR_MODEL, b"asr")]);
+        harness.copy_prompts();
+        let ok = |text: &str| {
+            format!(
+                "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":{}}}}}]}}",
+                serde_json::to_string(text).unwrap()
+            )
+        };
+        let provider = FakeProvider::start(vec![ok("translated self"), ok("translated peer")]);
+        std::fs::create_dir_all(harness.paths.settings_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &harness.paths.settings_file,
+            serde_json::to_vec(&serde_json::json!({
+                "translation": {
+                    "providers": {
+                        "primary": {
+                            "protocol": "openai",
+                            "base_url": provider.url,
+                            "model": "test-translator",
+                            "secret": "translation_primary"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &harness.paths.secrets_file,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "values": { "translation_primary": "test-secret" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        lock(&harness.state).mic_poll_chunks =
+            vec![vec![sixteen_khz(AudioSource::SelfSource, 1, 2)]].into();
+        lock(&harness.state).peer_polls = vec![PeerPoll {
+            chunks: vec![sixteen_khz(AudioSource::Peer, 1, 3)],
+            run_end: None,
+        }]
+        .into();
+        let mut adapters = harness.adapters(false, false, false);
+        let config = CaptureRunConfig {
+            self_channel: Some(channel_config("ko", None, Some("en"))),
+            peer_channel: Some(channel_config("ja", None, Some("ru"))),
+        };
+        let mut run = build_native_run_with(
+            &harness.paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &config,
+            &mut adapters,
+        )
+        .unwrap();
+        let poll = run.poll();
+        let mut entries = Vec::new();
+        for chunk in poll.chunks {
+            entries.extend(run.push_chunk(chunk).unwrap());
+        }
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source, AudioSource::SelfSource);
+        assert_eq!(entries[0].translation.as_deref(), Some("translated self"));
+        assert_eq!(entries[0].target_language.as_deref(), Some("English"));
+
+        let _ = run.stop();
+        entries.extend(run.flush().unwrap());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].source, AudioSource::Peer);
+        assert_eq!(entries[1].translation.as_deref(), Some("translated peer"));
+        assert_eq!(entries[1].target_language.as_deref(), Some("Russian"));
+        run.shutdown();
+        assert_eq!(lock(&harness.state).scene_starts, 1);
+        assert_eq!(lock(&harness.state).scene_shutdowns, 1);
+
+        let requests = provider.finish();
+        assert_eq!(requests.len(), 2, "one shared provider served both stages");
+        let self_system = requests[0].body["messages"][0]["content"].as_str().unwrap();
+        assert!(self_system.contains("Source: Korean"));
+        assert!(self_system.contains("Target: English"));
+        assert!(self_system.contains("Channel: self"));
+        let peer_system = requests[1].body["messages"][0]["content"].as_str().unwrap();
+        assert!(peer_system.contains("Source: Japanese"));
+        assert!(peer_system.contains("Target: Russian"));
+        assert!(peer_system.contains("Channel: peer"));
+        assert!(
+            requests[1].body["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("- [self] \"ko:1024\"")
+        );
+        runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn translation_disabled_builds_no_scene_tailer_even_with_translation_config() {
+        let (harness, runtimes) =
+            TestHarness::new("native-no-translate", &[(DEFAULT_ASR_MODEL, b"asr")]);
+        let mut adapters = harness.adapters(false, false, false);
+        let config = CaptureRunConfig {
+            self_channel: Some(channel_config("en", None, None)),
+            peer_channel: Some(channel_config("ko", None, None)),
+        };
+        let mut run = build_native_run_with(
+            &harness.paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &config,
+            &mut adapters,
+        )
+        .unwrap();
+        assert_eq!(lock(&harness.state).scene_starts, 0);
+        let _ = run.stop();
+        run.shutdown();
+        runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn native_different_asr_keys_admit_two_owners() {
+        let (harness, runtimes) = TestHarness::new(
+            "native-two-owners",
+            &[
+                (DEFAULT_ASR_MODEL, b"model-one"),
+                ("second-asr", b"model-two"),
+            ],
+        );
+        let mut adapters = harness.adapters(false, false, false);
+        let config = CaptureRunConfig {
+            self_channel: Some(channel_config("en", None, None)),
+            peer_channel: Some(channel_config("ko", Some("second-asr"), None)),
+        };
+        let mut run = build_native_run_with(
+            &harness.paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &config,
+            &mut adapters,
+        )
+        .unwrap();
+        assert_eq!(harness.loader_calls.load(Ordering::SeqCst), 2);
+        let _ = run.stop();
+        run.shutdown();
+        runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn combined_worker_run_publishes_self_and_peer_from_one_lifecycle() {
+        let directory = TestDirectory::new("combined-worker");
+        let store = SettingsStore::load(&directory.path().join("settings.json"));
+        let mut session = UiSession::new(store);
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::Peer,
+            language: Some("ko".to_owned()),
+        });
+        let (harness, runtimes) =
+            TestHarness::new("combined-worker-hw", &[(DEFAULT_ASR_MODEL, b"shared")]);
+        lock(&harness.state).mic_poll_chunks =
+            vec![vec![sixteen_khz(AudioSource::SelfSource, 1, 2)]].into();
+        lock(&harness.state).peer_polls = vec![PeerPoll {
+            chunks: vec![sixteen_khz(AudioSource::Peer, 1, 3)],
+            run_end: None,
+        }]
+        .into();
+        let mut adapters = harness.adapters(false, false, false);
+        let paths = AppPaths::under_root(harness.directory.path().join("var"));
+        let history = TranslationHistory::new();
+        let (runtime, mut client) = CaptureRuntime::new(Box::new(move |config| {
+            build_native_run_with(&paths, &runtimes, &history, config, &mut adapters)
+        }))
+        .unwrap();
+
+        session.apply(UiIntent::Start);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Running
+                && snapshot.transcripts.len() == 1
+                && snapshot.transcripts[0].source == AudioSource::SelfSource
+        }));
+        session.apply(UiIntent::Stop);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Stopped
+        }));
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.transcripts.len(), 2);
+        assert_eq!(snapshot.transcripts[0].text, "en:1024");
+        assert_eq!(snapshot.transcripts[1].source, AudioSource::Peer);
+        assert_eq!(snapshot.transcripts[1].text, "ko:1536");
+        assert_eq!(lock(&harness.state).mic_stops, 1);
+        assert_eq!(lock(&harness.state).peer_stops, 1);
+        drop(runtime);
+    }
+
+    #[test]
+    fn scripted_snapshots_port_remains_compatible_with_peer_source() {
+        let snapshots = ScriptedSnapshots::new(vec![vec![ProcessSnapshot::current_user(
+            100,
+            None,
+            r"C:\Games\VRChat\VRChat.exe",
+            5,
+        )]]);
+        let resolver = PeerResolver::new(snapshots, PlatformSupport::Supported);
+        let factory = crate::peer_capture::ScriptedHelperFactory::new(vec![Ok(
+            crate::peer_capture::ScriptedStart::new(crate::peer_capture::ScriptedHelper::new(
+                vec![],
+            )),
+        )]);
+        let mut adapter = PeerCaptureAdapter::new(resolver, factory);
+        adapter.start(PeerCaptureTarget::VrchatProcess).unwrap();
+        let mut source: Box<dyn PeerSource> = Box::new(adapter);
+        assert!(source.poll().chunks.is_empty());
+        assert_eq!(source.stop(), None);
+    }
+
+    #[test]
+    fn microphone_epochs_advance_monotonically_from_one_per_factory() {
+        let mut epochs = MicEpochs::new();
+        assert_eq!(epochs.next(), 1);
+        assert_eq!(epochs.next(), 2);
+        assert_eq!(epochs.next(), 3);
+    }
+
+    /// Helper whose audio arrives only after `stop()` is called: the real
+    /// `PeerCaptureAdapter` stop-drain contract. Nothing is pollable while
+    /// the run is active; `stop` releases the buffered PCM tail.
+    struct StopTailHelper {
+        stopped: bool,
+        tail: VecDeque<crate::peer_capture::PeerHelperEvent>,
+        stopped_flag: Arc<AtomicBool>,
+    }
+
+    impl crate::peer_capture::PeerCaptureHelper for StopTailHelper {
+        fn poll_event(&mut self) -> Option<crate::peer_capture::PeerHelperEvent> {
+            if self.stopped {
+                self.tail.pop_front()
+            } else {
+                None
+            }
+        }
+
+        fn stop(&mut self) {
+            self.stopped = true;
+            self.stopped_flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct StopTailFactory {
+        tail_samples: Vec<f32>,
+        stopped_flag: Arc<AtomicBool>,
+    }
+
+    impl PeerCaptureHelperFactory for StopTailFactory {
+        fn start(
+            &mut self,
+            _identity: &crate::peer_resolver::ResolvedPeerIdentity,
+        ) -> Result<
+            crate::peer_capture::StartedPeerCapture,
+            crate::peer_capture::PeerCaptureStartError,
+        > {
+            let data = self
+                .tail_samples
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect();
+            Ok(crate::peer_capture::StartedPeerCapture {
+                helper: Box::new(StopTailHelper {
+                    stopped: false,
+                    tail: VecDeque::from([crate::peer_capture::PeerHelperEvent::Frame(
+                        crate::peer_capture::PeerFrame { data },
+                    )]),
+                    stopped_flag: Arc::clone(&self.stopped_flag),
+                }),
+                format: crate::peer_capture::PeerStreamFormat::PREFERRED,
+                process_specific: true,
+            })
+        }
+    }
+
+    /// 4,608 mono samples at 48 kHz = 1,536 at 16 kHz = three peer onset
+    /// frames, enough for the peer three-frame start commit.
+    fn stop_tail_adapter(stopped_flag: Arc<AtomicBool>) -> Box<dyn PeerSource> {
+        let mono: Vec<f32> = (0..4_608).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+        let mut interleaved = Vec::with_capacity(mono.len() * 2);
+        for sample in mono {
+            interleaved.extend([sample, sample]);
+        }
+        let snapshots = ScriptedSnapshots::new(vec![vec![ProcessSnapshot::current_user(
+            100,
+            None,
+            r"C:\Games\VRChat\VRChat.exe",
+            5,
+        )]]);
+        let resolver = PeerResolver::new(snapshots, PlatformSupport::Supported);
+        let factory = StopTailFactory {
+            tail_samples: interleaved,
+            stopped_flag,
+        };
+        let mut adapter = PeerCaptureAdapter::new(resolver, factory);
+        adapter.start(PeerCaptureTarget::VrchatProcess).unwrap();
+        Box::new(adapter)
+    }
+
+    #[test]
+    fn native_peer_stop_tail_survives_stop_and_take_before_flush() {
+        let (harness, runtimes) =
+            TestHarness::new("native-peer-stop-tail", &[(DEFAULT_ASR_MODEL, b"asr")]);
+        let stopped_flag = Arc::new(AtomicBool::new(false));
+        let flag_for_factory = Arc::clone(&stopped_flag);
+        let mut adapters = harness.adapters(false, false, false);
+        adapters.start_peer =
+            Box::new(move || Ok(stop_tail_adapter(Arc::clone(&flag_for_factory))));
+        let config = CaptureRunConfig {
+            self_channel: None,
+            peer_channel: Some(channel_config("ko", None, None)),
+        };
+        let mut run = build_native_run_with(
+            &harness.paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &config,
+            &mut adapters,
+        )
+        .unwrap();
+
+        // Active polls see nothing: the helper holds its audio until stopped.
+        assert!(run.poll().chunks.is_empty());
+        assert!(!stopped_flag.load(Ordering::SeqCst));
+        let stop = run.stop();
+        assert!(stop.peer_end.is_none());
+        assert!(stopped_flag.load(Ordering::SeqCst));
+
+        // take() must still reach the stopped PeerCaptureAdapter's queue.
+        let tail = run.take();
+        assert_eq!(tail.len(), 1, "the peer stop-time tail was not dropped");
+        assert_eq!(tail[0].source, AudioSource::Peer);
+        assert!(
+            tail[0].discontinuity,
+            "first chunk of the peer run resets state"
+        );
+        assert_eq!(tail[0].samples.len(), 4_608);
+        for chunk in tail {
+            assert!(run.push_chunk(chunk).unwrap().is_empty());
+        }
+        let flushed = run.flush().unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].source, AudioSource::Peer);
+        assert_eq!(flushed[0].text, "ko:1536");
+        run.shutdown();
+        runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn worker_stop_publishes_peer_stop_tail_before_stopped() {
+        let (_directory, mut session) = peer_session("worker-peer-stop-tail");
+        let (harness, runtimes) =
+            TestHarness::new("worker-peer-stop-tail-hw", &[(DEFAULT_ASR_MODEL, b"asr")]);
+        let stopped_flag = Arc::new(AtomicBool::new(false));
+        let flag_for_factory = Arc::clone(&stopped_flag);
+        let mut adapters = harness.adapters(false, false, false);
+        adapters.start_peer =
+            Box::new(move || Ok(stop_tail_adapter(Arc::clone(&flag_for_factory))));
+        let paths = AppPaths::under_root(harness.directory.path().join("var"));
+        let history = TranslationHistory::new();
+        let worker_runtimes = Arc::clone(&runtimes);
+        let (runtime, mut client) = CaptureRuntime::new(Box::new(move |config| {
+            build_native_run_with(&paths, &worker_runtimes, &history, config, &mut adapters)
+        }))
+        .unwrap();
+
+        session.apply(UiIntent::Start);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Running
+        }));
+        session.apply(UiIntent::Stop);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Stopped
+        }));
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.transcripts.len(), 1);
+        assert_eq!(snapshot.transcripts[0].source, AudioSource::Peer);
+        assert_eq!(snapshot.transcripts[0].text, "ko:1536");
+        assert!(stopped_flag.load(Ordering::SeqCst));
+        drop(runtime);
+        runtimes.shutdown(Duration::from_secs(1));
     }
 }

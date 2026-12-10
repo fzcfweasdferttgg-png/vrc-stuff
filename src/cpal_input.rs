@@ -286,6 +286,55 @@ impl MicCapture {
     pub fn stream_errors(&self) -> u64 {
         self.stream_errors.load(Ordering::Relaxed)
     }
+
+    /// Nonblocking drain of every chunk currently queued by the audio
+    /// callback, up to the bounded queue capacity.
+    pub fn drain(&self) -> Vec<AudioChunk> {
+        let mut chunks = Vec::new();
+        while let Ok(chunk) = self.receiver.try_recv() {
+            chunks.push(chunk);
+        }
+        chunks
+    }
+
+    /// Stop microphone capture losslessly: pause the stream first so the
+    /// real-time callback stops offering chunks, then drain everything that
+    /// was queued (including the stop-time tail), and finally release the
+    /// stream when `self` drops. A pause error (for example a device already
+    /// disconnected by the host) is reported beside the drained chunks rather
+    /// than discarding them.
+    pub fn stop(self) -> MicStopOutcome {
+        let pause_error = pause_then(|| self._stream.pause(), || self.drain());
+        MicStopOutcome {
+            chunks: pause_error.1,
+            dropped_chunks: self.dropped_chunks(),
+            stream_errors: self.stream_errors(),
+            pause_error: pause_error.0,
+        }
+    }
+}
+
+/// Outcome of [`MicCapture::stop`]: the stop-time tail plus the run's final
+/// loss counters and any sanitized pause failure.
+#[derive(Debug)]
+pub struct MicStopOutcome {
+    pub chunks: Vec<AudioChunk>,
+    pub dropped_chunks: u64,
+    pub stream_errors: u64,
+    pub pause_error: Option<String>,
+}
+
+/// Pause callbacks before draining so the producer cannot push after the
+/// tail was read. A pause failure never discards the queued tail, and the
+/// reported reason carries only cpal's error category, never device strings.
+fn pause_then(
+    pause: impl FnOnce() -> Result<(), cpal::Error>,
+    drain: impl FnOnce() -> Vec<AudioChunk>,
+) -> (Option<String>, Vec<AudioChunk>) {
+    let pause_error = pause()
+        .err()
+        .map(|error| format!("could not stop microphone capture: {}", error.kind()));
+    (pause_error, drain())
 }
 
 fn build_stream<T: SizedSample>(
@@ -484,6 +533,40 @@ mod tests {
             assert!(!a.discontinuity);
         }
         assert_eq!(one.next_chunk(80).first_sample, 480);
+    }
+
+    #[test]
+    fn stop_pauses_callbacks_before_draining_the_tail_even_on_pause_error() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<AudioChunk>(4);
+        let mut state = CaptureState::new(AudioSource::SelfSource, 0, 48_000);
+        let paused = std::cell::Cell::new(false);
+        let drain = || {
+            assert!(
+                paused.get(),
+                "callbacks must be paused before the tail is drained"
+            );
+            let mut chunks = Vec::new();
+            while let Ok(chunk) = receiver.try_recv() {
+                chunks.push(chunk);
+            }
+            chunks
+        };
+        sender.send(state.assemble(vec![0.5; 480])).unwrap();
+        let (pause_error, chunks) = pause_then(
+            || {
+                paused.set(true);
+                Err(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable))
+            },
+            drain,
+        );
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].samples, vec![0.5; 480]);
+        let Some(reason) = pause_error else {
+            panic!("pause error is reported");
+        };
+        assert!(reason.starts_with("could not stop microphone capture: "));
+        assert!(reason.len() > "could not stop microphone capture: ".len());
+        assert!(!reason.contains("microphone name"));
     }
 
     #[test]

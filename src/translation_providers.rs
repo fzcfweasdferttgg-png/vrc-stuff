@@ -19,6 +19,7 @@
 //!   one usable provider exists.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -160,6 +161,26 @@ pub fn build_translation_stage(
     TranslationStage::new(
         loaded.translator,
         loaded.prompts,
+        language_name(source_language),
+        language_name(target_language),
+        channel,
+        true,
+    )
+}
+
+/// Build a translation stage over shared, already-loaded provider and prompt
+/// handles. Used when one capture run builds both the self and peer stages so
+/// providers and prompt resources are loaded at most once per run.
+pub fn build_shared_translation_stage(
+    translator: Arc<Translator>,
+    prompts: Arc<PromptSet>,
+    source_language: &str,
+    target_language: &str,
+    channel: InputChannel,
+) -> TranslationStage {
+    TranslationStage::from_shared(
+        translator,
+        prompts,
         language_name(source_language),
         language_name(target_language),
         channel,

@@ -22,7 +22,7 @@ use std::sync::atomic::AtomicBool;
 
 use hex_vrc::application::{self, ModelState, ProbeKind, ProbeReport, UiSession};
 use hex_vrc::asr_runtime::{AsrRuntimeConfig, AsrRuntimes, CatalogArtifacts, GgufEngineLoader};
-use hex_vrc::capture_runtime::{CaptureRuntime, native_peer_factory};
+use hex_vrc::capture_runtime::{CaptureRuntime, native_capture_factory};
 use hex_vrc::logging::Logging;
 use hex_vrc::model_catalog::{self, ModelDefinition};
 use hex_vrc::model_download::ModelProvider;
@@ -100,11 +100,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // The capture runtime owns the peer worker; the window only sees the
-    // client. Dropping the runtime after `app.run()` joins the worker, so no
-    // capture outlives the window.
+    // The capture runtime owns the capture worker (self microphone and/or
+    // peer helper); the window only sees the client. Dropping the runtime
+    // after `app.run()` joins the worker, so no capture outlives the window.
     let (capture, capture_client) =
-        match CaptureRuntime::new(native_peer_factory(paths.clone(), runtimes)) {
+        match CaptureRuntime::new(native_capture_factory(paths.clone(), runtimes)) {
             Ok(pair) => pair,
             Err(error) => {
                 eprintln!("hex-vrc-gui: the capture runtime could not start: {error}");

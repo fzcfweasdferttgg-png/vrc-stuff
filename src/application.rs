@@ -261,7 +261,7 @@ pub enum CaptureEvent {
     /// The run ended abnormally (source failure, target exit, or worker
     /// loss). The reason is sanitized.
     Failed(String),
-    /// One completed peer transcript.
+    /// One completed self or peer transcript.
     Transcript(TranscriptEntry),
     /// One sanitized diagnostic line for the Diagnostics view.
     Log(LogLevel, String),

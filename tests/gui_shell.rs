@@ -1073,26 +1073,23 @@ fn choosing_a_locale_in_settings_localizes_the_window_immediately() {
 /// own, so the only worker event is `Started`.
 struct QuietRun;
 
-impl hex_vrc::capture_runtime::PeerRun for QuietRun {
-    fn poll(&mut self) -> hex_vrc::peer_capture::PeerPoll {
-        hex_vrc::peer_capture::PeerPoll {
-            chunks: Vec::new(),
-            run_end: None,
-        }
+impl hex_vrc::capture_runtime::CaptureRun for QuietRun {
+    fn poll(&mut self) -> hex_vrc::capture_runtime::CapturePoll {
+        hex_vrc::capture_runtime::CapturePoll::default()
     }
 
     fn push_chunk(
         &mut self,
         _chunk: hex_vrc::domain::AudioChunk,
     ) -> Result<
-        Vec<hex_vrc::peer_pipeline::PeerTranscript>,
-        hex_vrc::peer_pipeline::PeerPipelineError,
+        Vec<hex_vrc::application::TranscriptEntry>,
+        hex_vrc::capture_runtime::RunPipelineError,
     > {
         Ok(Vec::new())
     }
 
-    fn stop(&mut self) -> Option<hex_vrc::peer_capture::PeerRunEnd> {
-        None
+    fn stop(&mut self) -> hex_vrc::capture_runtime::CaptureStop {
+        hex_vrc::capture_runtime::CaptureStop::default()
     }
 
     fn take(&mut self) -> Vec<hex_vrc::domain::AudioChunk> {
@@ -1102,8 +1099,8 @@ impl hex_vrc::capture_runtime::PeerRun for QuietRun {
     fn flush(
         &mut self,
     ) -> Result<
-        Vec<hex_vrc::peer_pipeline::PeerTranscript>,
-        hex_vrc::peer_pipeline::PeerPipelineError,
+        Vec<hex_vrc::application::TranscriptEntry>,
+        hex_vrc::capture_runtime::RunPipelineError,
     > {
         Ok(Vec::new())
     }
@@ -1113,7 +1110,7 @@ impl hex_vrc::capture_runtime::PeerRun for QuietRun {
 
 #[test]
 fn a_worker_event_wakes_the_window_through_the_forwarded_waker() {
-    let factory: hex_vrc::capture_runtime::PeerRunFactory =
+    let factory: hex_vrc::capture_runtime::CaptureRunFactory =
         Box::new(|_config| Ok(Box::new(QuietRun)));
     let (capture, client) = hex_vrc::capture_runtime::CaptureRuntime::new(factory).unwrap();
     let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));

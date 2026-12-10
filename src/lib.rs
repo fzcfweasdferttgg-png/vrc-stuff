@@ -3,6 +3,7 @@ pub mod artifact;
 pub mod asr_runtime;
 pub mod audio;
 pub mod capture_runtime;
+pub(crate) mod chunk_stream;
 pub mod cpal_input;
 pub mod domain;
 pub mod durable;
