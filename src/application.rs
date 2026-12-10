@@ -210,13 +210,63 @@ pub fn is_supported_language(code: &str) -> bool {
     language_info(code).is_some()
 }
 
-/// Whether the pipeline is admitting work.
+/// The capture lifecycle as the Control view renders it. `Stopped` and
+/// `Failed` are the only resting states: `Starting`/`Stopping` are
+/// transitions the composition root's capture runtime drives to completion,
+/// and `Failed` is a run that ended without a requested stop (see
+/// [`CaptureEvent`]). The state is in-memory only; a process restart always
+/// begins `Stopped`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PipelineState {
     #[default]
     Stopped,
+    /// A Start intent was validated; the capture runtime is loading the model
+    /// and starting the helper.
+    Starting,
+    /// Capture is up and transcribing.
     Running,
+    /// A Stop intent was validated; the capture runtime is tearing down.
+    Stopping,
+    /// The run could not start or ended abnormally; the reason is in the
+    /// error list. Start is allowed again from here.
+    Failed,
+}
+
+impl PipelineState {
+    /// Whether the pipeline is admitting or tearing down work, so channel and
+    /// source-language changes are locked.
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Starting | Self::Running | Self::Stopping)
+    }
+}
+
+/// Typed feedback from the composition root's capture runtime — the only way
+/// worker state and results enter the session. The runtime produces these;
+/// the session's [`UiSession::apply_capture_event`] is the single place their
+/// state rules live, so a late or duplicated event can never corrupt the
+/// lifecycle. Transcripts and log lines follow the same privacy rules as the
+/// rest of the snapshot: never credentials, payloads, or raw audio.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureEvent {
+    /// Capture is up: the model loaded and the helper started.
+    Started,
+    /// The run could not start (model, VAD, helper, resolution, or
+    /// translation configuration). The reason is sanitized.
+    StartFailed(String),
+    /// Teardown after a requested stop completed.
+    Stopped,
+    /// The run ended abnormally (source failure, target exit, or worker
+    /// loss). The reason is sanitized.
+    Failed(String),
+    /// One completed peer transcript.
+    Transcript(TranscriptEntry),
+    /// One sanitized diagnostic line for the Diagnostics view.
+    Log(LogLevel, String),
+    /// One sanitized error that did not end the run (for example a VAD/ASR
+    /// failure on one utterance; completed transcripts are still published).
+    Error(String),
 }
 
 /// One speech channel as the Control view renders it.
@@ -504,7 +554,7 @@ impl UiSession {
         enabled: bool,
         intent: &UiIntent,
     ) -> IntentOutcome {
-        if self.pipeline == PipelineState::Running {
+        if self.pipeline.is_active() {
             return IntentOutcome::Rejected {
                 intent: intent.clone(),
                 reason: "stop the pipeline before changing channels".to_owned(),
@@ -526,7 +576,7 @@ impl UiSession {
         language: Option<String>,
         intent: &UiIntent,
     ) -> IntentOutcome {
-        if self.pipeline == PipelineState::Running {
+        if self.pipeline.is_active() {
             return IntentOutcome::Rejected {
                 intent: intent.clone(),
                 reason: "stop the pipeline before changing source languages".to_owned(),
@@ -576,11 +626,20 @@ impl UiSession {
     }
 
     fn start(&mut self, intent: &UiIntent) -> IntentOutcome {
-        if self.pipeline == PipelineState::Running {
-            return IntentOutcome::Rejected {
-                intent: intent.clone(),
-                reason: "the pipeline is already running".to_owned(),
-            };
+        match self.pipeline {
+            PipelineState::Stopped | PipelineState::Failed => {}
+            PipelineState::Starting | PipelineState::Running => {
+                return IntentOutcome::Rejected {
+                    intent: intent.clone(),
+                    reason: "the pipeline is already starting or running".to_owned(),
+                };
+            }
+            PipelineState::Stopping => {
+                return IntentOutcome::Rejected {
+                    intent: intent.clone(),
+                    reason: "the pipeline is stopping".to_owned(),
+                };
+            }
         }
         if !self.self_enabled && !self.peer_enabled {
             return IntentOutcome::Rejected {
@@ -607,22 +666,30 @@ impl UiSession {
                 };
             }
         }
-        self.pipeline = PipelineState::Running;
+        // The transition is only validated here; the composition root's
+        // capture runtime observes `Starting` and publishes the outcome.
+        self.pipeline = PipelineState::Starting;
         IntentOutcome::Applied {
             intent: intent.clone(),
         }
     }
 
     fn stop(&mut self, intent: &UiIntent) -> IntentOutcome {
-        if self.pipeline == PipelineState::Stopped {
-            return IntentOutcome::Rejected {
+        match self.pipeline {
+            PipelineState::Starting | PipelineState::Running => {
+                self.pipeline = PipelineState::Stopping;
+                IntentOutcome::Applied {
+                    intent: intent.clone(),
+                }
+            }
+            PipelineState::Stopping => IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "the pipeline is already stopping".to_owned(),
+            },
+            PipelineState::Stopped | PipelineState::Failed => IntentOutcome::Rejected {
                 intent: intent.clone(),
                 reason: "the pipeline is not running".to_owned(),
-            };
-        }
-        self.pipeline = PipelineState::Stopped;
-        IntentOutcome::Applied {
-            intent: intent.clone(),
+            },
         }
     }
 
@@ -705,6 +772,73 @@ impl UiSession {
             Err(message) => ProbeState::Failed { kind, message },
         };
         self.revision += 1;
+    }
+
+    /// Apply one typed capture outcome from the composition root's capture
+    /// runtime. This is the only way worker state enters the session; the
+    /// transition rules below ignore late or duplicated events so a stale
+    /// worker can never resurrect or corrupt the lifecycle.
+    pub fn apply_capture_event(&mut self, event: CaptureEvent) {
+        match event {
+            CaptureEvent::Started => self.publish_capture_started(),
+            CaptureEvent::StartFailed(reason) => self.publish_capture_start_failed(reason),
+            CaptureEvent::Stopped => self.publish_capture_stopped(),
+            CaptureEvent::Failed(reason) => self.publish_capture_failed(reason),
+            CaptureEvent::Transcript(entry) => self.publish_transcript(entry),
+            CaptureEvent::Log(level, message) => self.publish_log(level, message),
+            CaptureEvent::Error(message) => self.publish_error(message),
+        }
+    }
+
+    /// The capture runtime reports capture is up. A start that finishes while
+    /// a stop is queued stays `Stopping`: the queued stop tears the run down.
+    pub fn publish_capture_started(&mut self) {
+        if self.pipeline == PipelineState::Starting {
+            self.pipeline = PipelineState::Running;
+            self.revision += 1;
+        }
+    }
+
+    /// The capture runtime could not start the run (model, VAD, helper,
+    /// resolution, or translation configuration). A start that fails while a
+    /// stop is queued completes the stop instead: the run never started.
+    pub fn publish_capture_start_failed(&mut self, reason: impl Into<String>) {
+        match self.pipeline {
+            PipelineState::Starting => {
+                self.pipeline = PipelineState::Failed;
+                self.publish_error(reason);
+            }
+            PipelineState::Stopping => {
+                self.pipeline = PipelineState::Stopped;
+                self.publish_error(reason);
+            }
+            _ => {}
+        }
+    }
+
+    /// The capture runtime finished teardown after a requested stop.
+    pub fn publish_capture_stopped(&mut self) {
+        if self.pipeline == PipelineState::Stopping {
+            self.pipeline = PipelineState::Stopped;
+            self.revision += 1;
+        }
+    }
+
+    /// The run ended abnormally (source failure, target exit, or worker
+    /// loss). A failure that lands while a stop is in flight still completes
+    /// the stop — the run is over either way — with the reason published.
+    pub fn publish_capture_failed(&mut self, reason: impl Into<String>) {
+        match self.pipeline {
+            PipelineState::Starting | PipelineState::Running => {
+                self.pipeline = PipelineState::Failed;
+                self.publish_error(reason);
+            }
+            PipelineState::Stopping => {
+                self.pipeline = PipelineState::Stopped;
+                self.publish_error(reason);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -910,6 +1044,8 @@ mod tests {
             session.apply(UiIntent::Start),
             IntentOutcome::Applied { .. }
         ));
+        assert_eq!(session.snapshot().pipeline, PipelineState::Starting);
+        session.publish_capture_started();
         assert_eq!(session.snapshot().pipeline, PipelineState::Running);
     }
 
@@ -934,7 +1070,69 @@ mod tests {
             session.apply(UiIntent::Stop),
             IntentOutcome::Applied { .. }
         ));
+        assert_eq!(session.snapshot().pipeline, PipelineState::Stopping);
+        assert!(matches!(
+            session.apply(UiIntent::Stop),
+            IntentOutcome::Rejected { .. }
+        ));
+        session.publish_capture_stopped();
         assert_eq!(session.snapshot().pipeline, PipelineState::Stopped);
+    }
+
+    #[test]
+    fn capture_outcomes_drive_the_lifecycle_and_ignore_late_events() {
+        let (_directory, mut session) = session("capture-outcomes");
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        session.apply(UiIntent::SetPeerEnabled(false));
+
+        // A start failure lands in Failed with the reason published, and
+        // Start is allowed again from there.
+        session.apply(UiIntent::Start);
+        session.apply_capture_event(CaptureEvent::StartFailed("model missing".to_owned()));
+        assert_eq!(session.snapshot().pipeline, PipelineState::Failed);
+        assert_eq!(
+            session
+                .snapshot()
+                .errors
+                .last()
+                .map(|error| error.message.as_str()),
+            Some("model missing")
+        );
+        assert!(matches!(
+            session.apply(UiIntent::Start),
+            IntentOutcome::Applied { .. }
+        ));
+
+        // Started while Stopping stays Stopping: the queued stop wins.
+        session.apply(UiIntent::Stop);
+        session.apply_capture_event(CaptureEvent::Started);
+        assert_eq!(session.snapshot().pipeline, PipelineState::Stopping);
+        session.apply_capture_event(CaptureEvent::Stopped);
+        assert_eq!(session.snapshot().pipeline, PipelineState::Stopped);
+
+        // Late outcomes with no run in flight are ignored.
+        session.apply_capture_event(CaptureEvent::Started);
+        session.apply_capture_event(CaptureEvent::Stopped);
+        session.apply_capture_event(CaptureEvent::Failed("late".to_owned()));
+        assert_eq!(session.snapshot().pipeline, PipelineState::Stopped);
+
+        // A failure while Stopping completes the stop with the reason kept.
+        session.apply(UiIntent::Start);
+        session.apply_capture_event(CaptureEvent::Started);
+        session.apply(UiIntent::Stop);
+        session.apply_capture_event(CaptureEvent::Failed("target exited".to_owned()));
+        assert_eq!(session.snapshot().pipeline, PipelineState::Stopped);
+        assert_eq!(
+            session
+                .snapshot()
+                .errors
+                .last()
+                .map(|error| error.message.as_str()),
+            Some("target exited")
+        );
     }
 
     #[test]

@@ -12,8 +12,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use hex_vrc::application::{
-    IntentOutcome, PipelineState, ProbeKind, ProbeReport, ProbeState, UiIntent, UiSession,
+    CaptureEvent, IntentOutcome, PipelineState, ProbeKind, ProbeReport, ProbeState,
+    TranscriptEntry, UiIntent, UiSession,
 };
+use hex_vrc::capture_runtime::fake_client;
 use hex_vrc::locale::UiLanguage;
 use hex_vrc::settings::SettingsStore;
 use hex_vrc::ui::{self, GuiState, i18n};
@@ -327,7 +329,9 @@ fn views_only_queue_intents_and_poll_applies_them() {
     // Without the app poll, a press can only queue an intent: the snapshot
     // must not move. This is the structural proof that views hold no rules.
     let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
-    let mut rt = Runtime::with_text(scene("control"), ui::view, SIZE, Env::new(true, 1.0), text);
+    let mut state = scene("control");
+    state.set_capture_client(fake_client(vec![CaptureEvent::Started]));
+    let mut rt = Runtime::with_text(state, ui::view, SIZE, Env::new(true, 1.0), text);
     rt.settle_all();
     rt.frame(0.0);
     assert_eq!(rt.state.snapshot().pipeline, PipelineState::Stopped);
@@ -343,10 +347,14 @@ fn views_only_queue_intents_and_poll_applies_them() {
         "the view did not apply it"
     );
 
-    // Wiring the app poll lets the boundary apply the queued intent.
+    // Wiring the app poll lets the boundary apply the queued intent: the
+    // validated Start publishes `Starting`, and the fake worker's outcome
+    // lands on the next pump.
     rt.poll = Some(ui::poll);
     rt.frame(FRAME);
     assert_eq!(rt.state.pending_intents(), 0);
+    assert_eq!(rt.state.snapshot().pipeline, PipelineState::Starting);
+    rt.frame(FRAME);
     assert_eq!(rt.state.snapshot().pipeline, PipelineState::Running);
     // The button now offers Stop, from the published snapshot.
     let tree = rt.accessibility_json();
@@ -359,15 +367,18 @@ fn views_only_queue_intents_and_poll_applies_them() {
 
 #[test]
 fn switches_and_selects_emit_typed_intents() {
-    let mut rt = runtime(scene("control"));
+    let mut state = scene("control");
+    state.set_capture_client(fake_client(vec![CaptureEvent::Started]));
+    let mut rt = runtime(state);
 
     click(&mut rt, "translation-enabled");
     assert!(rt.state.snapshot().translation.enabled);
     click(&mut rt, "overlay-enabled");
     assert!(rt.state.snapshot().overlay_enabled);
 
-    // Channel toggles are locked while running: stop first.
+    // Channel toggles are locked while active: stop first.
     click(&mut rt, "start-stop");
+    rt.frame(FRAME); // the fake worker's Started lands
     assert_eq!(rt.state.snapshot().pipeline, PipelineState::Running);
     click(&mut rt, "peer-channel-enabled");
     let outcome = rt.state.snapshot().last_outcome.clone().unwrap();
@@ -377,6 +388,7 @@ fn switches_and_selects_emit_typed_intents() {
         "the rejection changed nothing"
     );
     click(&mut rt, "start-stop");
+    rt.frame(FRAME); // the fake worker's Stopped lands
     assert_eq!(rt.state.snapshot().pipeline, PipelineState::Stopped);
 
     // Open the self source-language select and choose Arabic, the first
@@ -427,6 +439,86 @@ fn a_rejected_start_explains_itself_in_the_window() {
     assert!(outcome.reason().unwrap().contains("source language"));
     // The reason is drawn, not just stored.
     assert!(rt.find("outcome").is_some());
+}
+
+#[test]
+fn the_window_drives_the_capture_lifecycle_through_a_fake_helper() {
+    let mut state = scene("control");
+    state.set_capture_client(fake_client(vec![
+        CaptureEvent::Started,
+        CaptureEvent::Transcript(TranscriptEntry {
+            source: hex_vrc::domain::AudioSource::Peer,
+            text: "peer transcript from the fake helper".to_owned(),
+            translation: None,
+            target_language: None,
+            error: None,
+        }),
+    ]));
+    let mut rt = runtime(state);
+
+    // Start: the validated intent reaches the fake worker and its outcomes
+    // publish back through the boundary.
+    click(&mut rt, "start-stop");
+    rt.frame(FRAME);
+    let snapshot = rt.state.snapshot();
+    assert_eq!(snapshot.pipeline, PipelineState::Running);
+    assert!(
+        snapshot
+            .transcripts
+            .iter()
+            .any(|entry| entry.text == "peer transcript from the fake helper"),
+        "the fake helper's transcript was published"
+    );
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    assert_eq!(
+        node_by_key(&all, "state-badge")["name"].as_str(),
+        Some("State: Running")
+    );
+
+    // Stop: the teardown outcome settles the window back to Stopped.
+    click(&mut rt, "start-stop");
+    rt.frame(FRAME);
+    assert_eq!(rt.state.snapshot().pipeline, PipelineState::Stopped);
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    assert_eq!(
+        node_by_key(&all, "state-badge")["name"].as_str(),
+        Some("State: Stopped")
+    );
+}
+
+#[test]
+fn a_capture_failure_is_shown_in_the_window() {
+    let mut state = scene("control");
+    state.set_capture_client(fake_client(vec![
+        CaptureEvent::Started,
+        CaptureEvent::Failed("peer capture failed: wasapi glitch".to_owned()),
+    ]));
+    let mut rt = runtime(state);
+
+    click(&mut rt, "start-stop");
+    rt.frame(FRAME);
+    let snapshot = rt.state.snapshot();
+    assert_eq!(snapshot.pipeline, PipelineState::Failed);
+    assert!(
+        snapshot
+            .errors
+            .iter()
+            .any(|error| error.message.contains("wasapi glitch")),
+        "the sanitized reason was published"
+    );
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    assert_eq!(
+        node_by_key(&all, "state-badge")["name"].as_str(),
+        Some("State: Failed")
+    );
+    // A failed pipeline offers Start again.
+    assert_eq!(
+        node_by_key(&all, "start-stop")["name"].as_str(),
+        Some("Start")
+    );
 }
 
 #[test]

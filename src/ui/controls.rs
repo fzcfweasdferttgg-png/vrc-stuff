@@ -317,9 +317,10 @@ pub fn error_line(kit: &Kit, key: &str, value: &str) -> El {
 }
 
 /// The window's primary action button for the pipeline, shared by the header
-/// and tests: Start when stopped, Stop when running.
-pub fn start_stop_button(kit: &Kit, strings: &Strings, running: bool) -> El {
-    if running {
+/// and tests: Start when the pipeline is at rest (stopped or failed), Stop
+/// while it is active (starting, running, or stopping).
+pub fn start_stop_button(kit: &Kit, strings: &Strings, active: bool) -> El {
+    if active {
         button(
             kit,
             "start-stop",

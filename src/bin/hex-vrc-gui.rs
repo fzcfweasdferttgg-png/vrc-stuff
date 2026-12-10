@@ -19,6 +19,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use hex_vrc::application::{self, ProbeKind, ProbeReport, UiSession};
+use hex_vrc::asr_runtime::{AsrRuntimeConfig, AsrRuntimes, CatalogArtifacts, GgufEngineLoader};
+use hex_vrc::capture_runtime::{CaptureRuntime, native_peer_factory};
 use hex_vrc::paths::AppPaths;
 use hex_vrc::probe_client::{self, ProbeMode, ProbeRequest};
 use hex_vrc::settings::SettingsStore;
@@ -62,8 +64,36 @@ fn main() -> ExitCode {
         return run_commands(session, &commands);
     }
 
+    // The shared ASR registry: one bounded owner per model key, so a later
+    // self channel acquiring the same key shares the peer's loaded model
+    // instead of duplicating it. Artifacts verify before they load.
+    let runtimes = match AsrRuntimes::new(
+        Arc::new(CatalogArtifacts::new(paths.models_dir.clone())),
+        Arc::new(GgufEngineLoader),
+        AsrRuntimeConfig::default(),
+    ) {
+        Ok(runtimes) => Arc::new(runtimes),
+        Err(error) => {
+            eprintln!("hex-vrc-gui: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // The capture runtime owns the peer worker; the window only sees the
+    // client. Dropping the runtime after `app.run()` joins the worker, so no
+    // capture outlives the window.
+    let (capture, capture_client) =
+        match CaptureRuntime::new(native_peer_factory(paths.clone(), runtimes)) {
+            Ok(pair) => pair,
+            Err(error) => {
+                eprintln!("hex-vrc-gui: the capture runtime could not start: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+
     let language = session.settings().ui.language;
-    let state = GuiState::new(session).with_probe_executor(probe_executor(paths));
+    let state = GuiState::new(session)
+        .with_probe_executor(probe_executor(paths))
+        .with_capture_client(capture_client);
     let app = rune::App::new(ui::app_spec())
         .init(move || state)
         .args(rune_arguments);
@@ -72,6 +102,7 @@ fn main() -> ExitCode {
     // without a tray simply returns None.
     let _tray = tray.then(|| ui::install_tray(&handle, language)).flatten();
     app.run();
+    drop(capture);
     ExitCode::SUCCESS
 }
 

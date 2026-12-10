@@ -39,13 +39,21 @@ pub fn setup(state: &mut GuiState, waker: Waker) {
 pub type Scene = (&'static str, fn(&mut GuiState));
 
 /// Named starting states for headless snapshots and scripts (`--scene`).
-/// Each builds on the deterministic [`GuiState::fixture`].
+/// Each builds on the deterministic [`GuiState::fixture`]. The `running`
+/// scene wires the synchronous fake capture client, so Start reaches
+/// `Running` without a worker, model, or VRChat.
 pub const SCENES: &[Scene] = &[
     ("control", |_| {}),
     ("diagnostics", |state| state.set_tab(Tab::Diagnostics)),
     ("empty", |state| *state = GuiState::bare()),
     ("running", |state| {
+        state.set_capture_client(crate::capture_runtime::fake_client(vec![
+            crate::application::CaptureEvent::Started,
+        ]));
         state.emit(UiIntent::Start);
+        // One pump applies the intent and queues the fake start; the next
+        // drains the published outcome.
+        state.pump();
         state.pump();
     }),
     ("rejected", |state| {

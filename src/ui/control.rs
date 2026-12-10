@@ -26,11 +26,10 @@ pub fn view(
     layer: &mut Vec<El>,
     open_menu: Option<Menu>,
 ) -> El {
-    let running = snapshot.pipeline == PipelineState::Running;
     col()
         .key("control")
         .gap(space::S3)
-        .child(pipeline_card(strings, kit, running))
+        .child(pipeline_card(strings, kit, snapshot.pipeline))
         .child(
             row()
                 .key("columns")
@@ -62,12 +61,16 @@ pub fn view(
         .child(outcome_line(snapshot, kit))
 }
 
-/// The state badge and the Start/Stop action.
-fn pipeline_card(strings: &Strings, kit: &Kit, running: bool) -> El {
-    let (state_text, tone) = if running {
-        (strings.state_running, BadgeTone::Ok)
-    } else {
-        (strings.state_stopped, BadgeTone::Idle)
+/// The state badge and the Start/Stop action. While the pipeline is active
+/// (starting, running, or stopping) the button offers Stop; a failed or
+/// stopped pipeline offers Start again.
+fn pipeline_card(strings: &Strings, kit: &Kit, pipeline: PipelineState) -> El {
+    let (state_text, tone) = match pipeline {
+        PipelineState::Running => (strings.state_running, BadgeTone::Ok),
+        PipelineState::Starting => (strings.state_starting, BadgeTone::Idle),
+        PipelineState::Stopping => (strings.state_stopping, BadgeTone::Idle),
+        PipelineState::Failed => (strings.state_failed, BadgeTone::Error),
+        PipelineState::Stopped => (strings.state_stopped, BadgeTone::Idle),
     };
     row()
         .key("pipeline")
@@ -79,7 +82,7 @@ fn pipeline_card(strings: &Strings, kit: &Kit, running: bool) -> El {
         .radius(kit.radius.lg)
         .border(1.0, kit.c.border_muted)
         .child(badge(kit, "state-badge", strings.state, state_text, tone))
-        .child(start_stop_button(kit, strings, running))
+        .child(start_stop_button(kit, strings, pipeline.is_active()))
 }
 
 /// One channel card: enable switch, source language, target language.

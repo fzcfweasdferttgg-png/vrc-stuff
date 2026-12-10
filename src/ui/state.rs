@@ -14,7 +14,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use rune::Waker;
 
-use crate::application::{ProbeKind, ProbeReport, ProbeState, UiIntent, UiSession, UiSnapshot};
+use crate::application::{
+    CaptureEvent, ProbeKind, ProbeReport, ProbeState, UiIntent, UiSession, UiSnapshot,
+};
+use crate::capture_runtime::CaptureClient;
 
 /// Runs one probe off the UI thread. Injected by the composition root: the
 /// real binary supervises `hex-vrc-probe`, tests use an instant fake.
@@ -48,6 +51,7 @@ pub struct GuiState {
     open_menu: Option<Menu>,
     probe_executor: Option<ProbeExecutor>,
     probe_rx: Option<Receiver<Result<ProbeReport, String>>>,
+    capture: Option<CaptureClient>,
     waker: Option<Waker>,
 }
 
@@ -63,6 +67,7 @@ impl GuiState {
             open_menu: None,
             probe_executor: None,
             probe_rx: None,
+            capture: None,
             waker: None,
         }
     }
@@ -163,6 +168,19 @@ impl GuiState {
         self
     }
 
+    /// Inject the capture client the composition root owns. The client only
+    /// carries bounded channel ends; the capture runtime owns the worker.
+    pub fn with_capture_client(mut self, client: CaptureClient) -> Self {
+        self.capture = Some(client);
+        self
+    }
+
+    /// Attach a capture client after construction; headless scenes and tests
+    /// use this to wire the synchronous fake.
+    pub fn set_capture_client(&mut self, client: CaptureClient) {
+        self.capture = Some(client);
+    }
+
     /// The last published immutable snapshot; the only application data views
     /// may render.
     pub fn snapshot(&self) -> &UiSnapshot {
@@ -211,14 +229,32 @@ impl GuiState {
         self.waker = Some(waker);
     }
 
-    /// Drain the outbox through the application boundary, collect a finished
-    /// probe, and start a validated probe on its worker. Returns true when a
-    /// new snapshot was published. Called from the app `poll` only.
+    /// Drain the outbox through the application boundary, collect finished
+    /// capture outcomes and probe results, reconcile the capture worker with
+    /// the published state, and start a validated probe on its worker.
+    /// Returns true when a new snapshot was published. Called from the app
+    /// `poll` only.
     pub(crate) fn pump(&mut self) -> bool {
         let mut changed = false;
         for intent in std::mem::take(&mut self.outbox) {
             self.session.apply(intent);
             changed = true;
+        }
+        if let Some(client) = &mut self.capture {
+            // Outcomes first, so the sync below sees the settled state and
+            // the outstanding-command flags reset before the next transition.
+            for event in client.drain() {
+                self.session.apply_capture_event(event);
+                changed = true;
+            }
+            if client.worker_gone() && self.session.snapshot().pipeline.is_active() {
+                // The worker died with a run in flight; never wait on it.
+                self.session.apply_capture_event(CaptureEvent::Failed(
+                    "the capture worker exited unexpectedly".to_owned(),
+                ));
+                changed = true;
+            }
+            client.sync(&self.session.snapshot());
         }
         if let Some(rx) = &self.probe_rx {
             match rx.try_recv() {
