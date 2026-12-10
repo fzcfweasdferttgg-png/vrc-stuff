@@ -19,6 +19,7 @@ use crate::application::{
     CaptureEvent, ModelState, ProbeKind, ProbeReport, ProbeState, UiIntent, UiSession, UiSnapshot,
 };
 use crate::capture_runtime::CaptureClient;
+use crate::logging::LogMode;
 
 /// Runs one probe off the UI thread. Injected by the composition root: the
 /// real binary supervises `hex-vrc-probe`, tests use an instant fake.
@@ -31,24 +32,35 @@ pub type ProbeExecutor = Arc<dyn Fn(ProbeKind) -> Result<ProbeReport, String> + 
 /// touched unless this executor does it.
 pub type PrepareExecutor = Arc<dyn Fn(&str, &AtomicBool) -> Result<(), String> + Send + Sync>;
 
-/// The Rune app's windows. The Model catalog joins the two verification
-/// views; Settings follows once the snapshot/intent boundary has proven
-/// itself (`docs/gui.md`).
+/// Applies a persisted logging mode to the running process logger. Injected
+/// by the composition root, which owns the `Logging` adapter; views never see
+/// it and never touch logging themselves. A failure is published as an honest
+/// error — the settings transaction already succeeded, so nothing is rolled
+/// back and nothing claims otherwise.
+pub type LogModeApplier = Arc<dyn Fn(LogMode) -> Result<(), String> + Send + Sync>;
+
+/// The Rune app's windows: the Control and Diagnostics verification views,
+/// the Model catalog, and Settings (`docs/gui.md`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Tab {
     #[default]
     Control,
     ModelCatalog,
     Diagnostics,
+    Settings,
 }
 
-/// Which language menu is open, if any. Purely visual state.
+/// Which menu is open, if any. Purely visual state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Menu {
     SelfSource,
     SelfTarget,
     PeerSource,
     PeerTarget,
+    SelfModel,
+    PeerModel,
+    LogMode,
+    UiLocale,
 }
 
 /// The Rune app's state: an application session behind a one-way boundary,
@@ -70,6 +82,7 @@ pub struct GuiState {
     /// download winds down promptly instead of running to completion after
     /// the window is gone.
     prepare_cancel: Arc<AtomicBool>,
+    log_mode_applier: Option<LogModeApplier>,
     capture: Option<CaptureClient>,
     waker: Option<Waker>,
 }
@@ -89,6 +102,7 @@ impl GuiState {
             prepare_executor: None,
             prepare_rx: None,
             prepare_cancel: Arc::new(AtomicBool::new(false)),
+            log_mode_applier: None,
             capture: None,
             waker: None,
         }
@@ -213,6 +227,13 @@ impl GuiState {
         self
     }
 
+    /// Inject the logging-mode applier the composition root owns. The real
+    /// binary forwards to the process `Logging` handle; tests record calls.
+    pub fn with_log_mode_applier(mut self, applier: LogModeApplier) -> Self {
+        self.log_mode_applier = Some(applier);
+        self
+    }
+
     /// Inject the capture client the composition root owns. The client only
     /// carries bounded channel ends; the capture runtime owns the worker.
     pub fn with_capture_client(mut self, client: CaptureClient) -> Self {
@@ -293,7 +314,24 @@ impl GuiState {
     pub(crate) fn pump(&mut self) -> bool {
         let mut changed = false;
         for intent in std::mem::take(&mut self.outbox) {
-            self.session.apply(intent);
+            // A logging-mode change reaches the process logger only after its
+            // settings transaction succeeded; the applier is the composition
+            // root's narrow port, never view I/O. An application failure is
+            // published honestly — the persisted setting stays, and nothing
+            // claims a rollback that did not happen.
+            let log_mode = match &intent {
+                UiIntent::SetLogMode(mode) => Some(*mode),
+                _ => None,
+            };
+            let outcome = self.session.apply(intent);
+            if let (Some(mode), true) = (log_mode, outcome.is_applied())
+                && let Some(applier) = &self.log_mode_applier
+                && let Err(reason) = applier(mode)
+            {
+                self.session.publish_error(format!(
+                    "the logging mode was saved but could not be applied: {reason}"
+                ));
+            }
             changed = true;
         }
         if let Some(client) = &mut self.capture {

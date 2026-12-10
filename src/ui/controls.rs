@@ -257,6 +257,59 @@ pub fn source_language_intent(source: AudioSource, code: Option<String>) -> UiIn
     }
 }
 
+/// One selectable option: its display label and the typed value it stands
+/// for. The label is what the select shows and what `on_choose` maps back.
+#[derive(Clone, Debug)]
+pub struct Choice<T> {
+    pub label: String,
+    pub value: T,
+}
+
+/// A keyed select over typed choices, mirroring [`language_select`]. Choosing
+/// an option only emits through `on_choose`; the boundary validates and
+/// persists it.
+#[allow(clippy::too_many_arguments)]
+pub fn choice_select<T: Clone + 'static>(
+    kit: &Kit,
+    key: &str,
+    label: &str,
+    menu: Menu,
+    choices: &[Choice<T>],
+    current: Option<&str>,
+    placeholder: &str,
+    open: bool,
+    layer: &mut Vec<El>,
+    on_choose: impl Fn(&mut GuiState, T) + Clone + 'static,
+) -> El {
+    let labels: Vec<String> = choices.iter().map(|choice| choice.label.clone()).collect();
+    let chooser = choices.to_vec();
+    Select::new(key, &labels)
+        .label(label)
+        .placeholder(placeholder)
+        .current(current)
+        .open(open)
+        .step_closed(true)
+        .on_toggle(move |state: &mut GuiState| state.toggle_menu(menu))
+        .on_close(|state: &mut GuiState| state.close_menu())
+        .on_choose(move |state: &mut GuiState, value: &str, _tx| {
+            if let Some(choice) = chooser.iter().find(|choice| choice.label == value) {
+                on_choose(state, choice.value.clone());
+            }
+            state.close_menu();
+        })
+        .build(kit, layer)
+}
+
+/// The catalog's display name for a stable id; unknown future ids render
+/// their id rather than nothing.
+pub fn model_display_name(id: &str) -> &str {
+    match id {
+        "whisper-large-v3-turbo" => "Whisper large-v3-turbo",
+        "silero-vad-v6.2" => "Silero VAD 6.2",
+        _ => id,
+    }
+}
+
 /// The intent for choosing `code` as `source`'s target language. The select
 /// offers no empty target, so a missing code is ignored.
 pub fn target_language_intent(source: AudioSource, code: Option<String>) -> Option<UiIntent> {

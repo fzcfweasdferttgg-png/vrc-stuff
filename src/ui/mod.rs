@@ -1,19 +1,19 @@
 //! The Rune GUI shell for Hex VRC: the Control and Diagnostics verification
-//! windows plus the Model catalog (`docs/gui.md`). Settings follows once the
-//! snapshot/intent boundary and the headless checks have proven themselves.
+//! windows, the Model catalog, and the first Settings window (`docs/gui.md`).
 //!
 //! The boundary is structural: view modules render an immutable
 //! [`UiSnapshot`](crate::application::UiSnapshot) and emit typed
 //! [`UiIntent`](crate::application::UiIntent) values through
 //! [`GuiState::emit`]; only the app `poll` pumps them into the application
 //! session. The GUI owns no capture, model, provider, settings persistence,
-//! or overlay lifecycle.
+//! logging, or overlay lifecycle.
 
 mod catalog;
 mod control;
 mod controls;
 mod diagnostics;
 pub mod i18n;
+mod settings;
 mod state;
 mod views;
 
@@ -22,7 +22,7 @@ use rune::{AppSpec, Tx, Waker};
 use crate::application::UiIntent;
 use crate::locale::UiLanguage;
 
-pub use state::{GuiState, Menu, PrepareExecutor, ProbeExecutor, Tab};
+pub use state::{GuiState, LogModeApplier, Menu, PrepareExecutor, ProbeExecutor, Tab};
 pub use views::view;
 
 /// App `poll`: pump queued intents through the application boundary and
@@ -47,6 +47,7 @@ pub const SCENES: &[Scene] = &[
     ("control", |_| {}),
     ("catalog", |state| state.set_tab(Tab::ModelCatalog)),
     ("diagnostics", |state| state.set_tab(Tab::Diagnostics)),
+    ("settings", |state| state.set_tab(Tab::Settings)),
     ("empty", |state| *state = GuiState::bare()),
     ("running", |state| {
         state.set_capture_client(crate::capture_runtime::fake_client(vec![

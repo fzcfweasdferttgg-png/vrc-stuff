@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicBool;
 use hex_vrc::application::{self, ModelState, ProbeKind, ProbeReport, UiSession};
 use hex_vrc::asr_runtime::{AsrRuntimeConfig, AsrRuntimes, CatalogArtifacts, GgufEngineLoader};
 use hex_vrc::capture_runtime::{CaptureRuntime, native_peer_factory};
+use hex_vrc::logging::Logging;
 use hex_vrc::model_catalog::{self, ModelDefinition};
 use hex_vrc::model_download::ModelProvider;
 use hex_vrc::paths::AppPaths;
@@ -99,10 +100,29 @@ fn main() -> ExitCode {
         };
 
     let language = session.settings().ui.language;
-    let state = GuiState::new(session)
+    // The process logger starts at the persisted `logging.mode`; later mode
+    // changes reach it through the narrow applier injected below, never
+    // through view I/O. Initialization is best-effort: a failure is a stderr
+    // warning and the window still runs, with mode changes simply having no
+    // live logger to apply to. Shutdown after `app.run()` is the bounded
+    // flush + shutdown the logger already provides.
+    let logging = match Logging::init(&paths.logs_dir, session.settings().logging.mode) {
+        Ok(logging) => Some(Arc::new(logging)),
+        Err(error) => {
+            eprintln!("hex-vrc-gui: logging could not be initialized: {error}");
+            None
+        }
+    };
+    let mut state = GuiState::new(session)
         .with_probe_executor(probe_executor(paths.clone()))
         .with_prepare_executor(prepare_executor(paths.clone()))
         .with_capture_client(capture_client);
+    if let Some(logging) = &logging {
+        let logging = Arc::clone(logging);
+        state = state.with_log_mode_applier(Arc::new(move |mode| {
+            logging.set_mode(mode).map_err(|error| error.to_string())
+        }));
+    }
     let app = rune::App::new(ui::app_spec())
         .init(move || state)
         .args(rune_arguments);
@@ -112,6 +132,10 @@ fn main() -> ExitCode {
     let _tray = tray.then(|| ui::install_tray(&handle, language)).flatten();
     app.run();
     drop(capture);
+    if let Some(logging) = &logging {
+        logging.flush();
+        logging.shutdown();
+    }
     ExitCode::SUCCESS
 }
 

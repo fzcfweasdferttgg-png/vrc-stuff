@@ -13,6 +13,7 @@ pub struct Strings {
     pub tab_control: &'static str,
     pub tab_catalog: &'static str,
     pub tab_diagnostics: &'static str,
+    pub tab_settings: &'static str,
     pub open_window: &'static str,
     pub quit: &'static str,
     pub state: &'static str,
@@ -60,12 +61,25 @@ pub struct Strings {
     pub report: &'static str,
     pub logs: &'static str,
     pub no_logs: &'static str,
+    pub speech_models: &'static str,
+    pub self_model: &'static str,
+    pub peer_model: &'static str,
+    pub default_model: &'static str,
+    pub models_note: &'static str,
+    pub logging: &'static str,
+    pub log_mode: &'static str,
+    pub log_mode_quiet: &'static str,
+    pub log_mode_normal: &'static str,
+    pub log_mode_debug: &'static str,
+    pub language: &'static str,
+    pub ui_language: &'static str,
 }
 
 const ENGLISH: Strings = Strings {
     tab_control: "Control",
     tab_catalog: "Model catalog",
     tab_diagnostics: "Diagnostics",
+    tab_settings: "Settings",
     open_window: "Open Hex VRC",
     quit: "Quit",
     state: "State",
@@ -113,12 +127,25 @@ const ENGLISH: Strings = Strings {
     report: "Report",
     logs: "Logs",
     no_logs: "No log lines yet.",
+    speech_models: "Speech models",
+    self_model: "Self model",
+    peer_model: "Peer model",
+    default_model: "Default",
+    models_note: "Model changes are only possible while the pipeline is stopped.",
+    logging: "Logging",
+    log_mode: "Log mode",
+    log_mode_quiet: "Quiet",
+    log_mode_normal: "Normal",
+    log_mode_debug: "Debug",
+    language: "Language",
+    ui_language: "Interface language",
 };
 
 const KOREAN: Strings = Strings {
     tab_control: "제어",
     tab_catalog: "모델 카탈로그",
     tab_diagnostics: "진단",
+    tab_settings: "설정",
     open_window: "Hex VRC 열기",
     quit: "종료",
     state: "상태",
@@ -166,12 +193,25 @@ const KOREAN: Strings = Strings {
     report: "보고서",
     logs: "로그",
     no_logs: "아직 로그가 없습니다.",
+    speech_models: "음성 모델",
+    self_model: "내 모델",
+    peer_model: "상대방 모델",
+    default_model: "기본",
+    models_note: "모델 변경은 파이프라인이 중지된 상태에서만 가능합니다.",
+    logging: "로깅",
+    log_mode: "로그 모드",
+    log_mode_quiet: "조용함",
+    log_mode_normal: "보통",
+    log_mode_debug: "디버그",
+    language: "언어",
+    ui_language: "인터페이스 언어",
 };
 
 const JAPANESE: Strings = Strings {
     tab_control: "コントロール",
     tab_catalog: "モデルカタログ",
     tab_diagnostics: "診断",
+    tab_settings: "設定",
     open_window: "Hex VRCを開く",
     quit: "終了",
     state: "状態",
@@ -219,12 +259,25 @@ const JAPANESE: Strings = Strings {
     report: "レポート",
     logs: "ログ",
     no_logs: "まだログがありません。",
+    speech_models: "音声モデル",
+    self_model: "自分のモデル",
+    peer_model: "相手のモデル",
+    default_model: "デフォルト",
+    models_note: "モデルの変更はパイプラインが停止しているときのみ可能です。",
+    logging: "ロギング",
+    log_mode: "ログモード",
+    log_mode_quiet: "クワイエット",
+    log_mode_normal: "通常",
+    log_mode_debug: "デバッグ",
+    language: "言語",
+    ui_language: "表示言語",
 };
 
 const SIMPLIFIED_CHINESE: Strings = Strings {
     tab_control: "控制",
     tab_catalog: "模型目录",
     tab_diagnostics: "诊断",
+    tab_settings: "设置",
     open_window: "打开 Hex VRC",
     quit: "退出",
     state: "状态",
@@ -272,12 +325,25 @@ const SIMPLIFIED_CHINESE: Strings = Strings {
     report: "报告",
     logs: "日志",
     no_logs: "暂无日志。",
+    speech_models: "语音模型",
+    self_model: "自己的模型",
+    peer_model: "对方模型",
+    default_model: "默认",
+    models_note: "只有在管道停止时才能更改模型。",
+    logging: "日志记录",
+    log_mode: "日志模式",
+    log_mode_quiet: "静默",
+    log_mode_normal: "正常",
+    log_mode_debug: "调试",
+    language: "语言",
+    ui_language: "界面语言",
 };
 
 const RUSSIAN: Strings = Strings {
     tab_control: "Управление",
     tab_catalog: "Каталог моделей",
     tab_diagnostics: "Диагностика",
+    tab_settings: "Настройки",
     open_window: "Открыть Hex VRC",
     quit: "Выход",
     state: "Состояние",
@@ -325,6 +391,18 @@ const RUSSIAN: Strings = Strings {
     report: "Отчёт",
     logs: "Журнал",
     no_logs: "Пока нет записей.",
+    speech_models: "Речевые модели",
+    self_model: "Своя модель",
+    peer_model: "Модель собеседников",
+    default_model: "По умолчанию",
+    models_note: "Изменять модели можно только при остановленном конвейере.",
+    logging: "Журналирование",
+    log_mode: "Режим журнала",
+    log_mode_quiet: "Тихий",
+    log_mode_normal: "Обычный",
+    log_mode_debug: "Отладка",
+    language: "Язык",
+    ui_language: "Язык интерфейса",
 };
 
 /// The string table for one GUI locale.
@@ -356,6 +434,7 @@ mod tests {
                 ("tab_control", strings.tab_control),
                 ("tab_catalog", strings.tab_catalog),
                 ("tab_diagnostics", strings.tab_diagnostics),
+                ("tab_settings", strings.tab_settings),
                 ("open_window", strings.open_window),
                 ("quit", strings.quit),
                 ("state", strings.state),
@@ -406,6 +485,18 @@ mod tests {
                 ("report", strings.report),
                 ("logs", strings.logs),
                 ("no_logs", strings.no_logs),
+                ("speech_models", strings.speech_models),
+                ("self_model", strings.self_model),
+                ("peer_model", strings.peer_model),
+                ("default_model", strings.default_model),
+                ("models_note", strings.models_note),
+                ("logging", strings.logging),
+                ("log_mode", strings.log_mode),
+                ("log_mode_quiet", strings.log_mode_quiet),
+                ("log_mode_normal", strings.log_mode_normal),
+                ("log_mode_debug", strings.log_mode_debug),
+                ("language", strings.language),
+                ("ui_language", strings.ui_language),
             ] {
                 assert!(!value.trim().is_empty(), "{language:?} is missing {name}");
             }
@@ -431,10 +522,22 @@ mod tests {
                 localized.tab_catalog, english.tab_catalog,
                 "{language:?} catalog"
             );
+            assert_ne!(
+                localized.tab_settings, english.tab_settings,
+                "{language:?} settings"
+            );
             assert_ne!(localized.prepare, english.prepare, "{language:?} prepare");
             assert_ne!(
                 localized.transcripts, english.transcripts,
                 "{language:?} transcripts"
+            );
+            assert_ne!(
+                localized.log_mode, english.log_mode,
+                "{language:?} log mode"
+            );
+            assert_ne!(
+                localized.ui_language, english.ui_language,
+                "{language:?} ui language"
             );
         }
     }

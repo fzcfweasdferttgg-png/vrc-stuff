@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::AudioSource;
 use crate::locale::UiLanguage;
+use crate::logging::LogMode;
 use crate::settings::{Settings, SettingsStore};
 
 /// Newest transcript entries kept for the Control view; older ones drop off.
@@ -404,6 +405,14 @@ pub struct ModelEntry {
     pub state: ModelState,
 }
 
+/// The pipeline role of one catalog model id.
+fn role_of(id: crate::model_catalog::ModelId) -> ModelRole {
+    match id {
+        crate::model_catalog::ModelId::WhisperLargeV3Turbo => ModelRole::Asr,
+        crate::model_catalog::ModelId::SileroVad62 => ModelRole::Vad,
+    }
+}
+
 /// The catalog definitions as fresh snapshot entries, all `Unknown` until the
 /// composition root injects an inventory or a preparation completes.
 fn initial_model_entries() -> Vec<ModelEntry> {
@@ -411,10 +420,7 @@ fn initial_model_entries() -> Vec<ModelEntry> {
         .iter()
         .map(|definition| ModelEntry {
             id: definition.id.as_str().to_owned(),
-            role: match definition.id {
-                crate::model_catalog::ModelId::WhisperLargeV3Turbo => ModelRole::Asr,
-                crate::model_catalog::ModelId::SileroVad62 => ModelRole::Vad,
-            },
+            role: role_of(definition.id),
             bytes: definition.bytes,
             state: ModelState::Unknown,
         })
@@ -463,6 +469,9 @@ pub struct UiSnapshot {
     pub translation: TranslationSnapshot,
     pub overlay_enabled: bool,
     pub ui_language: UiLanguage,
+    /// The persisted logging mode; the composition root applies changes to
+    /// the process logger after the settings transaction succeeds.
+    pub log_mode: LogMode,
     pub transcripts: Vec<TranscriptEntry>,
     pub errors: Vec<UiError>,
     pub models: Vec<ModelEntry>,
@@ -492,6 +501,17 @@ pub enum UiIntent {
     SetTranslationEnabled(bool),
     SetOverlayEnabled(bool),
     SetUiLanguage(UiLanguage),
+    /// Select a channel's ASR model from the catalog. `None` is the documented
+    /// default: the pinned Whisper large-v3-turbo. Only catalog ASR models are
+    /// accepted, and changes are rejected while the pipeline is active.
+    SetAsrModel {
+        source: AudioSource,
+        model: Option<String>,
+    },
+    /// Persist a logging mode. The composition root applies the change to the
+    /// process logger after the transaction succeeds; a runtime application
+    /// failure is published as an error without rolling the setting back.
+    SetLogMode(LogMode),
     Start,
     Stop,
     /// Explicitly download and verify one catalog model (Hugging Face,
@@ -565,6 +585,7 @@ impl UiSession {
             },
             overlay_enabled: self.settings.overlay.enabled,
             ui_language: self.settings.ui.language,
+            log_mode: self.settings.logging.mode,
             transcripts: self.transcripts.iter().cloned().collect(),
             errors: self.errors.iter().cloned().collect(),
             models: self.models.clone(),
@@ -602,6 +623,13 @@ impl UiSession {
             }
             UiIntent::SetUiLanguage(language) => {
                 self.settings.ui.language = *language;
+                self.persist(intent.clone())
+            }
+            UiIntent::SetAsrModel { source, model } => {
+                self.set_asr_model(*source, model.clone(), &intent)
+            }
+            UiIntent::SetLogMode(mode) => {
+                self.settings.logging.mode = *mode;
                 self.persist(intent.clone())
             }
             UiIntent::Start => self.start(&intent),
@@ -696,6 +724,49 @@ impl UiSession {
                 self.settings.translation.peer_target_language = info.code.to_owned();
             }
         }
+        self.persist(intent.clone())
+    }
+
+    fn set_asr_model(
+        &mut self,
+        source: AudioSource,
+        model: Option<String>,
+        intent: &UiIntent,
+    ) -> IntentOutcome {
+        if self.pipeline.is_active() {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "stop the pipeline before changing models".to_owned(),
+            };
+        }
+        let normalized = match model {
+            // `None` is the documented default: the pinned Whisper
+            // large-v3-turbo the capture runtime resolves an absent selection
+            // to. It is always a valid choice.
+            None => None,
+            Some(id) => match crate::model_catalog::ModelDefinition::by_id(&id) {
+                Some(definition) if role_of(definition.id) == ModelRole::Asr => {
+                    Some(definition.id.as_str().to_owned())
+                }
+                Some(_) => {
+                    return IntentOutcome::Rejected {
+                        intent: intent.clone(),
+                        reason: format!("{id} is not an ASR model"),
+                    };
+                }
+                None => {
+                    return IntentOutcome::Rejected {
+                        intent: intent.clone(),
+                        reason: format!("unknown model: {id}"),
+                    };
+                }
+            },
+        };
+        let channel = match source {
+            AudioSource::SelfSource => &mut self.settings.transcription.self_channel,
+            AudioSource::Peer => &mut self.settings.transcription.peer_channel,
+        };
+        channel.model = normalized;
         self.persist(intent.clone())
     }
 
@@ -1022,8 +1093,9 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, max: usize) {
 ///
 /// Grammar: `start`, `stop`, `self on|off`, `peer on|off`, `translation
 /// on|off`, `overlay on|off`, `source-language self|peer CODE|none`,
-/// `target-language self|peer CODE`, `ui-language CODE`, `prepare-model ID`,
-/// `probe system|capture`, `clear-transcripts`.
+/// `target-language self|peer CODE`, `ui-language CODE`, `asr-model self|peer
+/// ID|none`, `log-mode quiet|normal|debug`, `prepare-model ID`, `probe
+/// system|capture`, `clear-transcripts`.
 pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
     let on_off = |value: Option<&&str>| -> Result<bool, String> {
         match value.map(|v| v.to_ascii_lowercase()) {
@@ -1072,6 +1144,21 @@ pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
             };
             Ok(UiIntent::SetUiLanguage(language))
         }
+        ["asr-model", which, id] => {
+            let model = if id.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some((*id).to_owned())
+            };
+            Ok(UiIntent::SetAsrModel {
+                source: source(Some(&which))?,
+                model,
+            })
+        }
+        ["log-mode", mode] => {
+            let mode = mode.parse::<LogMode>()?;
+            Ok(UiIntent::SetLogMode(mode))
+        }
         ["prepare-model", id] => Ok(UiIntent::PrepareModel {
             id: (*id).to_owned(),
         }),
@@ -1087,7 +1174,8 @@ pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
         _ => Err(format!(
             "unsupported command: {} (expected start, stop, self on|off, peer on|off, \
              translation on|off, overlay on|off, source-language self|peer CODE|none, \
-             target-language self|peer CODE, ui-language CODE, prepare-model ID, \
+             target-language self|peer CODE, ui-language CODE, asr-model self|peer ID|none, \
+             log-mode quiet|normal|debug, prepare-model ID, \
              probe system|capture, clear-transcripts)",
             arguments.join(" ")
         )),
@@ -1595,6 +1683,24 @@ mod tests {
                 UiIntent::SetUiLanguage(UiLanguage::Russian),
             ),
             (
+                &["asr-model", "peer", "whisper-large-v3-turbo"],
+                UiIntent::SetAsrModel {
+                    source: AudioSource::Peer,
+                    model: Some("whisper-large-v3-turbo".to_owned()),
+                },
+            ),
+            (
+                &["asr-model", "self", "none"],
+                UiIntent::SetAsrModel {
+                    source: AudioSource::SelfSource,
+                    model: None,
+                },
+            ),
+            (
+                &["log-mode", "debug"],
+                UiIntent::SetLogMode(crate::logging::LogMode::Debug),
+            ),
+            (
                 &["prepare-model", "silero-vad-v6.2"],
                 UiIntent::PrepareModel {
                     id: "silero-vad-v6.2".to_owned(),
@@ -1627,6 +1733,7 @@ mod tests {
         assert!(parse_command(&["self", "maybe"]).is_err());
         assert!(parse_command(&["prepare-model"]).is_err());
         assert!(parse_command(&["ui-language", "koo"]).is_err());
+        assert!(parse_command(&["log-mode", "everything"]).is_err());
         assert_eq!(
             parse_command(&["ui-language", "ru-RU"]).unwrap(),
             UiIntent::SetUiLanguage(UiLanguage::Russian)
@@ -1648,5 +1755,125 @@ mod tests {
         assert!(reason.contains("could not be saved"));
         assert!(!session.snapshot().overlay_enabled);
         assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+    }
+
+    #[test]
+    fn asr_model_selection_validates_against_the_catalog() {
+        let (directory, mut session) = session("asr-model");
+        // A catalog ASR model is accepted and persists for each channel.
+        assert!(matches!(
+            session.apply(UiIntent::SetAsrModel {
+                source: AudioSource::Peer,
+                model: Some("whisper-large-v3-turbo".to_owned()),
+            }),
+            IntentOutcome::Saved { .. }
+        ));
+        assert_eq!(
+            session.snapshot().peer_channel.model.as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+        let reloaded = SettingsStore::load(&directory.path().join("settings.json"));
+        assert_eq!(
+            reloaded
+                .settings()
+                .transcription
+                .peer_channel
+                .model
+                .as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+
+        // `None` is the documented default Whisper selection and clears back.
+        assert!(matches!(
+            session.apply(UiIntent::SetAsrModel {
+                source: AudioSource::Peer,
+                model: None,
+            }),
+            IntentOutcome::Saved { .. }
+        ));
+        assert_eq!(session.snapshot().peer_channel.model, None);
+
+        // Unknown ids and non-ASR catalog models are rejected untouched.
+        for (model, reason_part) in [
+            ("unknown-model", "unknown model"),
+            ("silero-vad-v6.2", "not an ASR model"),
+        ] {
+            let before = session.snapshot();
+            let outcome = session.apply(UiIntent::SetAsrModel {
+                source: AudioSource::SelfSource,
+                model: Some(model.to_owned()),
+            });
+            let IntentOutcome::Rejected { reason, .. } = outcome else {
+                panic!("expected rejection for {model}");
+            };
+            assert!(reason.contains(reason_part), "{model}: {reason}");
+            assert_eq!(session.snapshot().self_channel, before.self_channel);
+        }
+    }
+
+    #[test]
+    fn asr_model_changes_are_locked_while_the_pipeline_is_active() {
+        let (_directory, mut session) = session("asr-model-locked");
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        session.apply(UiIntent::SetPeerEnabled(false));
+        session.apply(UiIntent::Start);
+        assert_eq!(session.snapshot().pipeline, PipelineState::Starting);
+        let outcome = session.apply(UiIntent::SetAsrModel {
+            source: AudioSource::SelfSource,
+            model: Some("whisper-large-v3-turbo".to_owned()),
+        });
+        let IntentOutcome::Rejected { reason, .. } = outcome else {
+            panic!("expected rejection");
+        };
+        assert!(reason.contains("stop the pipeline"), "{reason}");
+        assert_eq!(session.snapshot().self_channel.model, None);
+    }
+
+    #[test]
+    fn a_failed_model_save_reverts_the_settings_transaction() {
+        let directory = TestDirectory::new("model-revert");
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, b"not json").unwrap();
+        let store = SettingsStore::load(&path);
+        let mut session = UiSession::new(store);
+        let outcome = session.apply(UiIntent::SetAsrModel {
+            source: AudioSource::SelfSource,
+            model: Some("whisper-large-v3-turbo".to_owned()),
+        });
+        let IntentOutcome::Reverted { reason, .. } = outcome else {
+            panic!("expected a revert");
+        };
+        assert!(reason.contains("could not be saved"));
+        assert_eq!(session.snapshot().self_channel.model, None);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+    }
+
+    #[test]
+    fn log_mode_changes_persist_and_reload() {
+        let (directory, mut session) = session("log-mode");
+        assert_eq!(session.snapshot().log_mode, LogMode::Normal);
+        assert!(matches!(
+            session.apply(UiIntent::SetLogMode(LogMode::Debug)),
+            IntentOutcome::Saved { .. }
+        ));
+        assert_eq!(session.snapshot().log_mode, LogMode::Debug);
+        let reloaded = SettingsStore::load(&directory.path().join("settings.json"));
+        assert_eq!(reloaded.settings().logging.mode, LogMode::Debug);
+        // The mode stays adjustable while the pipeline runs; it applies to the
+        // process logger, not to capture.
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        session.apply(UiIntent::SetPeerEnabled(false));
+        session.apply(UiIntent::Start);
+        assert!(matches!(
+            session.apply(UiIntent::SetLogMode(LogMode::Quiet)),
+            IntentOutcome::Saved { .. }
+        ));
+        assert_eq!(session.snapshot().log_mode, LogMode::Quiet);
     }
 }

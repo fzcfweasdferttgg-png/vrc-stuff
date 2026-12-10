@@ -19,6 +19,7 @@ use hex_vrc::application::{
 };
 use hex_vrc::capture_runtime::fake_client;
 use hex_vrc::locale::UiLanguage;
+use hex_vrc::logging::LogMode;
 use hex_vrc::settings::SettingsStore;
 use hex_vrc::ui::{self, GuiState, i18n};
 use rune::text::TextSystem;
@@ -54,6 +55,30 @@ fn click(rt: &mut Runtime<GuiState>, key: &str) {
     let (x, y) = rt
         .find(key)
         .unwrap_or_else(|| panic!("no element keyed {key}"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+}
+
+/// Open the select behind `trigger` and choose the option whose accessible
+/// name is exactly `option`, then run one frame so the emitted intent pumps.
+fn choose(rt: &mut Runtime<GuiState>, trigger: &str, option: &str) {
+    click(rt, trigger);
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    let node = all
+        .iter()
+        .copied()
+        .find(|node| {
+            node["role"].as_str() == Some("list-box-option")
+                && node["name"].as_str() == Some(option)
+        })
+        .unwrap_or_else(|| panic!("the open select lists {option}"));
+    let bounds = node["bounds"].as_array().expect("the option has bounds");
+    let (x, y) = (
+        bounds[0].as_f64().unwrap() as f32 + bounds[2].as_f64().unwrap() as f32 / 2.0,
+        bounds[1].as_f64().unwrap() as f32 + bounds[3].as_f64().unwrap() as f32 / 2.0,
+    );
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(FRAME);
@@ -133,7 +158,7 @@ fn snapshot_dir() -> PathBuf {
 #[test]
 fn every_window_renders_light_and_dark_pngs() {
     let dir = snapshot_dir();
-    for scene_name in ["control", "catalog", "diagnostics"] {
+    for scene_name in ["control", "catalog", "diagnostics", "settings"] {
         let mut renders = Vec::new();
         for dark in [false, true] {
             let Some((width, height, pixels)) = render(scene(scene_name), dark) else {
@@ -249,6 +274,10 @@ fn every_control_has_an_accessible_name() {
     assert!(has_state(catalog_tab, "unselected"));
     let diagnostics_tab = node_by_key(&all, "tab-diagnostics");
     assert!(has_state(diagnostics_tab, "unselected"));
+    let settings_tab = node_by_key(&all, "tab-settings");
+    assert_eq!(settings_tab["role"].as_str(), Some("tab"));
+    assert_eq!(settings_tab["name"].as_str(), Some("Settings"));
+    assert!(has_state(settings_tab, "unselected"));
 
     // The pipeline action and state are named.
     let start_stop = node_by_key(&all, "start-stop");
@@ -309,6 +338,26 @@ fn every_control_has_an_accessible_name() {
     assert_eq!(whisper_state["name"].as_str(), Some("State: Not installed"));
     let silero_state = node_by_key(&all, "silero-vad-v6.2-state");
     assert_eq!(silero_state["name"].as_str(), Some("State: Verified"));
+
+    // The Settings view names its tab and every select.
+    let rt = runtime(scene("settings"));
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    let settings_tab = node_by_key(&all, "tab-settings");
+    assert!(has_state(settings_tab, "selected"));
+    for (key, value) in [
+        ("self-model-trigger", "Default (Whisper large-v3-turbo)"),
+        ("peer-model-trigger", "Default (Whisper large-v3-turbo)"),
+        ("log-mode-trigger", "Normal"),
+        ("ui-language-trigger", "English"),
+    ] {
+        let node = node_by_key(&all, key);
+        assert_eq!(node["role"].as_str(), Some("combo-box"), "{key}");
+        assert!(
+            node["value"].as_str().unwrap_or("").contains(value),
+            "{key} shows {value}: {node}"
+        );
+    }
 }
 
 #[test]
@@ -340,6 +389,11 @@ fn the_window_speaks_all_five_gui_locales() {
             node_by_key(&all, "tab-diagnostics")["name"].as_str(),
             Some(strings.tab_diagnostics),
             "{language:?} diagnostics tab"
+        );
+        assert_eq!(
+            node_by_key(&all, "tab-settings")["name"].as_str(),
+            Some(strings.tab_settings),
+            "{language:?} settings tab"
         );
         assert_eq!(
             node_by_key(&all, "start-stop")["name"].as_str(),
@@ -855,6 +909,164 @@ fn a_preparation_without_an_executor_fails_cleanly() {
     assert!(reason.contains("not wired"), "{reason}");
     // The other model was never touched.
     assert_eq!(models[1].state, ModelState::Unknown);
+}
+
+// ---- Settings --------------------------------------------------------------
+
+#[test]
+fn the_settings_window_selects_asr_models_through_the_boundary() {
+    let mut rt = runtime(scene("settings"));
+    // The fixture starts on the documented default: no explicit selection,
+    // which the capture runtime resolves to the pinned Whisper.
+    assert_eq!(rt.state.snapshot().self_channel.model, None);
+    assert_eq!(rt.state.snapshot().peer_channel.model, None);
+
+    choose(&mut rt, "self-model-trigger", "Whisper large-v3-turbo");
+    assert_eq!(
+        rt.state.snapshot().self_channel.model.as_deref(),
+        Some("whisper-large-v3-turbo")
+    );
+    assert!(matches!(
+        rt.state.snapshot().last_outcome,
+        Some(IntentOutcome::Saved { .. })
+    ));
+
+    // The channels are independent: the peer selection does not touch self.
+    choose(&mut rt, "peer-model-trigger", "Whisper large-v3-turbo");
+    assert_eq!(
+        rt.state.snapshot().peer_channel.model.as_deref(),
+        Some("whisper-large-v3-turbo")
+    );
+    assert_eq!(
+        rt.state.snapshot().self_channel.model.as_deref(),
+        Some("whisper-large-v3-turbo")
+    );
+
+    // The default option clears the selection back to the documented default.
+    choose(
+        &mut rt,
+        "peer-model-trigger",
+        "Default (Whisper large-v3-turbo)",
+    );
+    assert_eq!(rt.state.snapshot().peer_channel.model, None);
+    assert_eq!(
+        rt.state.open_menu(),
+        None,
+        "the select closed after choosing"
+    );
+}
+
+#[test]
+fn asr_model_changes_are_rejected_while_the_pipeline_runs() {
+    let mut rt = runtime(scene("running"));
+    assert_eq!(rt.state.snapshot().pipeline, PipelineState::Running);
+    rt.update(|state, _| state.set_tab(ui::Tab::Settings));
+    rt.frame(FRAME);
+
+    choose(&mut rt, "self-model-trigger", "Whisper large-v3-turbo");
+    let snapshot = rt.state.snapshot();
+    let Some(outcome) = &snapshot.last_outcome else {
+        panic!("the rejection was published");
+    };
+    assert!(matches!(outcome, IntentOutcome::Rejected { .. }));
+    assert!(outcome.reason().unwrap().contains("stop the pipeline"));
+    assert_eq!(
+        snapshot.self_channel.model, None,
+        "the rejection changed nothing"
+    );
+}
+
+#[test]
+fn the_logging_mode_applies_through_the_injected_applier() {
+    let applied = Arc::new(Mutex::new(Vec::new()));
+    let applier: ui::LogModeApplier = {
+        let applied = Arc::clone(&applied);
+        Arc::new(move |mode| {
+            applied.lock().unwrap().push(mode);
+            Ok(())
+        })
+    };
+    let mut state = scene("settings").with_log_mode_applier(applier);
+    state.set_waker(Arc::new(|| {}));
+    let mut rt = runtime(state);
+
+    choose(&mut rt, "log-mode-trigger", "Debug");
+    assert_eq!(rt.state.snapshot().log_mode, LogMode::Debug);
+    assert_eq!(applied.lock().unwrap().as_slice(), &[LogMode::Debug]);
+    // The select shows the new mode.
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    assert!(
+        node_by_key(&all, "log-mode-trigger")["value"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Debug")
+    );
+
+    // A second change applies in order.
+    choose(&mut rt, "log-mode-trigger", "Quiet");
+    assert_eq!(
+        applied.lock().unwrap().as_slice(),
+        &[LogMode::Debug, LogMode::Quiet]
+    );
+}
+
+#[test]
+fn a_logging_mode_application_failure_is_an_honest_error_without_rollback() {
+    let applier: ui::LogModeApplier =
+        Arc::new(|_mode| Err("the logger rejected the new mode".to_owned()));
+    let mut state = scene("settings").with_log_mode_applier(applier);
+    state.set_waker(Arc::new(|| {}));
+    let mut rt = runtime(state);
+
+    choose(&mut rt, "log-mode-trigger", "Quiet");
+    let snapshot = rt.state.snapshot();
+    // The settings transaction succeeded and stays; nothing claims a rollback.
+    assert_eq!(snapshot.log_mode, LogMode::Quiet);
+    assert!(matches!(
+        snapshot.last_outcome,
+        Some(IntentOutcome::Saved { .. })
+    ));
+    // The runtime application failure is published as an honest error.
+    assert!(
+        snapshot
+            .errors
+            .iter()
+            .any(|error| error.message.contains("could not be applied")),
+        "the application failure was published: {:?}",
+        snapshot.errors
+    );
+}
+
+#[test]
+fn choosing_a_locale_in_settings_localizes_the_window_immediately() {
+    let mut rt = runtime(scene("settings"));
+    choose(&mut rt, "ui-language-trigger", "한국어");
+    assert_eq!(rt.state.snapshot().ui_language, UiLanguage::Korean);
+    // The locale choice persists through the boundary.
+    assert!(matches!(
+        rt.state.snapshot().last_outcome,
+        Some(IntentOutcome::Saved { .. })
+    ));
+    // The very next published frame renders in the new locale.
+    let strings = i18n::strings(UiLanguage::Korean);
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    assert_eq!(
+        node_by_key(&all, "tab-settings")["name"].as_str(),
+        Some(strings.tab_settings)
+    );
+    assert_eq!(
+        node_by_key(&all, "ui-language-trigger")["name"].as_str(),
+        Some(strings.ui_language)
+    );
+    // The select shows the chosen endonym.
+    assert!(
+        node_by_key(&all, "ui-language-trigger")["value"]
+            .as_str()
+            .unwrap_or("")
+            .contains("한국어")
+    );
 }
 
 /// A quiet fake run for the wake regression: it publishes nothing on its

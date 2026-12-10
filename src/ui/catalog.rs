@@ -11,7 +11,7 @@ use rune::tok::space;
 use rune::{El, ScrollSpec, col, row};
 use rune_kit::Kit;
 
-use super::controls::{BadgeTone, badge, button, note, outcome_line, section};
+use super::controls::{BadgeTone, badge, button, model_display_name, note, outcome_line, section};
 use super::i18n::Strings;
 use super::state::GuiState;
 use crate::application::{ModelEntry, ModelRole, ModelState, UiIntent, UiSnapshot};
@@ -91,20 +91,10 @@ fn model_card(entry: &ModelEntry, strings: &Strings, kit: &Kit) -> El {
     section(
         kit,
         &format!("model-{}", entry.id),
-        display_name(&entry.id),
+        model_display_name(&entry.id),
         rows,
         false,
     )
-}
-
-/// The catalog's display name for a stable id; unknown future ids render
-/// their id rather than nothing.
-fn display_name(id: &str) -> &str {
-    match id {
-        "whisper-large-v3-turbo" => "Whisper large-v3-turbo",
-        "silero-vad-v6.2" => "Silero VAD 6.2",
-        _ => id,
-    }
 }
 
 /// The pipeline role as the technical acronym used in every locale.
