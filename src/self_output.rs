@@ -481,7 +481,8 @@ where
                 .publish(Channel::SelfUser, output.utterance_id, text);
             errors.extend(self.drain_osc_events());
         }
-        if let Some(overlay) = &mut self.overlay
+        if !self.overlay_failed
+            && let Some(overlay) = &mut self.overlay
             && let Err(error) = overlay.publish_self(output.overlay_update())
         {
             // Terminal child loss or shutdown refusal: report once, never loop.
@@ -916,6 +917,30 @@ mod tests {
                 .iter()
                 .all(|e| !e.contains("private source"))
         );
+    }
+
+    #[test]
+    fn terminal_overlay_failure_is_not_republished_for_each_self_result() {
+        let sender = FakeSender::default();
+        let clock = FakeClock::new();
+        let mut output = test_output(sender, clock, factory(false));
+        assert!(output.configure(true, "en").is_empty());
+        // Force the existing sink into its terminal shutdown state. The first
+        // publish reports the refusal; subsequent self results must not call
+        // publish_self again and repeat the same terminal error.
+        output.overlay.as_mut().unwrap().shutdown();
+        let first = output.publish(&SelfOutput::from_utterance(
+            &utterance(1, "one", None),
+            "en",
+        ));
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("overlay publish failed"));
+        assert!(!output.overlay_running());
+        let second = output.publish(&SelfOutput::from_utterance(
+            &utterance(2, "two", None),
+            "en",
+        ));
+        assert!(second.is_empty(), "terminal overlay stayed suppressed");
     }
 
     #[test]
