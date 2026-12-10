@@ -453,6 +453,13 @@ fn every_control_in_all_five_windows_has_an_accessible_name() {
         let submit = node_by_key(&all, "submit-manual-text");
         assert_eq!(submit["role"].as_str(), Some("button"));
         assert_eq!(submit["name"].as_str(), Some("Submit"));
+        assert!(has_state(submit, "disabled"), "empty draft disables Submit");
+        assert!(
+            !submit["actions"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|a| a.as_str() == Some("focus"))),
+            "disabled Submit is removed from keyboard focus: {submit}"
+        );
         assert!(w.find("transcript-0").is_some());
         assert!(w.find("transcript-1").is_some());
         assert!(w.find("empty").is_none());
@@ -1003,6 +1010,7 @@ fn rejected_manual_submission_keeps_the_draft_and_explains_why() {
     open_child(&mut rt, WindowKey::Transcription);
     rt.with_window("transcription", |w| {
         w.update(|state, _| state.manual_draft_mut().replace_text("keep this draft"));
+        w.frame(FRAME);
         click(w, "submit-manual-text");
     })
     .unwrap();
@@ -1066,6 +1074,7 @@ fn duplicate_manual_submission_is_rejected_while_pending_and_keeps_new_draft() {
     open_child(&mut rt, WindowKey::Transcription);
     rt.with_window("transcription", |w| {
         w.update(|state, _| state.manual_draft_mut().replace_text("first submission"));
+        w.frame(FRAME);
         click(w, "submit-manual-text");
     })
     .unwrap();
@@ -1082,11 +1091,48 @@ fn duplicate_manual_submission_is_rejected_while_pending_and_keeps_new_draft() {
     );
     assert!(rt.state.manual_draft().text.is_empty());
 
-    // While the first submission is in flight, a second one is rejected and
-    // the new draft stays intact.
+    // While the first submission is in flight, Submit stays disabled and
+    // unfocusable even with a new draft; clicking it or pressing Enter
+    // queues nothing.
     rt.with_window("transcription", |w| {
         w.update(|state, _| state.manual_draft_mut().replace_text("second submission"));
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let submit = node_by_key(&nodes(&tree), "submit-manual-text");
+        assert!(has_state(submit, "disabled"));
+        assert!(
+            !submit["actions"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|a| a.as_str() == Some("focus")))
+        );
         click(w, "submit-manual-text");
+        assert_eq!(
+            w.state.pending_intents(),
+            0,
+            "disabled Submit ignores clicks"
+        );
+        click_manual_editor(w);
+        w.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        w.frame(FRAME);
+        assert_eq!(
+            w.state.pending_intents(),
+            0,
+            "Enter is guarded while pending"
+        );
+    })
+    .unwrap();
+    rt.frame(FRAME);
+
+    // The application boundary still rejects a duplicate intent authoritatively.
+    rt.with_window("transcription", |w| {
+        w.update(|state, _| {
+            state.emit(UiIntent::SubmitManualText {
+                text: "second submission".to_owned(),
+            });
+        });
     })
     .unwrap();
     rt.frame(FRAME);
@@ -1107,7 +1153,66 @@ fn duplicate_manual_submission_is_rejected_while_pending_and_keeps_new_draft() {
                 .is_some_and(|entry| entry.text == "first submission" && entry.error.is_some())
     }));
     assert_eq!(rt.state.manual_draft().text, "second submission");
+    rt.with_window("transcription", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let submit = node_by_key(&nodes(&tree), "submit-manual-text");
+        assert!(
+            !has_state(submit, "disabled"),
+            "Submit re-enables once idle"
+        );
+        assert!(
+            submit["actions"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|a| a.as_str() == Some("focus")))
+        );
+    })
+    .unwrap();
     drop(capture);
+}
+
+#[test]
+fn empty_draft_disables_and_unfocuses_submit_and_enter_is_a_noop() {
+    let mut state = scene("control");
+    state.set_capture_client(fake_client(vec![]));
+    let mut rt = runtime(state);
+    open_child(&mut rt, WindowKey::Transcription);
+    rt.with_window("transcription", |w| {
+        click_manual_editor(w);
+        click(w, "submit-manual-text");
+        w.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods {
+                cmd: true,
+                ctrl: true,
+                ..rune::Mods::default()
+            },
+        });
+        w.frame(FRAME);
+        assert_eq!(w.state.pending_intents(), 0, "empty draft never submits");
+
+        click_manual_editor(w);
+        w.paste("hello via enter");
+        w.frame(FRAME);
+        assert_eq!(w.state.manual_draft().text, "hello via enter");
+        let tree = w.accessibility_json();
+        let submit = node_by_key(&nodes(&tree), "submit-manual-text");
+        assert!(
+            !has_state(submit, "disabled"),
+            "non-empty draft enables Submit"
+        );
+        click_manual_editor(w);
+        w.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        w.frame(FRAME);
+        assert_eq!(w.state.pending_intents(), 1, "Enter submits a valid draft");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    assert!(rt.state.manual_draft().text.is_empty());
+    assert_eq!(rt.state.pending_intents(), 0);
 }
 
 #[test]
@@ -1137,6 +1242,7 @@ fn a_panicking_manual_worker_cannot_leave_pending_stuck() {
     open_child(&mut rt, WindowKey::Transcription);
     rt.with_window("transcription", |w| {
         w.update(|state, _| state.manual_draft_mut().replace_text("boom"));
+        w.frame(FRAME);
         click(w, "submit-manual-text");
     })
     .unwrap();
@@ -1157,6 +1263,7 @@ fn manual_submission_without_a_capture_client_fails_cleanly() {
     open_child(&mut rt, WindowKey::Transcription);
     rt.with_window("transcription", |w| {
         w.update(|state, _| state.manual_draft_mut().replace_text("orphan"));
+        w.frame(FRAME);
         click(w, "submit-manual-text");
     })
     .unwrap();

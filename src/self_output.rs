@@ -20,6 +20,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::application::TranscriptEntry;
@@ -31,7 +32,7 @@ use crate::overlay_presenter::{SelfFinalUpdate, TranslationOutcome};
 use crate::overlay_process::{OverlayChildFactory, RealOverlayChildFactory};
 use crate::paths::AppPaths;
 use crate::prompt::{InputChannel, PromptSet};
-use crate::self_pipeline::UtteranceTranscript;
+use crate::self_pipeline::{TypingCallback, UtteranceTranscript};
 use crate::transcribe::TranscriptionReport;
 use crate::translate::{TranslationError, Translator};
 use crate::translation_history::TranslationHistory;
@@ -118,16 +119,22 @@ impl fmt::Debug for SelfOutput {
 /// Narrow output port driven exclusively by the single capture worker. Every
 /// returned string is a sanitized diagnostic (never text, URLs, or secrets).
 pub trait SelfOutputHandler: Send {
-    /// Reconcile the overlay opt-in from the published snapshot. Starts the
-    /// overlay when enabled (at most once per enable) and stops it when
-    /// disabled; when disabled no child is ever spawned.
-    fn set_overlay_enabled(&mut self, enabled: bool) -> Vec<String>;
+    /// Reconcile the overlay opt-in and current UI locale from the published
+    /// snapshot. The locale is stored before every `OverlaySink::start` (and
+    /// therefore applies to bounded restarts); an already-running child is
+    /// never restarted just to relabel it. When disabled no child is spawned.
+    fn configure(&mut self, overlay_enabled: bool, locale: &str) -> Vec<String>;
+    /// Optional synchronous self-translation activity callback used to raise
+    /// and clear the OSC typing indicator immediately around provider calls.
+    fn typing_callback(&self) -> Option<TypingCallback> {
+        None
+    }
     /// Publish one completed self result to OSC and, when running, overlay.
     fn publish(&mut self, output: &SelfOutput) -> Vec<String>;
     /// Drive OSC pagination and overlay expiry/supervision from the worker
     /// loop (both while idle and while capture is running).
     fn poll(&mut self) -> Vec<String>;
-    /// Bounded shutdown: account for and drop remaining OSC pages, clear
+    /// Bounded shutdown: account for and drop remaining OSC pages, force-clear
     /// typing, and shut down the overlay child before its bridge.
     fn shutdown(&mut self) -> Vec<String>;
 }
@@ -138,7 +145,7 @@ pub trait SelfOutputHandler: Send {
 pub struct NoopSelfOutput;
 
 impl SelfOutputHandler for NoopSelfOutput {
-    fn set_overlay_enabled(&mut self, _enabled: bool) -> Vec<String> {
+    fn configure(&mut self, _overlay_enabled: bool, _locale: &str) -> Vec<String> {
         Vec::new()
     }
 
@@ -166,6 +173,7 @@ pub type ProviderLoader = Box<dyn FnMut() -> Result<LoadedTranslationProviders, 
 pub struct ManualTextProcessor {
     history: TranslationHistory,
     load_providers: ProviderLoader,
+    typing: Option<TypingCallback>,
     next_utterance_id: u64,
 }
 
@@ -206,12 +214,19 @@ impl ManualTextProcessor {
         Self {
             history,
             load_providers,
+            typing: None,
             next_utterance_id: MANUAL_UTTERANCE_BASE,
         }
     }
 
     pub fn history(&self) -> &TranslationHistory {
         &self.history
+    }
+
+    /// Attach the shared output owner's typing callback so manual translation
+    /// raises and clears the self OSC typing indicator around provider calls.
+    pub fn set_typing_callback(&mut self, callback: Option<TypingCallback>) {
+        self.typing = callback;
     }
 
     /// Process one validated manual submission. Provider-load or translation
@@ -229,7 +244,7 @@ impl ManualTextProcessor {
                     for problem in &loaded.problems {
                         log::warn!("ignoring translation provider ({problem})");
                     }
-                    let stage = build_shared_translation_stage(
+                    let mut stage = build_shared_translation_stage(
                         Arc::new(loaded.translator) as Arc<Translator>,
                         Arc::new(loaded.prompts) as Arc<PromptSet>,
                         &request.source_language,
@@ -237,6 +252,9 @@ impl ManualTextProcessor {
                         InputChannel::SelfUser,
                     )
                     .with_history(self.history.clone());
+                    if let Some(callback) = &self.typing {
+                        stage = stage.with_typing_callback(Arc::clone(callback));
+                    }
                     Some(stage.translate(&text))
                 }
                 Err(reason) => Some(Err(TranslationError::Configuration(reason))),
@@ -264,8 +282,27 @@ impl ManualTextProcessor {
 ///
 /// Generic over the OSC sender, clock, and child factory so hardware-free
 /// tests exercise the exact production state machine with fakes.
-pub struct ProductionSelfOutput<S: OscSender, C: ChatboxClock, F: OverlayChildFactory + Clone> {
-    paginator: ChatboxPaginator<S, C>,
+const MAX_OUTPUT_EVENTS: usize = 64;
+
+fn push_output_event(events: &Arc<Mutex<Vec<ChatboxEvent>>>, event: ChatboxEvent) {
+    let mut events = events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if events.len() < MAX_OUTPUT_EVENTS {
+        events.push(event);
+    }
+}
+
+pub struct ProductionSelfOutput<
+    S: OscSender + Send + Sync + 'static,
+    C: ChatboxClock,
+    F: OverlayChildFactory + Clone,
+> {
+    paginator: ChatboxPaginator<Arc<S>, C>,
+    sender: Arc<S>,
+    typing: TypingCallback,
+    typing_requested: Arc<AtomicBool>,
+    typing_sent: Arc<AtomicBool>,
     overlay_factory: F,
     overlay_config: OverlaySinkConfig,
     overlay: Option<OverlaySink<F>>,
@@ -275,28 +312,52 @@ pub struct ProductionSelfOutput<S: OscSender, C: ChatboxClock, F: OverlayChildFa
     stopped: bool,
 }
 
-impl<S: OscSender, C: ChatboxClock, F: OverlayChildFactory + Clone> ProductionSelfOutput<S, C, F> {
+impl<S: OscSender + Send + Sync + 'static, C: ChatboxClock, F: OverlayChildFactory + Clone>
+    ProductionSelfOutput<S, C, F>
+{
     pub fn new(sender: S, clock: C, overlay_factory: F, overlay_config: OverlaySinkConfig) -> Self {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let observed = Arc::clone(&events);
-        let mut paginator = ChatboxPaginator::new(sender, clock);
-        paginator.set_observer(move |event| {
-            let mut events = events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Metadata only: keep the diagnostic buffer bounded as well.
-            if events.len() < 64 {
-                events.push(event);
+        let sender = Arc::new(sender);
+        let mut paginator = ChatboxPaginator::new(Arc::clone(&sender), clock);
+        paginator.set_observer({
+            let events = Arc::clone(&events);
+            move |event| push_output_event(&events, event)
+        });
+        // One shared socket drives both paginator pages and the synchronous
+        // self-translation typing callback. Redundant transitions are skipped;
+        // send failures go into the same bounded metadata-only buffer.
+        let typing_requested = Arc::new(AtomicBool::new(false));
+        let typing_sent = Arc::new(AtomicBool::new(false));
+        let typing: TypingCallback = Arc::new({
+            let sender = Arc::clone(&sender);
+            let typing_requested = Arc::clone(&typing_requested);
+            let typing_sent = Arc::clone(&typing_sent);
+            let events = Arc::clone(&events);
+            move |active: bool| {
+                if active {
+                    typing_requested.store(true, Ordering::SeqCst);
+                }
+                if typing_sent.load(Ordering::SeqCst) == active {
+                    return;
+                }
+                match sender.send_typing(active) {
+                    Ok(()) => typing_sent.store(active, Ordering::SeqCst),
+                    Err(_) => push_output_event(&events, ChatboxEvent::TypingSendFailed),
+                }
             }
         });
         Self {
             paginator,
+            sender,
+            typing,
+            typing_requested,
+            typing_sent,
             overlay_factory,
             overlay_config,
             overlay: None,
             overlay_failed: false,
             osc_failed: false,
-            events: observed,
+            events,
             stopped: false,
         }
     }
@@ -354,7 +415,7 @@ impl ProductionSelfOutput<UdpOscSender, SystemClock, RealOverlayChildFactory> {
     /// Wire the real VRChat OSC destination (127.0.0.1:9000) and the packaged
     /// OpenVR child from the portable [`AppPaths`]. Binding the ephemeral UDP
     /// socket performs no network I/O; the overlay child is only spawned when
-    /// [`SelfOutputHandler::set_overlay_enabled`] is called with `true`.
+    /// [`SelfOutputHandler::configure`] is called with `true`.
     pub fn vrchat(paths: &AppPaths, locale: &str) -> io::Result<Self> {
         let sender = UdpOscSender::vrchat_default()?;
         let mut config = OverlaySinkConfig::new(
@@ -373,12 +434,16 @@ impl ProductionSelfOutput<UdpOscSender, SystemClock, RealOverlayChildFactory> {
 
 impl<S, C, F> SelfOutputHandler for ProductionSelfOutput<S, C, F>
 where
-    S: OscSender + Send,
+    S: OscSender + Send + Sync + 'static,
     C: ChatboxClock + Send,
     F: OverlayChildFactory + Clone + Send,
 {
-    fn set_overlay_enabled(&mut self, enabled: bool) -> Vec<String> {
-        if !enabled {
+    fn configure(&mut self, overlay_enabled: bool, locale: &str) -> Vec<String> {
+        // Keep the launch config current for every future start (including a
+        // bounded child restart) without restarting a running child merely
+        // to relabel its manifest locale.
+        self.overlay_config.locale = locale.to_owned();
+        if !overlay_enabled {
             self.overlay_failed = false;
             if let Some(mut overlay) = self.overlay.take() {
                 return overlay
@@ -402,6 +467,10 @@ where
         Vec::new()
     }
 
+    fn typing_callback(&self) -> Option<TypingCallback> {
+        Some(Arc::clone(&self.typing))
+    }
+
     fn publish(&mut self, output: &SelfOutput) -> Vec<String> {
         if self.stopped {
             return Vec::new();
@@ -412,8 +481,7 @@ where
                 .publish(Channel::SelfUser, output.utterance_id, text);
             errors.extend(self.drain_osc_events());
         }
-        if !self.overlay_failed
-            && let Some(overlay) = &mut self.overlay
+        if let Some(overlay) = &mut self.overlay
             && let Err(error) = overlay.publish_self(output.overlay_update())
         {
             // Terminal child loss or shutdown refusal: report once, never loop.
@@ -449,6 +517,16 @@ where
         let backlog = self.paginator.backlog();
         let dropped_messages = self.paginator.drop_pending();
         self.paginator.clear_typing_reasons();
+        // Force-clear the Chatbox typing indicator even if a prior send
+        // failed, so a translation in flight at exit never leaves it stuck.
+        if self.typing_requested.swap(false, Ordering::SeqCst)
+            || self.typing_sent.load(Ordering::SeqCst)
+        {
+            match self.sender.send_typing(false) {
+                Ok(()) => self.typing_sent.store(false, Ordering::SeqCst),
+                Err(_) => push_output_event(&self.events, ChatboxEvent::TypingSendFailed),
+            }
+        }
         let mut errors = self.drain_osc_events();
         if dropped_messages > 0 {
             // Metadata only: counts, never text.
@@ -472,7 +550,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use crate::osc_chatbox::{MAX_PAGE_CHARS, PAGE_INTERVAL};
@@ -813,7 +891,7 @@ mod tests {
         let sender = FakeSender::default();
         let clock = FakeClock::new();
         let mut output = test_output(sender.clone(), clock, factory(false));
-        assert!(output.set_overlay_enabled(true).is_empty());
+        assert!(output.configure(true, "en").is_empty());
         assert!(output.overlay_running());
         let failed = utterance(
             1,
@@ -847,10 +925,75 @@ mod tests {
         let factory = factory(true);
         let spawns = Arc::clone(&factory.spawns);
         let mut output = test_output(sender, clock, factory);
-        let errors = output.set_overlay_enabled(true);
+        let errors = output.configure(true, "en");
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("overlay could not start"));
-        assert!(output.set_overlay_enabled(true).is_empty());
+        assert!(output.configure(true, "en").is_empty());
         assert_eq!(spawns.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn shared_typing_callback_skips_redundant_updates_and_force_clears_on_shutdown() {
+        let sender = FakeSender::default();
+        let clock = FakeClock::new();
+        let mut output = test_output(sender.clone(), clock, factory(false));
+        let callback = output
+            .typing_callback()
+            .expect("production typing callback");
+
+        callback(true);
+        callback(true);
+        callback(false);
+        callback(false);
+        assert_eq!(
+            sender.sent.lock().unwrap().as_slice(),
+            &[Sent::Typing(true), Sent::Typing(false)],
+            "redundant typing transitions are skipped"
+        );
+
+        // A failed typing-on send leaves the indicator unsent and pushes a
+        // sanitized TypingSendFailed event into the bounded buffer.
+        sender.fail.store(true, Ordering::SeqCst);
+        callback(true);
+        let errors = output.poll();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("typing indicator"));
+        assert!(output.poll().is_empty(), "repeated poll does not duplicate");
+        callback(false);
+        sender.fail.store(false, Ordering::SeqCst);
+        assert!(output.shutdown().is_empty());
+        let sent = sender.sent.lock().unwrap();
+        assert_eq!(
+            sent.last(),
+            Some(&Sent::Typing(false)),
+            "shutdown force-clears typing even after a failed send"
+        );
+    }
+
+    #[test]
+    fn locale_change_updates_launch_config_without_restarting_a_running_child() {
+        let sender = FakeSender::default();
+        let clock = FakeClock::new();
+        let factory = factory(false);
+        let spawns = Arc::clone(&factory.spawns);
+        let mut output = test_output(sender, clock, factory);
+
+        assert!(output.configure(true, "en").is_empty());
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(output.overlay_config.locale, "en");
+
+        // Locale-only change while running: config is updated for any future
+        // start/restart, but the running child is not restarted.
+        assert!(output.configure(true, "ru").is_empty());
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(output.overlay_config.locale, "ru");
+        assert!(output.overlay_running());
+
+        let stop_errors = output.configure(false, "ru");
+        assert!(stop_errors.iter().all(|e| !e.contains("source")));
+        assert!(!output.overlay_running());
+        assert!(output.configure(false, "ko").is_empty());
+        assert_eq!(output.overlay_config.locale, "ko");
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
     }
 }

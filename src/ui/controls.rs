@@ -137,7 +137,22 @@ pub fn button(
     primary: bool,
     on_press: impl Fn(&mut GuiState) + 'static,
 ) -> El {
-    button_el(kit, key, label, primary).on_press(on_press)
+    button_with_disabled(kit, key, label, primary, false, on_press)
+}
+
+/// A keyed text button that can be disabled and removed from tab focus when
+/// its action is currently unavailable (for example an empty or in-flight
+/// manual composer). Disabled buttons never fire `on_press`.
+pub fn button_with_disabled(
+    kit: &Kit,
+    key: &str,
+    label: &str,
+    primary: bool,
+    disabled: bool,
+    on_press: impl Fn(&mut GuiState) + 'static,
+) -> El {
+    let el = button_el(kit, key, label, primary, disabled);
+    if disabled { el } else { el.on_press(on_press) }
 }
 
 /// The same keyed button whose handler also receives Rune's [`Tx`], for
@@ -150,34 +165,37 @@ pub fn button_tx(
     primary: bool,
     on_press: impl Fn(&mut GuiState, &mut Tx) + 'static,
 ) -> El {
-    button_el(kit, key, label, primary).on_press_tx(on_press)
+    button_el(kit, key, label, primary, false).on_press_tx(on_press)
 }
 
-fn button_el(kit: &Kit, key: &str, label: &str, primary: bool) -> El {
-    let (fill, ink) = if primary {
+fn button_el(kit: &Kit, key: &str, label: &str, primary: bool, disabled: bool) -> El {
+    let (fill, ink) = if disabled {
+        (kit.c.layer_01, kit.c.text_faint)
+    } else if primary {
         (kit.c.bg_accent, kit.c.text_inverse)
     } else {
         (kit.c.layer_02, kit.c.text_base)
     };
+    let border = if disabled {
+        kit.c.border_muted
+    } else if primary {
+        kit.c.bg_accent
+    } else {
+        kit.c.border_base
+    };
     el().key(key)
         .role("button")
         .label(label)
-        .focusable(true)
+        .focusable(!disabled)
+        .disabled(disabled)
         .h(28.0)
         .px(space::S3)
         .center()
         .radius(kit.radius.md)
         .fill(fill)
-        .border(
-            1.0,
-            if primary {
-                kit.c.bg_accent
-            } else {
-                kit.c.border_base
-            },
-        )
-        .hover(kit.c.hover)
-        .press(kit.c.pressed)
+        .border(1.0, border)
+        .hover(if disabled { fill } else { kit.c.hover })
+        .press(if disabled { fill } else { kit.c.pressed })
         .child(
             text(label)
                 .key("label")

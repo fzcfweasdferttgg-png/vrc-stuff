@@ -2,7 +2,7 @@
 //! bounded self/peer transcript and translation history with a Clear action.
 //!
 //! The composer draft is GUI-local visual state only. Pressing Submit (or
-//! Ctrl+Enter) emits a typed `SubmitManualText` intent; `UiSession` validates
+//! Enter) emits a typed `SubmitManualText` intent; `UiSession` validates
 //! it, and the draft is cleared only when the boundary accepts it. As
 //! everywhere in the GUI, this view only renders the immutable snapshot and
 //! emits typed intents — no provider, capture, OSC, or overlay logic lives here.
@@ -11,7 +11,7 @@ use rune::tok::space;
 use rune::{El, ScrollSpec, col, row, text};
 use rune_kit::{Kit, TextArea};
 
-use super::controls::{button, error_line, note, outcome_line};
+use super::controls::{button, button_with_disabled, error_line, note, outcome_line};
 use super::i18n::Strings;
 use super::state::GuiState;
 use crate::application::{MAX_MANUAL_TEXT_CHARS, TranscriptEntry, UiIntent, UiSnapshot};
@@ -67,11 +67,12 @@ pub fn view(state: &GuiState, strings: &Strings, kit: &Kit) -> El {
 /// the Unicode-scalar draft count.
 fn composer(state: &GuiState, snapshot: &UiSnapshot, strings: &Strings, kit: &Kit) -> El {
     let draft_chars = state.manual_draft().text.chars().count();
-    let submit = button(
+    let submit = button_with_disabled(
         kit,
         "submit-manual-text",
         strings.submit_manual,
         true,
+        !state.can_submit_manual(),
         |state: &mut GuiState| {
             state.submit_manual_draft();
         },
@@ -83,7 +84,8 @@ fn composer(state: &GuiState, snapshot: &UiSnapshot, strings: &Strings, kit: &Ki
         .width(None)
         .trailing(submit)
         .on_edit(|state: &mut GuiState| state.manual_draft_mut())
-        // TextArea: Enter inserts a newline; Ctrl+Enter submits.
+        // Plain multiline TextArea: Enter submits; Shift+Enter inserts a
+        // newline. Both paths stay guarded by `can_submit_manual`.
         .on_submit(|state: &mut GuiState, _tx: &mut rune::Tx| {
             state.submit_manual_draft();
         })

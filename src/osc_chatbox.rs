@@ -23,6 +23,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rosc::{OscMessage, OscPacket, OscType};
@@ -173,6 +174,18 @@ pub trait OscSender {
     fn send_chatbox(&self, text: &str) -> io::Result<()>;
     /// Set the VRChat Chatbox typing indicator.
     fn send_typing(&self, typing: bool) -> io::Result<()>;
+}
+
+/// Shared ownership lets the paginator and a synchronous translation-activity
+/// callback drive the same underlying OSC socket.
+impl<T: OscSender + ?Sized> OscSender for Arc<T> {
+    fn send_chatbox(&self, text: &str) -> io::Result<()> {
+        (**self).send_chatbox(text)
+    }
+
+    fn send_typing(&self, typing: bool) -> io::Result<()> {
+        (**self).send_typing(typing)
+    }
 }
 
 /// Clock port so pagination timing is deterministic in tests.

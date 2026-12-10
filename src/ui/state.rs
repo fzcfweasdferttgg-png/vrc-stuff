@@ -371,11 +371,21 @@ impl GuiState {
         &mut self.manual_draft
     }
 
+    /// Whether the manual composer can submit right now: at most one
+    /// submission in flight, and a non-blank draft. Shared by the view's
+    /// disabled/focus state and the Enter handler; `UiSession` remains
+    /// the authoritative boundary (missing source language, length cap, etc.).
+    pub fn can_submit_manual(&self) -> bool {
+        !self.snapshot.manual_text.is_pending() && !self.manual_draft.text.trim().is_empty()
+    }
+
     /// Queue the current GUI-local draft as a typed `SubmitManualText` intent.
-    /// Validation (empty, over 2,000 scalars, missing self source language,
-    /// duplicate in-flight) belongs to `UiSession`; the draft is cleared only
-    /// after the boundary accepts the intent in `pump`.
+    /// Empty drafts and duplicate clicks/Ctrl+Enter while pending are no-ops
+    /// here; the draft is cleared only after the boundary accepts the intent.
     pub fn submit_manual_draft(&mut self) {
+        if !self.can_submit_manual() {
+            return;
+        }
         let text = self.manual_draft.text.trim().to_owned();
         self.emit(UiIntent::SubmitManualText { text });
     }

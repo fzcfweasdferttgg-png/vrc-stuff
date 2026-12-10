@@ -97,6 +97,29 @@ impl UtteranceTranscript {
     }
 }
 
+/// Notified synchronously when a real self translation attempt starts (`true`)
+/// and when it finishes (`false`, including on error or panic unwind).
+pub type TypingCallback = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
+
+/// RAII guard that clears the self typing indicator on every exit path of a
+/// translation attempt: success, provider error, or panic unwind.
+struct TypingActivityGuard(Option<TypingCallback>);
+
+impl TypingActivityGuard {
+    fn start(callback: &TypingCallback) -> Self {
+        callback(true);
+        Self(Some(Arc::clone(callback)))
+    }
+}
+
+impl Drop for TypingActivityGuard {
+    fn drop(&mut self) {
+        if let Some(callback) = &self.0 {
+            callback(false);
+        }
+    }
+}
+
 /// Optional translation stage applied to every completed utterance.
 ///
 /// The stage owns the primary/backup [`Translator`] and the existing
@@ -126,6 +149,7 @@ pub struct TranslationStage {
     source_specified: bool,
     history: TranslationHistory,
     scene: Option<Arc<dyn SceneSnapshotProvider>>,
+    typing: Option<TypingCallback>,
 }
 
 impl TranslationStage {
@@ -170,6 +194,7 @@ impl TranslationStage {
             source_specified,
             history: TranslationHistory::new(),
             scene: None,
+            typing: None,
         }
     }
 
@@ -188,6 +213,19 @@ impl TranslationStage {
     pub fn with_scene_provider(mut self, provider: Arc<dyn SceneSnapshotProvider>) -> Self {
         self.scene = Some(provider);
         self
+    }
+
+    /// Attach a synchronous translation-activity callback (self Chatbox
+    /// typing indicator). Fires immediately before the first real provider
+    /// attempt and clears on completion, failure, or panic.
+    pub fn with_typing_callback(mut self, callback: TypingCallback) -> Self {
+        self.typing = Some(callback);
+        self
+    }
+
+    /// Update or clear the typing callback on an existing stage.
+    pub fn set_typing_callback(&mut self, callback: Option<TypingCallback>) {
+        self.typing = callback;
     }
 
     pub fn target_language(&self) -> &str {
@@ -216,22 +254,26 @@ impl TranslationStage {
             context,
             participants,
         };
+        let mut typing_guard = None;
         // PuriPuly admits the source into history before the provider call,
         // so a failed translation still leaves its source as context for
         // later turns. The translator invokes the admission closure only
         // when a real provider attempt will start, from the same provider
         // snapshot and generation that perform the attempt, so a concurrent
         // replace_providers can never produce record/no-attempt or
-        // no-record/success. With no provider configured nothing is recorded.
+        // no-record/success. With no provider configured nothing is recorded
+        // and no typing indicator is raised.
         self.translator
             .translate_admitted(&self.prompts, &request, || {
                 self.history.record(self.channel, text);
+                typing_guard = self.typing.as_ref().map(TypingActivityGuard::start);
             })
             .map(|output| UtteranceTranslation {
                 text: output.text,
                 provider: output.provider,
                 target_language: self.target_name.clone(),
             })
+        // `typing_guard` drops here on Ok, Err, and panic unwind.
     }
 }
 
@@ -281,6 +323,14 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
     pub fn with_translation(mut self, stage: TranslationStage) -> Self {
         self.translation = Some(stage);
         self
+    }
+
+    /// Attach or update the typing callback on this self pipeline's
+    /// translation stage, if one is configured.
+    pub fn set_translation_typing_callback(&mut self, callback: Option<TypingCallback>) {
+        if let Some(stage) = &mut self.translation {
+            stage.set_typing_callback(callback);
+        }
     }
 
     /// Override the utterance-length cap. Primarily for deterministic tests.
@@ -1451,6 +1501,58 @@ mod tests {
         assert_eq!(
             history.context(),
             "- [self] \"hello from self\"\n- [peer] \"hello from peer\""
+        );
+    }
+
+    #[test]
+    fn typing_callback_wraps_real_provider_attempts_and_clears_on_panic_unwind() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let callback: TypingCallback = {
+            let events = Arc::clone(&events);
+            Arc::new(move |active| events.lock().unwrap().push(active))
+        };
+        // No configured provider: no attempt starts, so typing never flickers.
+        let offline = TranslationStage::new(
+            Translator::new(None, None),
+            prompts(),
+            "Korean",
+            "English",
+            InputChannel::SelfUser,
+            true,
+        )
+        .with_typing_callback(Arc::clone(&callback));
+        assert_eq!(
+            offline.translate("hello"),
+            Err(TranslationError::NoProviders)
+        );
+        assert!(events.lock().unwrap().is_empty());
+
+        // Success: true immediately before the provider call, false after.
+        let provider = FakeProvider::start(vec![translation_success("translated")]);
+        let online = stage(provider.config("k"), None).with_typing_callback(Arc::clone(&callback));
+        assert_eq!(online.translate("hello").unwrap().text, "translated");
+        assert_eq!(events.lock().unwrap().as_slice(), &[true, false]);
+        provider.finish();
+
+        // Total provider failure: true then false, never left stuck on.
+        let failing = FakeProvider::start(vec![translation_failure()]);
+        let online = stage(failing.config("k"), None).with_typing_callback(Arc::clone(&callback));
+        assert!(online.translate("hello").is_err());
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &[true, false, true, false]
+        );
+        failing.finish();
+
+        // Panic unwind drops the RAII guard and clears the indicator.
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = TypingActivityGuard::start(&callback);
+            panic!("simulated translation panic");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &[true, false, true, false, true, false]
         );
     }
 

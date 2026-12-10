@@ -71,7 +71,8 @@ use crate::self_output::{
     ManualTextProcessor, ManualTextRequest, NoopSelfOutput, SelfOutput, SelfOutputHandler,
 };
 use crate::self_pipeline::{
-    PipelineError, SelfPipeline, TranslationStage, UtteranceTranscript, default_vad_path,
+    PipelineError, SelfPipeline, TranslationStage, TypingCallback, UtteranceTranscript,
+    default_vad_path,
 };
 use crate::transcribe::BackendSelection;
 use crate::translation_history::TranslationHistory;
@@ -158,7 +159,10 @@ enum CaptureCommand {
     Start(CaptureRunConfig),
     Stop,
     ManualText(ManualTextRequest),
-    OutputConfig { overlay_enabled: bool },
+    OutputConfig {
+        overlay_enabled: bool,
+        locale: String,
+    },
 }
 
 /// A pipeline failure carrying every utterance completed before the failure.
@@ -210,6 +214,9 @@ pub trait CaptureRun: Send {
     fn take_self_outputs(&mut self) -> Vec<SelfOutput> {
         Vec::new()
     }
+    /// Attach the shared output owner's typing callback to the self
+    /// translation stage only (never peer). Default: no-op for fakes.
+    fn set_self_typing_callback(&mut self, _callback: Option<TypingCallback>) {}
     /// Stop auxiliary workers (the single scene tailer). Bounded.
     fn shutdown(&mut self);
 }
@@ -305,9 +312,11 @@ impl CaptureRuntime {
     /// recognized self speech — including while idle between runs.
     pub fn with_output(
         factory: CaptureRunFactory,
-        manual: ManualTextProcessor,
+        mut manual: ManualTextProcessor,
         output: Box<dyn SelfOutputHandler>,
     ) -> io::Result<(Self, CaptureClient)> {
+        let typing = output.typing_callback();
+        manual.set_typing_callback(typing.clone());
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -326,7 +335,7 @@ impl CaptureRuntime {
                     shutdown: worker_shutdown,
                     wake: worker_wake,
                 };
-                worker_main(factory, manual, output, command_rx, sink);
+                worker_main(factory, manual, typing, output, command_rx, sink);
             })?;
         Ok((
             Self {
@@ -344,7 +353,7 @@ impl CaptureRuntime {
                 stop_outstanding: false,
                 outgoing_manual: None,
                 manual_sent: false,
-                overlay_enabled: None,
+                output_config: None,
             },
         ))
     }
@@ -390,9 +399,9 @@ pub struct CaptureClient {
     /// The manual submission was accepted by the worker's channel and awaits
     /// its `ManualTextCompleted`/`ManualTextFailed` outcome.
     manual_sent: bool,
-    /// Last overlay opt-in sent to the worker; retried on the next pump when
-    /// the command channel is full.
-    overlay_enabled: Option<bool>,
+    /// Last `(overlay_enabled, ui_locale)` pair sent to the worker; a change
+    /// in either field (including locale alone) syncs on the next pump.
+    output_config: Option<(bool, String)>,
 }
 
 enum Backend {
@@ -468,19 +477,23 @@ impl CaptureClient {
             self.outgoing_manual = None;
             self.manual_sent = false;
         }
-        if self.overlay_enabled != Some(snapshot.overlay_enabled) {
-            let enabled = snapshot.overlay_enabled;
+        let desired_output = (
+            snapshot.overlay_enabled,
+            snapshot.ui_language.code().to_owned(),
+        );
+        if self.output_config.as_ref() != Some(&desired_output) {
             match &mut self.backend {
                 Backend::Worker { commands, .. } => {
                     match commands.try_send(CaptureCommand::OutputConfig {
-                        overlay_enabled: enabled,
+                        overlay_enabled: desired_output.0,
+                        locale: desired_output.1.clone(),
                     }) {
-                        Ok(()) => self.overlay_enabled = Some(enabled),
+                        Ok(()) => self.output_config = Some(desired_output),
                         Err(TrySendError::Full(_)) => {}
                         Err(TrySendError::Disconnected(_)) => {}
                     }
                 }
-                Backend::Fake { .. } => self.overlay_enabled = Some(enabled),
+                Backend::Fake { .. } => self.output_config = Some(desired_output),
             }
         }
         match snapshot.pipeline {
@@ -578,7 +591,7 @@ pub fn fake_client_with_manual(
         stop_outstanding: false,
         outgoing_manual: None,
         manual_sent: false,
-        overlay_enabled: None,
+        output_config: None,
     }
 }
 
@@ -592,6 +605,7 @@ const PUBLISH_RETRY: Duration = Duration::from_millis(20);
 fn worker_main(
     mut factory: CaptureRunFactory,
     mut manual: ManualTextProcessor,
+    typing: Option<TypingCallback>,
     mut output: Box<dyn SelfOutputHandler>,
     commands: Receiver<CaptureCommand>,
     sink: EventSink,
@@ -604,6 +618,9 @@ fn worker_main(
                 }
                 match factory(&config) {
                     Ok(mut run) => {
+                        // Attach the shared output owner's typing callback to
+                        // the self translation stage only (never peer).
+                        run.set_self_typing_callback(typing.clone());
                         if !sink.publish(CaptureEvent::Started) {
                             // The UI is gone: tear the fresh run down and exit.
                             let _ = run.stop();
@@ -635,8 +652,11 @@ fn worker_main(
                     break;
                 }
             }
-            Ok(CaptureCommand::OutputConfig { overlay_enabled }) => {
-                if !publish_output_errors(output.set_overlay_enabled(overlay_enabled), &sink) {
+            Ok(CaptureCommand::OutputConfig {
+                overlay_enabled,
+                locale,
+            }) => {
+                if !publish_output_errors(output.configure(overlay_enabled, &locale), &sink) {
                     break;
                 }
             }
@@ -720,8 +740,11 @@ fn run_capture(
                         return false;
                     }
                 }
-                CaptureCommand::OutputConfig { overlay_enabled } => {
-                    if !publish_output_errors(output.set_overlay_enabled(overlay_enabled), sink) {
+                CaptureCommand::OutputConfig {
+                    overlay_enabled,
+                    locale,
+                } => {
+                    if !publish_output_errors(output.configure(overlay_enabled, &locale), sink) {
                         return false;
                     }
                 }
@@ -1525,6 +1548,12 @@ impl CaptureRun for NativeCaptureRun {
 
     fn take_self_outputs(&mut self) -> Vec<SelfOutput> {
         std::mem::take(&mut self.pending_self)
+    }
+
+    fn set_self_typing_callback(&mut self, callback: Option<TypingCallback>) {
+        if let Some(pipeline) = &mut self.self_pipeline {
+            pipeline.set_translation_typing_callback(callback);
+        }
     }
 
     fn shutdown(&mut self) {
@@ -3434,7 +3463,7 @@ mod tests {
     #[derive(Default)]
     struct OutputProbe {
         published: Mutex<Vec<RecordedSelfOutput>>,
-        overlay_toggles: Mutex<Vec<bool>>,
+        overlay_toggles: Mutex<Vec<(bool, String)>>,
         polls: AtomicUsize,
         shutdowns: AtomicUsize,
     }
@@ -3442,8 +3471,8 @@ mod tests {
     struct RecordingOutput(Arc<OutputProbe>);
 
     impl SelfOutputHandler for RecordingOutput {
-        fn set_overlay_enabled(&mut self, enabled: bool) -> Vec<String> {
-            lock(&self.0.overlay_toggles).push(enabled);
+        fn configure(&mut self, overlay_enabled: bool, locale: &str) -> Vec<String> {
+            lock(&self.0.overlay_toggles).push((overlay_enabled, locale.to_owned()));
             Vec::new()
         }
 
@@ -3603,6 +3632,7 @@ mod tests {
         .unwrap();
 
         let (_directory, mut session) = self_session("worker-shared-self-output-session");
+        session.apply(UiIntent::SetUiLanguage(crate::locale::UiLanguage::English));
         session.apply(UiIntent::SetPeerEnabled(true));
         session.apply(UiIntent::SetSourceLanguage {
             source: AudioSource::Peer,
@@ -3667,7 +3697,10 @@ mod tests {
             2,
             "peer output never reached the self output owner: {published:?}"
         );
-        assert_eq!(lock(&output_probe.overlay_toggles).as_slice(), &[true]);
+        assert_eq!(
+            lock(&output_probe.overlay_toggles).as_slice(),
+            &[(true, "en".to_owned())]
+        );
         assert!(output_probe.shutdowns.load(Ordering::SeqCst) == 1);
 
         let requests = provider.finish();
@@ -3722,5 +3755,133 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         drop(runtime);
+    }
+
+    #[test]
+    fn a_locale_only_change_syncs_output_config() {
+        let (_directory, mut session) = self_session("locale-only-sync");
+        session.apply(UiIntent::SetUiLanguage(crate::locale::UiLanguage::English));
+        let probe = Arc::new(OutputProbe::default());
+        let (runtime, mut client) = CaptureRuntime::with_output(
+            fake_factory(Arc::new(Probe::default()), vec![]),
+            ManualTextProcessor::offline(),
+            Box::new(RecordingOutput(Arc::clone(&probe))),
+        )
+        .unwrap();
+
+        client.sync(&session.snapshot());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&probe.overlay_toggles).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "initial OutputConfig never arrived"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            lock(&probe.overlay_toggles).as_slice(),
+            &[(false, "en".to_owned())]
+        );
+
+        // Changing only the UI language (overlay stays disabled) still sends
+        // an updated OutputConfig to the worker.
+        session.apply(UiIntent::SetUiLanguage(crate::locale::UiLanguage::Russian));
+        client.sync(&session.snapshot());
+        while lock(&probe.overlay_toggles).len() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "locale-only OutputConfig never arrived"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            lock(&probe.overlay_toggles).as_slice(),
+            &[(false, "en".to_owned()), (false, "ru".to_owned())]
+        );
+        drop(runtime);
+    }
+
+    #[test]
+    fn only_the_self_translation_stage_raises_typing_during_capture() {
+        let (harness, runtimes) =
+            TestHarness::new("self-only-typing", &[(DEFAULT_ASR_MODEL, b"asr")]);
+        harness.copy_prompts();
+        let ok = |text: &str| {
+            format!(
+                "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":{}}}}}]}}",
+                serde_json::to_string(text).unwrap()
+            )
+        };
+        let provider = FakeProvider::start(vec![ok("self translated"), ok("peer translated")]);
+        std::fs::create_dir_all(harness.paths.settings_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &harness.paths.settings_file,
+            serde_json::to_vec(&serde_json::json!({
+                "translation": {
+                    "providers": {
+                        "primary": {
+                            "protocol": "openai",
+                            "base_url": provider.url,
+                            "model": "test-translator",
+                            "secret": "translation_primary"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &harness.paths.secrets_file,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "values": { "translation_primary": "test-secret" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        lock(&harness.state).mic_poll_chunks =
+            vec![vec![sixteen_khz(AudioSource::SelfSource, 1, 2)]].into();
+        lock(&harness.state).peer_polls = vec![PeerPoll {
+            chunks: vec![sixteen_khz(AudioSource::Peer, 1, 3)],
+            run_end: None,
+        }]
+        .into();
+        let mut adapters = harness.adapters(false, false, false);
+        let config = CaptureRunConfig {
+            self_channel: Some(channel_config("en", None, Some("en"))),
+            peer_channel: Some(channel_config("ko", None, Some("en"))),
+        };
+        let mut run = build_native_run_with(
+            &harness.paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &config,
+            &mut adapters,
+        )
+        .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        run.set_self_typing_callback(Some({
+            let events = Arc::clone(&events);
+            Arc::new(move |active| lock(&events).push(active))
+        }));
+
+        let poll = run.poll();
+        for chunk in poll.chunks {
+            run.push_chunk(chunk).unwrap();
+        }
+        let _ = run.stop();
+        let flushed = run.flush().unwrap();
+        assert_eq!(flushed.len(), 1, "peer utterance sealed on flush");
+        run.shutdown();
+
+        assert_eq!(
+            lock(&events).as_slice(),
+            &[true, false],
+            "only the self translation raised and cleared typing; peer never did"
+        );
+        assert_eq!(provider.finish().len(), 2);
+        runtimes.shutdown(Duration::from_secs(1));
     }
 }
