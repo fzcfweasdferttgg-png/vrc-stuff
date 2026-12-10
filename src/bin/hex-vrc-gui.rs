@@ -73,6 +73,19 @@ fn main() -> ExitCode {
         return run_commands(session, &commands);
     }
 
+    // Start the process logger before constructing runtimes so their startup
+    // diagnostics are not lost. Later mode changes reach it through the narrow
+    // applier injected below, never through view I/O. Initialization is
+    // best-effort: the window still runs, and a failed initialization leaves an
+    // applier that honestly reports why a saved mode cannot take effect.
+    let logging = match Logging::init(&paths.logs_dir, session.settings().logging.mode) {
+        Ok(logging) => Some(Arc::new(logging)),
+        Err(error) => {
+            eprintln!("hex-vrc-gui: logging could not be initialized: {error}");
+            None
+        }
+    };
+
     // The shared ASR registry: one bounded owner per model key, so a later
     // self channel acquiring the same key shares the peer's loaded model
     // instead of duplicating it. Artifacts verify before they load.
@@ -100,19 +113,6 @@ fn main() -> ExitCode {
         };
 
     let language = session.settings().ui.language;
-    // The process logger starts at the persisted `logging.mode`; later mode
-    // changes reach it through the narrow applier injected below, never
-    // through view I/O. Initialization is best-effort: a failure is a stderr
-    // warning and the window still runs, with mode changes simply having no
-    // live logger to apply to. Shutdown after `app.run()` is the bounded
-    // flush + shutdown the logger already provides.
-    let logging = match Logging::init(&paths.logs_dir, session.settings().logging.mode) {
-        Ok(logging) => Some(Arc::new(logging)),
-        Err(error) => {
-            eprintln!("hex-vrc-gui: logging could not be initialized: {error}");
-            None
-        }
-    };
     let mut state = GuiState::new(session)
         .with_probe_executor(probe_executor(paths.clone()))
         .with_prepare_executor(prepare_executor(paths.clone()))
@@ -121,6 +121,10 @@ fn main() -> ExitCode {
         let logging = Arc::clone(logging);
         state = state.with_log_mode_applier(Arc::new(move |mode| {
             logging.set_mode(mode).map_err(|error| error.to_string())
+        }));
+    } else {
+        state = state.with_log_mode_applier(Arc::new(|_mode| -> Result<(), String> {
+            Err("the process logger is not running".to_owned())
         }));
     }
     let app = rune::App::new(ui::app_spec())

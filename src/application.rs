@@ -1830,6 +1830,15 @@ mod tests {
         };
         assert!(reason.contains("stop the pipeline"), "{reason}");
         assert_eq!(session.snapshot().self_channel.model, None);
+
+        session.apply(UiIntent::Stop);
+        assert_eq!(session.snapshot().pipeline, PipelineState::Stopping);
+        let outcome = session.apply(UiIntent::SetAsrModel {
+            source: AudioSource::SelfSource,
+            model: Some("whisper-large-v3-turbo".to_owned()),
+        });
+        assert!(matches!(outcome, IntentOutcome::Rejected { .. }));
+        assert_eq!(session.snapshot().self_channel.model, None);
     }
 
     #[test]

@@ -64,14 +64,11 @@ fn models_card(
         .iter()
         .filter(|model| model.role == ModelRole::Asr)
         .collect();
-    let default_label = match asr_models.first() {
-        Some(model) => format!(
-            "{} ({})",
-            strings.default_model,
-            model_display_name(&model.id)
-        ),
-        None => strings.default_model.to_owned(),
-    };
+    let default_label = format!(
+        "{} ({})",
+        strings.default_model,
+        model_display_name(crate::capture_runtime::DEFAULT_ASR_MODEL)
+    );
     let mut choices = vec![Choice {
         label: default_label.clone(),
         value: None,

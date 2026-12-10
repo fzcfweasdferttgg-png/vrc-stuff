@@ -267,7 +267,8 @@ pub struct Choice<T> {
 
 /// A keyed select over typed choices, mirroring [`language_select`]. Choosing
 /// an option only emits through `on_choose`; the boundary validates and
-/// persists it.
+/// persists it. Rune returns only the selected string, so labels must be
+/// unique within one select; debug builds reject a collision loudly.
 #[allow(clippy::too_many_arguments)]
 pub fn choice_select<T: Clone + 'static>(
     kit: &Kit,
@@ -282,6 +283,14 @@ pub fn choice_select<T: Clone + 'static>(
     on_choose: impl Fn(&mut GuiState, T) + Clone + 'static,
 ) -> El {
     let labels: Vec<String> = choices.iter().map(|choice| choice.label.clone()).collect();
+    debug_assert_eq!(
+        labels
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        labels.len(),
+        "choice select {key} requires unique option labels"
+    );
     let chooser = choices.to_vec();
     Select::new(key, &labels)
         .label(label)
