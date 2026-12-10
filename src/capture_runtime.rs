@@ -990,21 +990,14 @@ mod tests {
 
         session.apply(UiIntent::Start);
         assert!(pump_until(&mut session, &mut client, |snapshot| {
-            snapshot.pipeline == PipelineState::Running
+            snapshot.pipeline == PipelineState::Running && wakes.load(Ordering::SeqCst) >= 1
         }));
-        assert!(
-            wakes.load(Ordering::SeqCst) >= 1,
-            "the Started event invoked the wake callback"
-        );
         let after_start = wakes.load(Ordering::SeqCst);
         session.apply(UiIntent::Stop);
         assert!(pump_until(&mut session, &mut client, |snapshot| {
             snapshot.pipeline == PipelineState::Stopped
+                && wakes.load(Ordering::SeqCst) > after_start
         }));
-        assert!(
-            wakes.load(Ordering::SeqCst) > after_start,
-            "the Stopped event invoked the wake callback"
-        );
         drop(runtime);
     }
 

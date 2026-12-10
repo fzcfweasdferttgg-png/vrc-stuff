@@ -612,31 +612,32 @@ fn a_worker_event_wakes_the_window_through_the_forwarded_waker() {
     let (capture, client) = hex_vrc::capture_runtime::CaptureRuntime::new(factory).unwrap();
     let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut state = scene("control");
-    state.set_capture_client(client);
-    // GuiState::set_waker forwards the window's waker to the capture client.
     state.set_waker({
         let wakes = Arc::clone(&wakes);
         Arc::new(move || {
             wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         })
     });
+    // Attaching a client after setup must backfill the already-installed waker.
+    state.set_capture_client(client);
     let mut rt = runtime(state);
 
     click(&mut rt, "start-stop");
-    // The worker publishes Started on its own thread; pump frames until the
-    // event lands and the snapshot settles Running.
-    let mut running = false;
+    // The event becomes visible before the worker increments the wake counter,
+    // so require both observations in the same eventual predicate.
+    let mut running_and_awake = false;
     for _ in 0..120 {
         rt.frame(FRAME);
-        if rt.state.snapshot().pipeline == PipelineState::Running {
-            running = true;
+        if rt.state.snapshot().pipeline == PipelineState::Running
+            && wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1
+        {
+            running_and_awake = true;
             break;
         }
     }
-    assert!(running, "the worker's Started event reached the window");
     assert!(
-        wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-        "the worker's publish invoked the forwarded wake callback"
+        running_and_awake,
+        "the worker's Started event reached the window and invoked the backfilled waker"
     );
     drop(capture);
 }

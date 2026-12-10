@@ -171,6 +171,9 @@ impl GuiState {
     /// Inject the capture client the composition root owns. The client only
     /// carries bounded channel ends; the capture runtime owns the worker.
     pub fn with_capture_client(mut self, client: CaptureClient) -> Self {
+        if let Some(waker) = &self.waker {
+            client.set_waker(waker.clone());
+        }
         self.capture = Some(client);
         self
     }
@@ -178,6 +181,9 @@ impl GuiState {
     /// Attach a capture client after construction; headless scenes and tests
     /// use this to wire the synchronous fake.
     pub fn set_capture_client(&mut self, client: CaptureClient) {
+        if let Some(waker) = &self.waker {
+            client.set_waker(waker.clone());
+        }
         self.capture = Some(client);
     }
 
