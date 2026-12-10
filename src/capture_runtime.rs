@@ -7,8 +7,9 @@
 //! [`UiSession`](crate::application::UiSession) never own capture, model,
 //! provider, or overlay lifecycle. This module is the other half of that
 //! boundary. The composition root builds one [`CaptureRuntime`] with a
-//! [`PeerRunFactory`], hands the UI a cloneable [`CaptureClient`], and the
-//! client reconciles the worker with the session's published pipeline state:
+//! [`PeerRunFactory`] and hands the UI its [`CaptureClient`] — the single
+//! owner of the bounded channel ends, not cloneable — and the client
+//! reconciles the worker with the session's published pipeline state:
 //!
 //! - `Starting` sends one bounded `Start` command carrying a
 //!   [`PeerRunConfig`] read from the published snapshot; `Stopping` sends one
@@ -19,7 +20,9 @@
 //!   captures audio. It then polls capture, feeds the pipeline, and
 //!   publishes transcripts, sanitized errors, and lifecycle outcomes over a
 //!   bounded channel; a full channel backpressures the worker, and a
-//!   disconnected UI tears the run down.
+//!   disconnected UI tears the run down. Every successfully published event
+//!   wakes the UI through the installed [`WakeFn`] so a resting window pumps
+//!   immediately; backpressure retries never wake.
 //! - Teardown is bounded and lossless: the helper stop drains its stop-time
 //!   tail into the chunk queue (existing adapter contract), the pipeline is
 //!   flushed, and auxiliary workers (the VRChat scene tailer) are shut down
@@ -41,9 +44,9 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -163,6 +166,67 @@ pub trait PeerRun: Send {
 /// fakes. A failure here is a start failure: capture never began.
 pub type PeerRunFactory = Box<dyn FnMut(&PeerRunConfig) -> Result<Box<dyn PeerRun>, String> + Send>;
 
+/// The wake callback a UI installs so a published event rouses a resting
+/// window. Defined generically (the Rune `Waker` is exactly this shape) so
+/// default non-GUI builds never see a windowing type.
+pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// The shared wake slot: the client installs the UI's waker after the
+/// runtime exists, and the worker reads it on every successful publish. The
+/// lock is never held across the callback.
+pub type WakeSlot = Arc<Mutex<Option<WakeFn>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The worker's publish path: the bounded event channel, the shutdown flag,
+/// and the wake slot. Publishing wakes the UI only after a successful send,
+/// never on a backpressure retry, so a full channel cannot spin the window.
+struct EventSink {
+    events: SyncSender<CaptureEvent>,
+    shutdown: Arc<AtomicBool>,
+    wake: WakeSlot,
+}
+
+impl EventSink {
+    /// Send one outcome; false means the UI is gone or shutting down and the
+    /// worker must tear down and exit. A full channel is the bounded
+    /// backpressure: the UI drains every pump, so the retry succeeds almost
+    /// immediately, and the shutdown check keeps teardown bounded even when
+    /// the receiver stopped draining without disconnecting.
+    fn publish(&self, event: CaptureEvent) -> bool {
+        let mut event = event;
+        loop {
+            match self.events.try_send(event) {
+                Ok(()) => {
+                    self.wake();
+                    return true;
+                }
+                Err(TrySendError::Full(returned)) => {
+                    event = returned;
+                    if self.shutdown.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    thread::sleep(PUBLISH_RETRY);
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+    }
+
+    /// Invoke the installed waker, if any. The slot lock is held only to
+    /// clone the callback, never across the call.
+    fn wake(&self) {
+        let waker = lock(&self.wake).clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+}
+
 /// The composition-root owner of the capture worker. Dropping it signals
 /// shutdown and joins the worker, so no capture outlives the runtime.
 pub struct CaptureRuntime {
@@ -178,14 +242,21 @@ impl CaptureRuntime {
         let (event_tx, event_rx) = mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
         let shutdown = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
+        let wake: WakeSlot = Arc::new(Mutex::new(None));
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_alive = Arc::clone(&alive);
+        let worker_wake = Arc::clone(&wake);
         let worker = thread::Builder::new()
             .name("hex-vrc-capture".to_owned())
             .spawn(move || {
                 // A drop guard, so a panicking worker still reports its exit.
                 let _guard = AliveGuard(worker_alive);
-                worker_main(factory, command_rx, event_tx, worker_shutdown);
+                let sink = EventSink {
+                    events: event_tx,
+                    shutdown: worker_shutdown,
+                    wake: worker_wake,
+                };
+                worker_main(factory, command_rx, sink);
             })?;
         Ok((
             Self {
@@ -198,6 +269,7 @@ impl CaptureRuntime {
                     events: event_rx,
                 },
                 alive,
+                wake,
                 start_outstanding: false,
                 stop_outstanding: false,
             },
@@ -231,6 +303,9 @@ pub struct CaptureClient {
     /// Shared with the worker: false once the worker thread exited, so the
     /// pump can fail a run instead of waiting on a dead worker.
     alive: Arc<AtomicBool>,
+    /// Shared with the worker: the UI's wake callback, installed after the
+    /// runtime exists (the window's waker is only available then).
+    wake: WakeSlot,
     /// A Start command was sent for the current `Starting` state; syncs
     /// until the run settles never queue a duplicate.
     start_outstanding: bool,
@@ -253,6 +328,13 @@ enum Backend {
 }
 
 impl CaptureClient {
+    /// Install the UI's wake callback. The worker invokes it after every
+    /// successfully published event, so a resting window pumps immediately
+    /// instead of waiting for the next frame or input.
+    pub fn set_waker(&self, waker: WakeFn) {
+        *lock(&self.wake) = Some(waker);
+    }
+
     /// Reconcile the worker with the session's published pipeline state.
     /// Called from the app pump after drained outcomes were applied, so the
     /// outstanding-command flags reset before the next transition. Repeated
@@ -332,6 +414,7 @@ pub fn fake_client(on_start: Vec<CaptureEvent>) -> CaptureClient {
             queued: VecDeque::new(),
         },
         alive: Arc::new(AtomicBool::new(true)),
+        wake: Arc::new(Mutex::new(None)),
         start_outstanding: false,
         stop_outstanding: false,
     }
@@ -340,66 +423,35 @@ pub fn fake_client(on_start: Vec<CaptureEvent>) -> CaptureClient {
 /// How long a blocked publish waits between shutdown checks.
 const PUBLISH_RETRY: Duration = Duration::from_millis(20);
 
-/// Send one outcome; false means the UI is gone or shutting down and the
-/// worker must tear down and exit. A full channel is the bounded
-/// backpressure: the UI drains every pump, so the retry succeeds almost
-/// immediately, and the shutdown check keeps teardown bounded even when the
-/// receiver stopped draining without disconnecting.
-fn publish(events: &SyncSender<CaptureEvent>, shutdown: &AtomicBool, event: CaptureEvent) -> bool {
-    let mut event = event;
-    loop {
-        match events.try_send(event) {
-            Ok(()) => return true,
-            Err(TrySendError::Full(returned)) => {
-                event = returned;
-                if shutdown.load(Ordering::SeqCst) {
-                    return false;
-                }
-                thread::sleep(PUBLISH_RETRY);
-            }
-            Err(TrySendError::Disconnected(_)) => return false,
-        }
-    }
-}
-
 /// The worker thread: one run at a time, commands only between runs, so
 /// there is never a duplicate worker or a second concurrent run.
-fn worker_main(
-    mut factory: PeerRunFactory,
-    commands: Receiver<CaptureCommand>,
-    events: SyncSender<CaptureEvent>,
-    shutdown: Arc<AtomicBool>,
-) {
-    while !shutdown.load(Ordering::SeqCst) {
+fn worker_main(mut factory: PeerRunFactory, commands: Receiver<CaptureCommand>, sink: EventSink) {
+    while !sink.shutdown.load(Ordering::SeqCst) {
         match commands.recv_timeout(IDLE_POLL) {
             Ok(CaptureCommand::Start(config)) => {
-                if shutdown.load(Ordering::SeqCst) {
+                if sink.shutdown.load(Ordering::SeqCst) {
                     break;
                 }
                 if !config.peer_enabled {
-                    if !publish(
-                        &events,
-                        &shutdown,
-                        CaptureEvent::StartFailed(PEER_ONLY_MESSAGE.to_owned()),
-                    ) {
+                    if !sink.publish(CaptureEvent::StartFailed(PEER_ONLY_MESSAGE.to_owned())) {
                         break;
                     }
                     continue;
                 }
                 match factory(&config) {
                     Ok(mut run) => {
-                        if !publish(&events, &shutdown, CaptureEvent::Started) {
+                        if !sink.publish(CaptureEvent::Started) {
                             // The UI is gone: tear the fresh run down and exit.
                             run.stop();
                             run.shutdown();
                             break;
                         }
-                        if !run_capture(&mut *run, &commands, &events, &shutdown) {
+                        if !run_capture(&mut *run, &commands, &sink) {
                             break;
                         }
                     }
                     Err(reason) => {
-                        if !publish(&events, &shutdown, CaptureEvent::StartFailed(reason)) {
+                        if !sink.publish(CaptureEvent::StartFailed(reason)) {
                             break;
                         }
                     }
@@ -409,7 +461,7 @@ fn worker_main(
             // queued it before the start reached this worker, so acknowledge
             // it instead of leaving the session waiting in `Stopping`.
             Ok(CaptureCommand::Stop) => {
-                if !publish(&events, &shutdown, CaptureEvent::Stopped) {
+                if !sink.publish(CaptureEvent::Stopped) {
                     break;
                 }
             }
@@ -425,12 +477,11 @@ fn worker_main(
 fn run_capture(
     run: &mut dyn PeerRun,
     commands: &Receiver<CaptureCommand>,
-    events: &SyncSender<CaptureEvent>,
-    shutdown: &AtomicBool,
+    sink: &EventSink,
 ) -> bool {
     let mut stop_requested = false;
     let mut run_end = None;
-    while !stop_requested && !shutdown.load(Ordering::SeqCst) {
+    while !stop_requested && !sink.shutdown.load(Ordering::SeqCst) {
         while let Ok(command) = commands.try_recv() {
             match command {
                 CaptureCommand::Stop => stop_requested = true,
@@ -439,12 +490,12 @@ fn run_capture(
                 CaptureCommand::Start(_) => {}
             }
         }
-        if stop_requested || shutdown.load(Ordering::SeqCst) {
+        if stop_requested || sink.shutdown.load(Ordering::SeqCst) {
             break;
         }
         let poll = run.poll();
         for chunk in poll.chunks {
-            if !push_chunk(run, chunk, events, shutdown) {
+            if !push_chunk(run, chunk, sink) {
                 return false;
             }
         }
@@ -460,7 +511,7 @@ fn run_capture(
     // is never discarded silently.
     let poll = run.poll();
     for chunk in poll.chunks {
-        if !push_chunk(run, chunk, events, shutdown) {
+        if !push_chunk(run, chunk, sink) {
             return false;
         }
     }
@@ -469,7 +520,7 @@ fn run_capture(
     }
     let stop_end = run.stop();
     for chunk in run.take() {
-        if !push_chunk(run, chunk, events, shutdown) {
+        if !push_chunk(run, chunk, sink) {
             return false;
         }
     }
@@ -479,44 +530,36 @@ fn run_capture(
     match run.flush() {
         Ok(transcripts) => {
             for transcript in transcripts {
-                if !publish(events, shutdown, transcript_event(transcript)) {
+                if !sink.publish(transcript_event(transcript)) {
                     return false;
                 }
             }
         }
         Err(error) => {
             for transcript in error.completed {
-                if !publish(events, shutdown, transcript_event(transcript)) {
+                if !sink.publish(transcript_event(transcript)) {
                     return false;
                 }
             }
-            if !publish(events, shutdown, CaptureEvent::Error(error.error)) {
+            if !sink.publish(CaptureEvent::Error(error.error)) {
                 return false;
             }
         }
     }
     run.shutdown();
-    if stop_requested || shutdown.load(Ordering::SeqCst) {
+    if stop_requested || sink.shutdown.load(Ordering::SeqCst) {
         // A requested stop is a clean end even when the drained tail carried
         // a run end; the tail is noted, not reported as a failure.
         if let Some(end) = run_end
-            && !publish(
-                events,
-                shutdown,
-                CaptureEvent::Log(LogLevel::Info, run_end_message(&end)),
-            )
+            && !sink.publish(CaptureEvent::Log(LogLevel::Info, run_end_message(&end)))
         {
             return false;
         }
-        publish(events, shutdown, CaptureEvent::Stopped)
+        sink.publish(CaptureEvent::Stopped)
     } else {
         match run_end {
-            Some(end) => publish(
-                events,
-                shutdown,
-                CaptureEvent::Failed(run_end_message(&end)),
-            ),
-            None => publish(events, shutdown, CaptureEvent::Stopped),
+            Some(end) => sink.publish(CaptureEvent::Failed(run_end_message(&end))),
+            None => sink.publish(CaptureEvent::Stopped),
         }
     }
 }
@@ -525,22 +568,17 @@ fn run_capture(
 /// and sanitized errors. A pipeline failure never ends the run: completed
 /// utterances are preserved and the error is reported beside them, matching
 /// the CLI smoke's semantics. False means the UI is gone.
-fn push_chunk(
-    run: &mut dyn PeerRun,
-    chunk: AudioChunk,
-    events: &SyncSender<CaptureEvent>,
-    shutdown: &AtomicBool,
-) -> bool {
+fn push_chunk(run: &mut dyn PeerRun, chunk: AudioChunk, sink: &EventSink) -> bool {
     match run.push_chunk(chunk) {
         Ok(transcripts) => transcripts
             .into_iter()
-            .all(|transcript| publish(events, shutdown, transcript_event(transcript))),
+            .all(|transcript| sink.publish(transcript_event(transcript))),
         Err(error) => {
             error
                 .completed
                 .into_iter()
-                .all(|transcript| publish(events, shutdown, transcript_event(transcript)))
-                && publish(events, shutdown, CaptureEvent::Error(error.error))
+                .all(|transcript| sink.publish(transcript_event(transcript)))
+                && sink.publish(CaptureEvent::Error(error.error))
         }
     }
 }
@@ -937,6 +975,40 @@ mod tests {
     }
 
     #[test]
+    fn a_published_event_wakes_the_installed_waker() {
+        let (_directory, mut session) = peer_session("wake");
+        let probe = Arc::new(Probe::default());
+        let (runtime, mut client) =
+            CaptureRuntime::new(fake_factory(Arc::clone(&probe), vec![])).unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        client.set_waker({
+            let wakes = Arc::clone(&wakes);
+            Arc::new(move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+
+        session.apply(UiIntent::Start);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Running
+        }));
+        assert!(
+            wakes.load(Ordering::SeqCst) >= 1,
+            "the Started event invoked the wake callback"
+        );
+        let after_start = wakes.load(Ordering::SeqCst);
+        session.apply(UiIntent::Stop);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Stopped
+        }));
+        assert!(
+            wakes.load(Ordering::SeqCst) > after_start,
+            "the Stopped event invoked the wake callback"
+        );
+        drop(runtime);
+    }
+
+    #[test]
     fn start_is_idempotent_and_never_duplicates_the_run() {
         let (_directory, mut session) = peer_session("idempotent");
         let probe = Arc::new(Probe::default());
@@ -1218,15 +1290,29 @@ mod tests {
             }],
         );
         let (runtime, mut client) = CaptureRuntime::new(factory).unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        client.set_waker({
+            let wakes = Arc::clone(&wakes);
+            Arc::new(move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            })
+        });
         session.apply(UiIntent::Start);
         pump(&mut session, &mut client); // sync sends Start.
+        // The channel fills after exactly its capacity in successful
+        // publishes; the worker then blocks in backpressure.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while probe.polls.load(Ordering::SeqCst) == 0 {
-            assert!(Instant::now() < deadline, "the run never polled");
+        while wakes.load(Ordering::SeqCst) < EVENT_CHANNEL_CAPACITY {
+            assert!(Instant::now() < deadline, "the channel never filled");
             thread::sleep(Duration::from_millis(1));
         }
-        // Let the worker fill the channel and block in publish.
+        let at_full = wakes.load(Ordering::SeqCst);
         thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            at_full,
+            "backpressure retries never wake the window"
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             drop(runtime);

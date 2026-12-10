@@ -563,6 +563,84 @@ fn the_probe_runs_through_the_injected_executor() {
     );
 }
 
+/// A quiet fake run for the wake regression: it publishes nothing on its
+/// own, so the only worker event is `Started`.
+struct QuietRun;
+
+impl hex_vrc::capture_runtime::PeerRun for QuietRun {
+    fn poll(&mut self) -> hex_vrc::peer_capture::PeerPoll {
+        hex_vrc::peer_capture::PeerPoll {
+            chunks: Vec::new(),
+            run_end: None,
+        }
+    }
+
+    fn push_chunk(
+        &mut self,
+        _chunk: hex_vrc::domain::AudioChunk,
+    ) -> Result<
+        Vec<hex_vrc::peer_pipeline::PeerTranscript>,
+        hex_vrc::peer_pipeline::PeerPipelineError,
+    > {
+        Ok(Vec::new())
+    }
+
+    fn stop(&mut self) -> Option<hex_vrc::peer_capture::PeerRunEnd> {
+        None
+    }
+
+    fn take(&mut self) -> Vec<hex_vrc::domain::AudioChunk> {
+        Vec::new()
+    }
+
+    fn flush(
+        &mut self,
+    ) -> Result<
+        Vec<hex_vrc::peer_pipeline::PeerTranscript>,
+        hex_vrc::peer_pipeline::PeerPipelineError,
+    > {
+        Ok(Vec::new())
+    }
+
+    fn shutdown(&mut self) {}
+}
+
+#[test]
+fn a_worker_event_wakes_the_window_through_the_forwarded_waker() {
+    let factory: hex_vrc::capture_runtime::PeerRunFactory =
+        Box::new(|_config| Ok(Box::new(QuietRun)));
+    let (capture, client) = hex_vrc::capture_runtime::CaptureRuntime::new(factory).unwrap();
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut state = scene("control");
+    state.set_capture_client(client);
+    // GuiState::set_waker forwards the window's waker to the capture client.
+    state.set_waker({
+        let wakes = Arc::clone(&wakes);
+        Arc::new(move || {
+            wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    });
+    let mut rt = runtime(state);
+
+    click(&mut rt, "start-stop");
+    // The worker publishes Started on its own thread; pump frames until the
+    // event lands and the snapshot settles Running.
+    let mut running = false;
+    for _ in 0..120 {
+        rt.frame(FRAME);
+        if rt.state.snapshot().pipeline == PipelineState::Running {
+            running = true;
+            break;
+        }
+    }
+    assert!(running, "the worker's Started event reached the window");
+    assert!(
+        wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the worker's publish invoked the forwarded wake callback"
+    );
+    drop(capture);
+}
+
 #[test]
 fn cli_commands_drive_the_same_boundary_as_the_window() {
     // Parse a CLI command, feed it through the GUI's emit path, and compare

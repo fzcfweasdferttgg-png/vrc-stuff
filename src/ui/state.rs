@@ -224,8 +224,13 @@ impl GuiState {
         self.outbox.len()
     }
 
-    /// Store the app waker so the probe worker can wake a resting window.
+    /// Store the app waker so background workers can wake a resting window:
+    /// the probe worker uses it directly, and the capture client forwards it
+    /// to the capture worker's publish path.
     pub fn set_waker(&mut self, waker: Waker) {
+        if let Some(client) = &self.capture {
+            client.set_waker(waker.clone());
+        }
         self.waker = Some(waker);
     }
 
