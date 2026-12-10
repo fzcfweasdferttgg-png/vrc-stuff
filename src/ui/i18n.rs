@@ -7,13 +7,17 @@
 
 use crate::locale::UiLanguage;
 
+use super::state::WindowKey;
+
 /// Every label the windows draw.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Strings {
-    pub tab_control: &'static str,
-    pub tab_catalog: &'static str,
-    pub tab_diagnostics: &'static str,
-    pub tab_settings: &'static str,
+    pub window_control: &'static str,
+    pub window_transcription: &'static str,
+    pub window_catalog: &'static str,
+    pub window_diagnostics: &'static str,
+    pub window_settings: &'static str,
+    pub windows: &'static str,
     pub open_window: &'static str,
     pub quit: &'static str,
     pub state: &'static str,
@@ -76,10 +80,12 @@ pub struct Strings {
 }
 
 const ENGLISH: Strings = Strings {
-    tab_control: "Control",
-    tab_catalog: "Model catalog",
-    tab_diagnostics: "Diagnostics",
-    tab_settings: "Settings",
+    window_control: "Control",
+    window_transcription: "Transcription",
+    window_catalog: "Model catalog",
+    window_diagnostics: "Diagnostics",
+    window_settings: "Settings",
+    windows: "Windows",
     open_window: "Open Hex VRC",
     quit: "Quit",
     state: "State",
@@ -142,10 +148,12 @@ const ENGLISH: Strings = Strings {
 };
 
 const KOREAN: Strings = Strings {
-    tab_control: "제어",
-    tab_catalog: "모델 카탈로그",
-    tab_diagnostics: "진단",
-    tab_settings: "설정",
+    window_control: "제어",
+    window_transcription: "인식 결과",
+    window_catalog: "모델 카탈로그",
+    window_diagnostics: "진단",
+    window_settings: "설정",
+    windows: "창",
     open_window: "Hex VRC 열기",
     quit: "종료",
     state: "상태",
@@ -208,10 +216,12 @@ const KOREAN: Strings = Strings {
 };
 
 const JAPANESE: Strings = Strings {
-    tab_control: "コントロール",
-    tab_catalog: "モデルカタログ",
-    tab_diagnostics: "診断",
-    tab_settings: "設定",
+    window_control: "コントロール",
+    window_transcription: "認識結果",
+    window_catalog: "モデルカタログ",
+    window_diagnostics: "診断",
+    window_settings: "設定",
+    windows: "ウィンドウ",
     open_window: "Hex VRCを開く",
     quit: "終了",
     state: "状態",
@@ -274,10 +284,12 @@ const JAPANESE: Strings = Strings {
 };
 
 const SIMPLIFIED_CHINESE: Strings = Strings {
-    tab_control: "控制",
-    tab_catalog: "模型目录",
-    tab_diagnostics: "诊断",
-    tab_settings: "设置",
+    window_control: "控制",
+    window_transcription: "识别结果",
+    window_catalog: "模型目录",
+    window_diagnostics: "诊断",
+    window_settings: "设置",
+    windows: "窗口",
     open_window: "打开 Hex VRC",
     quit: "退出",
     state: "状态",
@@ -340,10 +352,12 @@ const SIMPLIFIED_CHINESE: Strings = Strings {
 };
 
 const RUSSIAN: Strings = Strings {
-    tab_control: "Управление",
-    tab_catalog: "Каталог моделей",
-    tab_diagnostics: "Диагностика",
-    tab_settings: "Настройки",
+    window_control: "Управление",
+    window_transcription: "Распознавание",
+    window_catalog: "Каталог моделей",
+    window_diagnostics: "Диагностика",
+    window_settings: "Настройки",
+    windows: "Окна",
     open_window: "Открыть Hex VRC",
     quit: "Выход",
     state: "Состояние",
@@ -416,6 +430,19 @@ pub fn strings(language: UiLanguage) -> &'static Strings {
     }
 }
 
+impl Strings {
+    /// The localized window name for a [`WindowKey`].
+    pub const fn window(&self, window: WindowKey) -> &'static str {
+        match window {
+            WindowKey::Control => self.window_control,
+            WindowKey::Transcription => self.window_transcription,
+            WindowKey::Settings => self.window_settings,
+            WindowKey::ModelCatalog => self.window_catalog,
+            WindowKey::Diagnostics => self.window_diagnostics,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,10 +458,12 @@ mod tests {
         ] {
             let strings = strings(language);
             for (name, value) in [
-                ("tab_control", strings.tab_control),
-                ("tab_catalog", strings.tab_catalog),
-                ("tab_diagnostics", strings.tab_diagnostics),
-                ("tab_settings", strings.tab_settings),
+                ("window_control", strings.window_control),
+                ("window_transcription", strings.window_transcription),
+                ("window_catalog", strings.window_catalog),
+                ("window_diagnostics", strings.window_diagnostics),
+                ("window_settings", strings.window_settings),
+                ("windows", strings.windows),
                 ("open_window", strings.open_window),
                 ("quit", strings.quit),
                 ("state", strings.state),
@@ -515,17 +544,22 @@ mod tests {
             let localized = strings(language);
             assert_ne!(localized.start, english.start, "{language:?} start");
             assert_ne!(
-                localized.tab_control, english.tab_control,
+                localized.window_control, english.window_control,
                 "{language:?} control"
             );
             assert_ne!(
-                localized.tab_catalog, english.tab_catalog,
+                localized.window_transcription, english.window_transcription,
+                "{language:?} transcription"
+            );
+            assert_ne!(
+                localized.window_catalog, english.window_catalog,
                 "{language:?} catalog"
             );
             assert_ne!(
-                localized.tab_settings, english.tab_settings,
+                localized.window_settings, english.window_settings,
                 "{language:?} settings"
             );
+            assert_ne!(localized.windows, english.windows, "{language:?} windows");
             assert_ne!(localized.prepare, english.prepare, "{language:?} prepare");
             assert_ne!(
                 localized.transcripts, english.transcripts,

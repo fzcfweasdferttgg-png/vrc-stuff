@@ -1,62 +1,55 @@
-//! The Control window: self/peer channels, translation and overlay switches,
-//! Start/Stop, the current state, transcripts, and errors.
+//! The compact primary Control window: Start/Stop and lifecycle state,
+//! self/peer channels and languages, translation and overlay switches,
+//! buttons that open the four child windows, and errors.
 //!
 //! Everything here renders the immutable [`UiSnapshot`] and emits typed
-//! intents; no rule, setting, or adapter is touched from this module.
+//! intents or asks Rune to open/focus a shared child window; no rule,
+//! setting, or adapter is touched from this module.
 
 use rune::tok::space;
-use rune::{El, ScrollSpec, col, row, text};
+use rune::{El, ScrollSpec, col, row};
 use rune_kit::Kit;
 
 use super::controls::{
-    self, BadgeTone, badge, error_line, language_select, note, outcome_line, section, setting_row,
-    start_stop_button, toggle_row,
+    self, BadgeTone, badge, button_tx, error_line, language_select, note, outcome_line, section,
+    setting_row, start_stop_button, toggle_row,
 };
 use super::i18n::Strings;
-use super::state::{GuiState, Menu};
-use crate::application::{PipelineState, TranscriptEntry, UiIntent, UiSnapshot};
+use super::state::{GuiState, Menu, WindowKey};
+use super::windows;
+use crate::application::{PipelineState, UiIntent, UiSnapshot};
 use crate::domain::AudioSource;
 
 /// Build the Control view. `layer` collects the select overlays, which the
 /// root mounts above the page.
-pub fn view(
-    snapshot: &UiSnapshot,
-    strings: &Strings,
-    kit: &Kit,
-    layer: &mut Vec<El>,
-    open_menu: Option<Menu>,
-) -> El {
-    col()
+pub fn view(state: &GuiState, strings: &Strings, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let snapshot = state.snapshot();
+    let open_menu = state.open_menu(WindowKey::Control);
+    // At the default size the compact panel fits directly; at a shrunk
+    // minimum size the body scrolls so no control is ever clipped away.
+    let body = col()
         .key("control")
-        .gap(space::S3)
+        .gap(space::S2)
         .child(pipeline_card(strings, kit, snapshot.pipeline))
+        .child(channel_card(snapshot, strings, kit, true, layer, open_menu))
+        .child(channel_card(
+            snapshot, strings, kit, false, layer, open_menu,
+        ))
+        .child(stages_card(snapshot, strings, kit))
+        .child(windows_card(strings, kit))
+        .child(errors_card(snapshot, strings, kit));
+    col()
+        .key("control-page")
+        .gap(space::S2)
+        .grow(1.0)
+        .min_h(0.0)
         .child(
-            row()
-                .key("columns")
-                .gap(space::S3)
+            col()
+                .key("scroll")
                 .grow(1.0)
                 .min_h(0.0)
-                .child(
-                    col()
-                        .key("channels")
-                        .gap(space::S3)
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .child(channel_card(snapshot, strings, kit, true, layer, open_menu))
-                        .child(channel_card(
-                            snapshot, strings, kit, false, layer, open_menu,
-                        ))
-                        .child(stages_card(snapshot, strings, kit)),
-                )
-                .child(
-                    col()
-                        .key("output")
-                        .gap(space::S3)
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .child(transcripts_card(snapshot, strings, kit))
-                        .child(errors_card(snapshot, strings, kit)),
-                ),
+                .scroll(ScrollSpec::default())
+                .child(body),
         )
         .child(outcome_line(snapshot, kit))
 }
@@ -94,6 +87,7 @@ fn channel_card(
     layer: &mut Vec<El>,
     open_menu: Option<Menu>,
 ) -> El {
+    let window = WindowKey::Control;
     let (key, title, channel, source, target, source_menu, target_menu) = if is_self {
         (
             "self-channel",
@@ -141,6 +135,7 @@ fn channel_card(
                 strings.source_language,
                 language_select(
                     kit,
+                    window,
                     &format!("{key}-source-language"),
                     strings.source_language,
                     source_menu,
@@ -160,6 +155,7 @@ fn channel_card(
                 strings.target_language,
                 language_select(
                     kit,
+                    window,
                     &format!("{key}-target-language"),
                     strings.target_language,
                     target_menu,
@@ -213,66 +209,37 @@ fn stages_card(snapshot: &UiSnapshot, strings: &Strings, kit: &Kit) -> El {
     )
 }
 
-/// The bounded transcript list, newest at the bottom.
-fn transcripts_card(snapshot: &UiSnapshot, strings: &Strings, kit: &Kit) -> El {
-    let mut list = col().key("list").gap(space::S2).padding(space::S2);
-    if snapshot.transcripts.is_empty() {
-        list = list.child(note(kit, "empty", strings.no_transcripts));
-    }
-    for (index, entry) in snapshot.transcripts.iter().enumerate() {
-        list = list.child(transcript_row(kit, strings, index, entry));
+/// The four child-window open buttons in a compact 2x2 grid. Pressing a
+/// button focuses an already-open child or opens a new shared native window.
+fn windows_card(strings: &Strings, kit: &Kit) -> El {
+    let mut grid = col().key("window-grid").gap(space::S2);
+    for pair in WindowKey::CHILDREN.as_chunks::<2>().0 {
+        let mut row = row()
+            .key(format!("window-row-{}", pair[0].key()))
+            .gap(space::S2);
+        for window in pair {
+            row = row.child(
+                button_tx(
+                    kit,
+                    &format!("open-{}", window.key()),
+                    strings.window(*window),
+                    false,
+                    move |state: &mut GuiState, tx: &mut rune::Tx| {
+                        windows::open_or_focus(state, tx, *window);
+                    },
+                )
+                .grow(1.0),
+            );
+        }
+        grid = grid.child(row);
     }
     section(
         kit,
-        "transcripts",
-        strings.transcripts,
-        vec![
-            col()
-                .key("scroll")
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(list),
-        ],
-        true,
+        "windows",
+        strings.windows,
+        vec![grid.px(space::S3).py(space::S2)],
+        false,
     )
-}
-
-/// One transcript: a source tag, the recognized text, and its translation or
-/// translation error.
-fn transcript_row(kit: &Kit, strings: &Strings, index: usize, entry: &TranscriptEntry) -> El {
-    let (tag, color) = match entry.source {
-        AudioSource::SelfSource => (strings.tag_self, kit.c.success.fg),
-        AudioSource::Peer => (strings.tag_peer, kit.c.info.fg),
-    };
-    let mut body = col().key("body").gap(2.0).grow(1.0).min_h(0.0).child(
-        text(&entry.text)
-            .key("text")
-            .font(kit.ty.ui)
-            .color(kit.c.text_base),
-    );
-    if let Some(translation) = &entry.translation {
-        body = body.child(
-            text(translation)
-                .key("translation")
-                .font(kit.ty.small)
-                .color(kit.c.text_muted),
-        );
-    }
-    if let Some(error) = &entry.error {
-        body = body.child(error_line(kit, "translation-error", error));
-    }
-    row()
-        .key(format!("transcript-{index}"))
-        .gap(space::S2)
-        .child(
-            text(tag)
-                .key("source")
-                .font(kit.ty.small_medium)
-                .color(color)
-                .a11y_hidden(),
-        )
-        .child(body)
 }
 
 /// The bounded error list.
@@ -291,7 +258,7 @@ fn errors_card(snapshot: &UiSnapshot, strings: &Strings, kit: &Kit) -> El {
         vec![
             col()
                 .key("scroll")
-                .max_h(120.0)
+                .max_h(72.0)
                 .scroll(ScrollSpec::default())
                 .child(list),
         ],

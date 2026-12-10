@@ -1,14 +1,18 @@
-//! Headless verification for the Rune GUI foundation: light/dark PNG
-//! snapshots, accessibility-tree checks, and scripted intent tests that prove
-//! views only emit intents while the application boundary owns every rule.
+//! Headless verification for the five-window Rune GUI: light/dark PNG
+//! snapshots of every native window, accessibility-tree checks, scripted
+//! intent tests that prove views only emit intents while the application
+//! boundary owns every rule, idempotent shared-window open/close/reopen,
+//! per-window popup state, and a real headless `--window` CLI script run.
 //!
 //! Built only with the `gui` feature (`required-features`). GPU snapshot
 //! rendering skips cleanly on machines without a usable adapter; the
 //! element-tree and intent tests need no GPU, microphone, model, network, or
-//! VRChat.
+//! VRChat. Headless shared-window tests do not claim physical native-window
+//! testing.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,22 +25,52 @@ use hex_vrc::capture_runtime::fake_client;
 use hex_vrc::locale::UiLanguage;
 use hex_vrc::logging::LogMode;
 use hex_vrc::settings::SettingsStore;
-use hex_vrc::ui::{self, GuiState, i18n};
+use hex_vrc::ui::{self, GuiState, WindowKey, i18n};
 use rune::text::TextSystem;
 use rune::{Env, Runtime};
 use serde_json::Value;
 
-const SIZE: (f32, f32) = (760.0, 600.0);
 const FRAME: f64 = 1.0 / 60.0;
+const ALL_LOCALES: [UiLanguage; 5] = [
+    UiLanguage::English,
+    UiLanguage::Korean,
+    UiLanguage::Japanese,
+    UiLanguage::SimplifiedChinese,
+    UiLanguage::Russian,
+];
 
-/// A runtime over `state` with the app's real view and poll, dark by default.
+/// A headless runtime built from the real `AppSpec` (fonts, primary `setup`
+/// and `poll`), so child windows open through the real
+/// `Tx::open_shared_window` path and share `rt.state`.
 fn runtime(state: GuiState) -> Runtime<GuiState> {
-    let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
-    let mut rt = Runtime::with_text(state, ui::view, SIZE, Env::new(true, 1.0), text);
-    rt.poll = Some(ui::poll);
+    runtime_themed(state, true)
+}
+
+fn runtime_themed(state: GuiState, dark: bool) -> Runtime<GuiState> {
+    let env = Env::new(dark, 1.0);
+    let size = WindowKey::Control.size();
+    let mut rt = rune::App::new(ui::app_spec())
+        .init(move || state)
+        .headless_runtime(size, env);
     rt.settle_all();
     rt.frame(0.0);
     rt
+}
+
+/// Open a child window by pressing its button in the primary Control window,
+/// returning the primary runtime with the child hosted alongside it.
+fn open_child(rt: &mut Runtime<GuiState>, window: WindowKey) {
+    click(rt, &format!("open-{}", window.key()));
+    assert!(
+        rt.with_window(window.key(), |w| {
+            w.settle_all();
+            w.frame(0.0);
+            true
+        })
+        .unwrap_or(false),
+        "child window {} opened",
+        window.key()
+    );
 }
 
 /// The named fixture scene, as `--scene` applies it.
@@ -64,6 +98,11 @@ fn click(rt: &mut Runtime<GuiState>, key: &str) {
 /// name is exactly `option`, then run one frame so the emitted intent pumps.
 fn choose(rt: &mut Runtime<GuiState>, trigger: &str, option: &str) {
     click(rt, trigger);
+    click_option(rt, option);
+}
+
+/// Click an already-listed `list-box-option` by its exact accessible name.
+fn click_option(rt: &mut Runtime<GuiState>, option: &str) {
     let tree = rt.accessibility_json();
     let all = nodes(&tree);
     let node = all
@@ -117,23 +156,28 @@ fn has_state(node: &Value, state: &str) -> bool {
         .is_some_and(|states| states.iter().any(|value| value.as_str() == Some(state)))
 }
 
+fn option_nodes<'a>(all: &[&'a Value]) -> Vec<&'a Value> {
+    all.iter()
+        .copied()
+        .filter(|node| node["role"].as_str() == Some("list-box-option"))
+        .collect()
+}
+
 // ---- PNG snapshots -------------------------------------------------------
 
-/// Render `state` offscreen as Hex's snapshot tests do: sRGB blending into a
-/// non-sRGB target. Returns None when no GPU adapter is usable.
-fn render(state: GuiState, dark: bool) -> Option<(u32, u32, Vec<u8>)> {
+/// Render an existing runtime's retained tree offscreen as Hex's snapshot
+/// tests do: sRGB blending into a non-sRGB target. Returns None when no GPU
+/// adapter is usable.
+fn render_rt(rt: &mut Runtime<GuiState>) -> Option<(u32, u32, Vec<u8>)> {
     let gpu = rune::render::Gpu::try_new(rune::render::Gpu::instance(), None).ok()?;
-    let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
-    let mut rt = Runtime::with_text(state, ui::view, SIZE, Env::new(dark, 1.0), text);
-    rt.poll = Some(ui::poll);
+    let (w, h) = rt.viewport;
     rt.set_srgb_blend(true);
     rt.settle_all();
     rt.frame(0.0);
     let format = rune::render::OFFSCREEN_FORMAT;
     let mut renderer = rune::render::Renderer::try_new(&gpu.device, format).ok()?;
     renderer.set_srgb_blend(true);
-    let target =
-        rune::render::Offscreen::with_format(&gpu.device, SIZE.0 as u32, SIZE.1 as u32, format);
+    let target = rune::render::Offscreen::with_format(&gpu.device, w as u32, h as u32, format);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     renderer.prepare(
         &gpu.device,
@@ -155,57 +199,83 @@ fn snapshot_dir() -> PathBuf {
     dir
 }
 
+fn assert_nonblank_and_theme_shift(name: &str, light: &[u8], dark: &[u8]) {
+    for pixels in [light, dark] {
+        assert!(
+            pixels
+                .chunks(4)
+                .any(|pixel| pixel[3] != 0 && pixel[..3] != [0, 0, 0]),
+            "{name} rendered blank"
+        );
+    }
+    let differing = light
+        .chunks(4)
+        .zip(dark.chunks(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    let total = light.len() / 4;
+    assert!(
+        differing > total / 4,
+        "{name}: light and dark renders barely differ ({differing}/{total} pixels)"
+    );
+}
+
 #[test]
-fn every_window_renders_light_and_dark_pngs() {
+fn all_five_windows_render_light_and_dark_pngs() {
     let dir = snapshot_dir();
-    for scene_name in ["control", "catalog", "diagnostics", "settings"] {
+    let mut hashes = Vec::new();
+    for window in WindowKey::ALL {
         let mut renders = Vec::new();
         for dark in [false, true] {
-            let Some((width, height, pixels)) = render(scene(scene_name), dark) else {
-                eprintln!("no usable GPU adapter; skipping {scene_name} snapshot rendering");
+            let mut rt = runtime_themed(scene("control"), dark);
+            if window != WindowKey::Control {
+                open_child(&mut rt, window);
+            }
+            let rendered = if window == WindowKey::Control {
+                render_rt(&mut rt)
+            } else {
+                rt.with_window(window.key(), render_rt).flatten()
+            };
+            let Some((width, height, pixels)) = rendered else {
+                eprintln!(
+                    "no usable GPU adapter; skipping {} snapshot rendering",
+                    window.key()
+                );
                 return;
             };
             let theme = if dark { "dark" } else { "light" };
             rune::render::write_png(
-                &dir.join(format!("{scene_name}-{theme}.png")),
+                &dir.join(format!("{}-{theme}.png", window.key())),
                 width,
                 height,
                 &pixels,
             )
             .unwrap();
-            assert_eq!((width, height), (SIZE.0 as u32, SIZE.1 as u32));
-            assert!(
-                pixels
-                    .chunks(4)
-                    .any(|pixel| pixel[3] != 0 && pixel[..3] != [0, 0, 0]),
-                "{scene_name}-{theme} rendered blank"
+            assert_eq!(
+                (width, height),
+                (window.size().0 as u32, window.size().1 as u32)
             );
             renders.push(pixels);
         }
-        let (light, dark) = (&renders[0], &renders[1]);
-        let differing = light
-            .chunks(4)
-            .zip(dark.chunks(4))
-            .filter(|(a, b)| a != b)
-            .count();
-        let total = light.len() / 4;
-        assert!(
-            differing > total / 4,
-            "{scene_name}: light and dark renders barely differ ({differing}/{total} pixels)"
-        );
+        assert_nonblank_and_theme_shift(window.key(), &renders[0], &renders[1]);
+        // DefaultHasher is not stable across runs, but within one test
+        // process it distinguishes the five windows' dark renders.
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        renders[1].hash(&mut hasher);
+        hashes.push((window.key(), hasher.finish()));
+    }
+    for (i, (a, ha)) in hashes.iter().enumerate() {
+        for (b, hb) in &hashes[i + 1..] {
+            assert_ne!(ha, hb, "{a} and {b} rendered identical images");
+        }
     }
 }
 
 #[test]
 fn every_gui_locale_renders_the_control_window() {
     let dir = snapshot_dir();
-    for language in [
-        UiLanguage::English,
-        UiLanguage::Korean,
-        UiLanguage::Japanese,
-        UiLanguage::SimplifiedChinese,
-        UiLanguage::Russian,
-    ] {
+    for language in ALL_LOCALES {
         // Apply the locale through the boundary, as the settings intent would.
         let session_store = SettingsStore::load(&std::env::temp_dir().join(format!(
             "hex-vrc-gui-locale-{}-{}",
@@ -223,7 +293,8 @@ fn every_gui_locale_renders_the_control_window() {
             language: Some("ko".to_owned()),
         });
         let state = GuiState::new(session);
-        let Some((width, height, pixels)) = render(state, true) else {
+        let mut rt = runtime_themed(state, true);
+        let Some((width, height, pixels)) = render_rt(&mut rt) else {
             eprintln!("no usable GPU adapter; skipping locale snapshot rendering");
             return;
         };
@@ -239,45 +310,56 @@ fn every_gui_locale_renders_the_control_window() {
 
 // ---- Accessibility -------------------------------------------------------
 
-#[test]
-fn every_control_has_an_accessible_name() {
-    let rt = runtime(scene("control"));
+fn assert_accessible_window(rt: &Runtime<GuiState>, window: WindowKey) {
     let tree = rt.accessibility_json();
     let all = nodes(&tree);
     for node in &all {
         let role = node["role"].as_str().unwrap_or("");
-        let interactive = matches!(
-            role,
-            "button" | "switch" | "tab" | "combo-box" | "list-box-option"
-        ) || node["actions"].as_array().is_some_and(|actions| {
-            actions
-                .iter()
-                .any(|action| action.as_str() == Some("focus"))
-        });
+        assert_ne!(role, "tab", "no tab roles remain in {}", window.key());
+        let interactive = matches!(role, "button" | "switch" | "combo-box" | "list-box-option")
+            || node["actions"].as_array().is_some_and(|actions| {
+                actions
+                    .iter()
+                    .any(|action| action.as_str() == Some("focus"))
+            });
         if interactive {
             let name = node["name"].as_str().unwrap_or("");
             assert!(
                 !name.trim().is_empty(),
-                "an interactive {role} has no accessible name: {node}"
+                "an interactive {role} has no accessible name in {}: {node}",
+                window.key()
             );
         }
     }
+}
 
-    // The tabs report which view shows.
-    let control_tab = node_by_key(&all, "tab-control");
-    assert_eq!(control_tab["role"].as_str(), Some("tab"));
-    assert_eq!(control_tab["name"].as_str(), Some("Control"));
-    assert!(has_state(control_tab, "selected"));
-    let catalog_tab = node_by_key(&all, "tab-catalog");
-    assert_eq!(catalog_tab["role"].as_str(), Some("tab"));
-    assert_eq!(catalog_tab["name"].as_str(), Some("Model catalog"));
-    assert!(has_state(catalog_tab, "unselected"));
-    let diagnostics_tab = node_by_key(&all, "tab-diagnostics");
-    assert!(has_state(diagnostics_tab, "unselected"));
-    let settings_tab = node_by_key(&all, "tab-settings");
-    assert_eq!(settings_tab["role"].as_str(), Some("tab"));
-    assert_eq!(settings_tab["name"].as_str(), Some("Settings"));
-    assert!(has_state(settings_tab, "unselected"));
+#[test]
+fn every_control_in_all_five_windows_has_an_accessible_name() {
+    let mut rt = runtime(scene("control"));
+    assert_accessible_window(&rt, WindowKey::Control);
+
+    // Control's child-open buttons are named and no tab strip remains.
+    let tree = rt.accessibility_json();
+    let all = nodes(&tree);
+    for (key, name) in [
+        ("open-transcription", "Transcription"),
+        ("open-settings", "Settings"),
+        ("open-catalog", "Model catalog"),
+        ("open-diagnostics", "Diagnostics"),
+    ] {
+        let node = node_by_key(&all, key);
+        assert_eq!(node["role"].as_str(), Some("button"), "{key}");
+        assert_eq!(node["name"].as_str(), Some(name), "{key}");
+    }
+    assert!(rt.find("tabs").is_none(), "the temporary tab strip is gone");
+    assert!(
+        rt.find("transcripts").is_none(),
+        "transcript history moved out of Control"
+    );
+    assert!(
+        rt.find("clear-transcripts").is_none(),
+        "Clear lives in Transcription"
+    );
 
     // The pipeline action and state are named.
     let start_stop = node_by_key(&all, "start-stop");
@@ -313,94 +395,249 @@ fn every_control_has_an_accessible_name() {
         );
     }
 
-    // The Diagnostics view names its probe action and state.
-    let rt = runtime(scene("diagnostics"));
-    let tree = rt.accessibility_json();
-    let all = nodes(&tree);
-    let run_probe = node_by_key(&all, "run-probe");
-    assert_eq!(run_probe["role"].as_str(), Some("button"));
-    assert_eq!(run_probe["name"].as_str(), Some("Run probe"));
-    let probe_state = node_by_key(&all, "probe-state");
-    assert_eq!(probe_state["name"].as_str(), Some("Probe: Completed"));
+    // Transcription renders the self/peer transcript + translation history.
+    open_child(&mut rt, WindowKey::Transcription);
+    rt.with_window("transcription", |w| {
+        assert_accessible_window(w, WindowKey::Transcription);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        let clear = node_by_key(&all, "clear-transcripts");
+        assert_eq!(clear["role"].as_str(), Some("button"));
+        assert_eq!(clear["name"].as_str(), Some("Clear"));
+        assert!(w.find("transcript-0").is_some());
+        assert!(w.find("transcript-1").is_some());
+        assert!(w.find("empty").is_none());
+    })
+    .unwrap();
 
-    // The Model catalog names its tab, actions, and honest states.
-    let rt = runtime(scene("catalog"));
-    let tree = rt.accessibility_json();
-    let all = nodes(&tree);
-    let catalog_tab = node_by_key(&all, "tab-catalog");
-    assert!(has_state(catalog_tab, "selected"));
-    for key in ["whisper-large-v3-turbo-prepare", "silero-vad-v6.2-prepare"] {
-        let node = node_by_key(&all, key);
-        assert_eq!(node["role"].as_str(), Some("button"), "{key}");
-        assert_eq!(node["name"].as_str(), Some("Download and verify"), "{key}");
-    }
-    let whisper_state = node_by_key(&all, "whisper-large-v3-turbo-state");
-    assert_eq!(whisper_state["name"].as_str(), Some("State: Not installed"));
-    let silero_state = node_by_key(&all, "silero-vad-v6.2-state");
-    assert_eq!(silero_state["name"].as_str(), Some("State: Verified"));
+    // The Diagnostics child names its probe action and state.
+    open_child(&mut rt, WindowKey::Diagnostics);
+    rt.with_window("diagnostics", |w| {
+        assert_accessible_window(w, WindowKey::Diagnostics);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        let run_probe = node_by_key(&all, "run-probe");
+        assert_eq!(run_probe["role"].as_str(), Some("button"));
+        assert_eq!(run_probe["name"].as_str(), Some("Run probe"));
+        let probe_state = node_by_key(&all, "probe-state");
+        assert_eq!(probe_state["name"].as_str(), Some("Probe: Completed"));
+    })
+    .unwrap();
 
-    // The Settings view names its tab and every select.
-    let rt = runtime(scene("settings"));
-    let tree = rt.accessibility_json();
-    let all = nodes(&tree);
-    let settings_tab = node_by_key(&all, "tab-settings");
-    assert!(has_state(settings_tab, "selected"));
-    for (key, value) in [
-        ("self-model-trigger", "Default (Whisper large-v3-turbo)"),
-        ("peer-model-trigger", "Default (Whisper large-v3-turbo)"),
-        ("log-mode-trigger", "Normal"),
-        ("ui-language-trigger", "English"),
-    ] {
-        let node = node_by_key(&all, key);
-        assert_eq!(node["role"].as_str(), Some("combo-box"), "{key}");
-        assert!(
-            node["value"].as_str().unwrap_or("").contains(value),
-            "{key} shows {value}: {node}"
-        );
-    }
+    // The Model catalog child names its actions and honest states.
+    open_child(&mut rt, WindowKey::ModelCatalog);
+    rt.with_window("catalog", |w| {
+        assert_accessible_window(w, WindowKey::ModelCatalog);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        for key in ["whisper-large-v3-turbo-prepare", "silero-vad-v6.2-prepare"] {
+            let node = node_by_key(&all, key);
+            assert_eq!(node["role"].as_str(), Some("button"), "{key}");
+            assert_eq!(node["name"].as_str(), Some("Download and verify"), "{key}");
+        }
+        let whisper_state = node_by_key(&all, "whisper-large-v3-turbo-state");
+        assert_eq!(whisper_state["name"].as_str(), Some("State: Not installed"));
+        let silero_state = node_by_key(&all, "silero-vad-v6.2-state");
+        assert_eq!(silero_state["name"].as_str(), Some("State: Verified"));
+    })
+    .unwrap();
+
+    // The Settings child names every select.
+    open_child(&mut rt, WindowKey::Settings);
+    rt.with_window("settings", |w| {
+        assert_accessible_window(w, WindowKey::Settings);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        for (key, value) in [
+            ("self-model-trigger", "Default (Whisper large-v3-turbo)"),
+            ("peer-model-trigger", "Default (Whisper large-v3-turbo)"),
+            ("log-mode-trigger", "Normal"),
+            ("ui-language-trigger", "English"),
+        ] {
+            let node = node_by_key(&all, key);
+            assert_eq!(node["role"].as_str(), Some("combo-box"), "{key}");
+            assert!(
+                node["value"].as_str().unwrap_or("").contains(value),
+                "{key} shows {value}: {node}"
+            );
+        }
+    })
+    .unwrap();
 }
 
 #[test]
-fn the_window_speaks_all_five_gui_locales() {
-    for language in [
-        UiLanguage::English,
-        UiLanguage::Korean,
-        UiLanguage::Japanese,
-        UiLanguage::SimplifiedChinese,
-        UiLanguage::Russian,
-    ] {
+fn all_five_windows_speak_all_five_gui_locales() {
+    for language in ALL_LOCALES {
         let mut rt = runtime(GuiState::bare());
+        for window in WindowKey::CHILDREN {
+            open_child(&mut rt, window);
+        }
         rt.update(|state, _| state.emit(UiIntent::SetUiLanguage(language)));
         rt.frame(FRAME);
         let strings = i18n::strings(language);
         let tree = rt.accessibility_json();
         let all = nodes(&tree);
         assert_eq!(
-            node_by_key(&all, "tab-control")["name"].as_str(),
-            Some(strings.tab_control),
-            "{language:?} control tab"
+            node_by_key(&all, "title")["name"].as_str(),
+            Some(strings.window_control),
+            "{language:?} control title"
         );
-        assert_eq!(
-            node_by_key(&all, "tab-catalog")["name"].as_str(),
-            Some(strings.tab_catalog),
-            "{language:?} catalog tab"
-        );
-        assert_eq!(
-            node_by_key(&all, "tab-diagnostics")["name"].as_str(),
-            Some(strings.tab_diagnostics),
-            "{language:?} diagnostics tab"
-        );
-        assert_eq!(
-            node_by_key(&all, "tab-settings")["name"].as_str(),
-            Some(strings.tab_settings),
-            "{language:?} settings tab"
-        );
+        for window in WindowKey::CHILDREN {
+            assert_eq!(
+                node_by_key(&all, &format!("open-{}", window.key()))["name"].as_str(),
+                Some(strings.window(window)),
+                "{language:?} open {} button",
+                window.key()
+            );
+        }
         assert_eq!(
             node_by_key(&all, "start-stop")["name"].as_str(),
             Some(strings.start),
             "{language:?} start button"
         );
+
+        for window in WindowKey::CHILDREN {
+            rt.with_window(window.key(), |w| {
+                w.frame(FRAME);
+                assert_accessible_window(w, window);
+                let tree = w.accessibility_json();
+                let all = nodes(&tree);
+                assert_eq!(
+                    node_by_key(&all, "title")["name"].as_str(),
+                    Some(strings.window(window)),
+                    "{language:?} {} title",
+                    window.key()
+                );
+            })
+            .unwrap();
+        }
     }
+}
+
+// ---- Window lifecycle and per-window popup state --------------------------
+
+#[test]
+fn repeated_child_opens_focus_one_window_and_close_allows_clean_reopen() {
+    let mut rt = runtime(scene("control"));
+    assert!(rt.shared_window_keys().is_empty());
+
+    // Open Settings twice by button and once directly through the registry
+    // path: only one native shared window ever exists for the key.
+    open_child(&mut rt, WindowKey::Settings);
+    click(&mut rt, "open-settings");
+    rt.update(|state, tx| ui::open_or_focus(state, tx, WindowKey::Settings));
+    assert_eq!(rt.shared_window_keys(), ["settings"]);
+    assert_eq!(rt.state.open_children(), vec![WindowKey::Settings]);
+
+    // Opening a second child leaves Settings untouched; closing Settings
+    // drops only Settings and clears its registry entry.
+    open_child(&mut rt, WindowKey::ModelCatalog);
+    assert_eq!(rt.shared_window_keys(), ["settings", "catalog"]);
+    assert!(rt.request_close_window("settings"));
+    assert_eq!(rt.shared_window_keys(), ["catalog"]);
+    assert!(rt.with_window("settings", |_| ()).is_none());
+    assert!(rt.with_window("catalog", |_| ()).is_some());
+    assert_eq!(rt.state.open_children(), vec![WindowKey::ModelCatalog]);
+    assert!(!rt.request_close_window("settings"), "already closed");
+
+    // Reopening Settings creates a fresh child with the same key; closing the
+    // child does not end the primary window or pump state.
+    open_child(&mut rt, WindowKey::Settings);
+    assert_eq!(rt.shared_window_keys(), ["catalog", "settings"]);
+    assert_eq!(rt.state.snapshot().pipeline, PipelineState::Stopped);
+}
+
+#[test]
+fn popup_state_is_per_window_and_never_leaks_across_native_windows() {
+    let mut rt = runtime(scene("control"));
+    open_child(&mut rt, WindowKey::Settings);
+    rt.frame(FRAME);
+
+    // Open the ASR model select inside Settings.
+    rt.with_window("settings", |w| {
+        click(w, "self-model-trigger");
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        assert!(!option_nodes(&all).is_empty(), "Settings lists its options");
+    })
+    .unwrap();
+    assert_eq!(
+        rt.state.open_menu(WindowKey::Settings),
+        Some(ui::Menu::SelfModel)
+    );
+    assert_eq!(rt.state.open_menu(WindowKey::Control), None);
+
+    // Control's own accessibility tree has no leaked dropdown options, and
+    // opening a Control select leaves Settings' popup state independent.
+    rt.frame(FRAME);
+    let control_tree = rt.accessibility_json();
+    let control_options = option_nodes(&nodes(&control_tree));
+    assert!(control_options.is_empty());
+    click(&mut rt, "self-channel-source-language-trigger");
+    assert_eq!(
+        rt.state.open_menu(WindowKey::Control),
+        Some(ui::Menu::SelfSource)
+    );
+    assert_eq!(
+        rt.state.open_menu(WindowKey::Settings),
+        Some(ui::Menu::SelfModel),
+        "Control's select did not overwrite Settings' popup slot"
+    );
+    let settings_options = rt
+        .with_window("settings", |w| {
+            option_nodes(&nodes(&w.accessibility_json())).len()
+        })
+        .unwrap();
+    assert!(settings_options > 0);
+
+    // Choosing in Settings (whose listbox is already open) queues the intent;
+    // the primary pump applies it and closes only Settings' popup.
+    rt.with_window("settings", |w| {
+        click_option(w, "Whisper large-v3-turbo");
+    })
+    .unwrap();
+    assert_eq!(rt.state.open_menu(WindowKey::Settings), None);
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.snapshot().self_channel.model.as_deref(),
+        Some("whisper-large-v3-turbo")
+    );
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        assert!(option_nodes(&nodes(&w.accessibility_json())).is_empty());
+    })
+    .unwrap();
+}
+
+#[test]
+fn only_primary_poll_pumps_intents_emitted_from_a_child() {
+    let mut rt = runtime(scene("control"));
+    open_child(&mut rt, WindowKey::Transcription);
+    rt.with_window("transcription", |w| {
+        // No poll is wired on the child runtime; a press can only queue an
+        // intent into the shared GuiState outbox.
+        assert!(w.poll.is_none());
+        let (x, y) = w.find("clear-transcripts").unwrap();
+        w.pointer_down(x, y);
+        w.pointer_up(x, y);
+        w.frame(FRAME);
+        assert_eq!(w.state.pending_intents(), 1);
+        assert!(!w.state.snapshot().transcripts.is_empty());
+    })
+    .unwrap();
+
+    // The primary's poll drains the outbox once and publishes the cleared
+    // snapshot back to every window.
+    assert_eq!(rt.state.pending_intents(), 1);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.pending_intents(), 0);
+    assert!(rt.state.snapshot().transcripts.is_empty());
+    rt.with_window("transcription", |w| {
+        w.frame(FRAME);
+        assert!(w.find("empty").is_some());
+        assert!(w.find("transcript-0").is_none());
+    })
+    .unwrap();
 }
 
 // ---- Scripted intents ----------------------------------------------------
@@ -412,7 +649,8 @@ fn views_only_queue_intents_and_poll_applies_them() {
     let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
     let mut state = scene("control");
     state.set_capture_client(fake_client(vec![CaptureEvent::Started]));
-    let mut rt = Runtime::with_text(state, ui::view, SIZE, Env::new(true, 1.0), text);
+    let size = WindowKey::Control.size();
+    let mut rt = Runtime::with_text(state, ui::view, size, Env::new(true, 1.0), text);
     rt.settle_all();
     rt.frame(0.0);
     assert_eq!(rt.state.snapshot().pipeline, PipelineState::Stopped);
@@ -500,7 +738,7 @@ fn switches_and_selects_emit_typed_intents() {
         Some("ar")
     );
     assert_eq!(
-        rt.state.open_menu(),
+        rt.state.open_menu(WindowKey::Control),
         None,
         "the select closed after choosing"
     );
@@ -557,6 +795,25 @@ fn the_window_drives_the_capture_lifecycle_through_a_fake_helper() {
         Some("State: Running")
     );
 
+    // The new transcript renders in Transcription, never in Control.
+    open_child(&mut rt, WindowKey::Transcription);
+    rt.frame(FRAME);
+    rt.with_window("transcription", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let texts: Vec<&str> = nodes(&tree)
+            .iter()
+            .filter_map(|node| node["name"].as_str())
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("peer transcript from the fake helper"))
+        );
+    })
+    .unwrap();
+    assert!(rt.find("peer transcript from the fake helper").is_none());
+
     // Stop: the teardown outcome settles the window back to Stopped.
     click(&mut rt, "start-stop");
     rt.frame(FRAME);
@@ -600,6 +857,24 @@ fn a_capture_failure_is_shown_in_the_window() {
         node_by_key(&all, "start-stop")["name"].as_str(),
         Some("Start")
     );
+    assert!(rt.find("error-0").is_some());
+}
+
+#[test]
+fn transcription_clear_button_clears_history_through_the_boundary() {
+    let mut rt = runtime(scene("control"));
+    assert_eq!(rt.state.snapshot().transcripts.len(), 2);
+    open_child(&mut rt, WindowKey::Transcription);
+    rt.with_window("transcription", |w| click(w, "clear-transcripts"))
+        .unwrap();
+    rt.frame(FRAME);
+    assert!(rt.state.snapshot().transcripts.is_empty());
+    rt.with_window("transcription", |w| {
+        w.frame(FRAME);
+        assert!(w.find("empty").is_some());
+        assert!(w.find("transcript-0").is_none());
+    })
+    .unwrap();
 }
 
 #[test]
@@ -613,18 +888,18 @@ fn the_probe_runs_through_the_injected_executor() {
     let mut state = GuiState::bare().with_probe_executor(executor);
     state.set_waker(Arc::new(|| {}));
     let mut rt = runtime(state);
-    click(&mut rt, "tab-diagnostics");
-    click(&mut rt, "run-probe");
-    // The worker is a real thread; pump frames until its result lands.
-    let mut completed = false;
-    for _ in 0..120 {
-        rt.frame(FRAME);
-        if matches!(rt.state.snapshot().probe, ProbeState::Completed { .. }) {
-            completed = true;
-            break;
-        }
-    }
-    assert!(completed, "the probe completed through the executor");
+    open_child(&mut rt, WindowKey::Diagnostics);
+    rt.with_window("diagnostics", |w| click(w, "run-probe"))
+        .unwrap();
+    // The worker is a real thread; pump frames under a wall-clock deadline
+    // until its result lands in Diagnostics.
+    assert!(
+        pump_until(&mut rt, |state| matches!(
+            state.snapshot().probe,
+            ProbeState::Completed { .. }
+        )),
+        "the probe completed through the executor"
+    );
     let ProbeState::Completed {
         summary,
         report_path,
@@ -635,13 +910,16 @@ fn the_probe_runs_through_the_injected_executor() {
     };
     assert_eq!(summary, "System probe finished");
     assert_eq!(report_path.as_deref(), Some("logs/probe-report.json"));
-    // The result is on screen.
-    let tree = rt.accessibility_json();
-    let all = nodes(&tree);
-    assert_eq!(
-        node_by_key(&all, "probe-state")["name"].as_str(),
-        Some("Probe: Completed")
-    );
+    rt.with_window("diagnostics", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        assert_eq!(
+            node_by_key(&all, "probe-state")["name"].as_str(),
+            Some("Probe: Completed")
+        );
+    })
+    .unwrap();
 }
 
 // ---- Model catalog ---------------------------------------------------------
@@ -658,7 +936,7 @@ fn model_state(rt: &Runtime<GuiState>, id: &str) -> ModelState {
         .clone()
 }
 
-/// Pump frames until `condition` holds on the state; false once the
+/// Pump primary frames until `condition` holds on the state; false once the
 /// wall-clock deadline passes. The deadline is time-based, not frame-count
 /// based, so a slow worker thread cannot make the test flaky, and the short
 /// sleep between frames gives that worker room to make progress.
@@ -712,9 +990,10 @@ fn the_catalog_prepares_a_model_through_the_injected_executor() {
             Ok(())
         })
     };
-    let mut state = scene("catalog").with_prepare_executor(executor);
+    let mut state = scene("control").with_prepare_executor(executor);
     state.set_waker(Arc::new(|| {}));
     let mut rt = runtime(state);
+    open_child(&mut rt, WindowKey::ModelCatalog);
 
     // The fixture's honest starting states: absent and verified.
     assert_eq!(
@@ -723,7 +1002,8 @@ fn the_catalog_prepares_a_model_through_the_injected_executor() {
     );
     assert_eq!(model_state(&rt, "silero-vad-v6.2"), ModelState::Verified);
 
-    click(&mut rt, "whisper-large-v3-turbo-prepare");
+    rt.with_window("catalog", |w| click(w, "whisper-large-v3-turbo-prepare"))
+        .unwrap();
     assert!(
         pump_until(&mut rt, |state| {
             state.snapshot().models[0].state == ModelState::Verified
@@ -735,23 +1015,29 @@ fn the_catalog_prepares_a_model_through_the_injected_executor() {
         ["whisper-large-v3-turbo".to_owned()],
         "exactly one job ran, for the requested model"
     );
-    let tree = rt.accessibility_json();
-    let all = nodes(&tree);
-    assert_eq!(
-        node_by_key(&all, "whisper-large-v3-turbo-state")["name"].as_str(),
-        Some("State: Verified")
-    );
+    rt.with_window("catalog", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        assert_eq!(
+            node_by_key(&all, "whisper-large-v3-turbo-state")["name"].as_str(),
+            Some("State: Verified")
+        );
+    })
+    .unwrap();
 }
 
 #[test]
 fn a_failed_preparation_is_shown_in_the_catalog() {
     let executor: ui::PrepareExecutor =
         Arc::new(|_id, _cancelled| Err("model download failed with HTTP status 404".to_owned()));
-    let mut state = scene("catalog").with_prepare_executor(executor);
+    let mut state = scene("control").with_prepare_executor(executor);
     state.set_waker(Arc::new(|| {}));
     let mut rt = runtime(state);
+    open_child(&mut rt, WindowKey::ModelCatalog);
 
-    click(&mut rt, "whisper-large-v3-turbo-prepare");
+    rt.with_window("catalog", |w| click(w, "whisper-large-v3-turbo-prepare"))
+        .unwrap();
     assert!(
         pump_until(&mut rt, |state| matches!(
             state.snapshot().models[0].state,
@@ -765,13 +1051,17 @@ fn a_failed_preparation_is_shown_in_the_catalog() {
     };
     assert!(reason.contains("404"));
     // The failure is drawn: the badge tone and the sanitized reason.
-    let tree = rt.accessibility_json();
-    let all = nodes(&tree);
-    assert_eq!(
-        node_by_key(&all, "whisper-large-v3-turbo-state")["name"].as_str(),
-        Some("State: Failed")
-    );
-    assert!(rt.find("whisper-large-v3-turbo-failure").is_some());
+    rt.with_window("catalog", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        assert_eq!(
+            node_by_key(&all, "whisper-large-v3-turbo-state")["name"].as_str(),
+            Some("State: Failed")
+        );
+        assert!(w.find("whisper-large-v3-turbo-failure").is_some());
+    })
+    .unwrap();
 }
 
 #[test]
@@ -784,11 +1074,13 @@ fn overlapping_preparation_requests_are_rejected_by_the_boundary() {
             Ok(())
         })
     };
-    let mut state = scene("catalog").with_prepare_executor(executor);
+    let mut state = scene("control").with_prepare_executor(executor);
     state.set_waker(Arc::new(|| {}));
     let mut rt = runtime(state);
+    open_child(&mut rt, WindowKey::ModelCatalog);
 
-    click(&mut rt, "whisper-large-v3-turbo-prepare");
+    rt.with_window("catalog", |w| click(w, "whisper-large-v3-turbo-prepare"))
+        .unwrap();
     rt.frame(FRAME); // the boundary applies the intent and spawns the worker
     assert_eq!(
         model_state(&rt, "whisper-large-v3-turbo"),
@@ -797,7 +1089,8 @@ fn overlapping_preparation_requests_are_rejected_by_the_boundary() {
     );
 
     // A request for the other model while the one job runs is rejected.
-    click(&mut rt, "silero-vad-v6.2-prepare");
+    rt.with_window("catalog", |w| click(w, "silero-vad-v6.2-prepare"))
+        .unwrap();
     rt.frame(FRAME);
     let outcome = rt.state.snapshot().last_outcome.clone().unwrap();
     let IntentOutcome::Rejected { reason, .. } = &outcome else {
@@ -823,16 +1116,22 @@ fn overlapping_preparation_requests_are_rejected_by_the_boundary() {
 fn a_preparation_result_wakes_the_window() {
     let executor: ui::PrepareExecutor = Arc::new(|_id, _cancelled| Ok(()));
     let wakes = Arc::new(AtomicUsize::new(0));
-    let mut state = scene("catalog").with_prepare_executor(executor);
-    state.set_waker({
-        let wakes = Arc::clone(&wakes);
-        Arc::new(move || {
-            wakes.fetch_add(1, Ordering::SeqCst);
-        })
-    });
+    let state = scene("control").with_prepare_executor(executor);
     let mut rt = runtime(state);
+    // `AppSpec::setup` installs the headless waker; replace it with the spy
+    // as the composition root's post-init wiring would.
+    rt.update(|state, _| {
+        state.set_waker({
+            let wakes = Arc::clone(&wakes);
+            Arc::new(move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+    });
+    open_child(&mut rt, WindowKey::ModelCatalog);
 
-    click(&mut rt, "whisper-large-v3-turbo-prepare");
+    rt.with_window("catalog", |w| click(w, "whisper-large-v3-turbo-prepare"))
+        .unwrap();
     // The result becomes visible before the worker increments the wake
     // counter, so require both observations in the same eventual predicate,
     // bounded by a wall-clock deadline rather than a frame count.
@@ -871,11 +1170,13 @@ fn dropping_the_window_cancels_an_in_flight_preparation() {
         let _ = observed_tx.send(());
         Err("model download was cancelled".to_owned())
     });
-    let mut state = scene("catalog").with_prepare_executor(executor);
+    let mut state = scene("control").with_prepare_executor(executor);
     state.set_waker(Arc::new(|| {}));
     let mut rt = runtime(state);
+    open_child(&mut rt, WindowKey::ModelCatalog);
 
-    click(&mut rt, "whisper-large-v3-turbo-prepare");
+    rt.with_window("catalog", |w| click(w, "whisper-large-v3-turbo-prepare"))
+        .unwrap();
     rt.frame(FRAME); // the boundary applies the intent and spawns the worker
     assert_eq!(
         model_state(&rt, "whisper-large-v3-turbo"),
@@ -883,8 +1184,13 @@ fn dropping_the_window_cancels_an_in_flight_preparation() {
         "the job is in flight before the window goes away"
     );
 
-    // Dropping the window signals cancellation; the worker observes the flag
-    // and finishes within the bounded wait.
+    // Closing only the child does not drop the shared GuiState or cancel the
+    // job; dropping the primary GuiState signals cancellation.
+    assert!(rt.request_close_window("catalog"));
+    assert_eq!(
+        model_state(&rt, "whisper-large-v3-turbo"),
+        ModelState::Preparing
+    );
     drop(rt);
     assert!(
         observed_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
@@ -915,13 +1221,18 @@ fn a_preparation_without_an_executor_fails_cleanly() {
 
 #[test]
 fn the_settings_window_selects_asr_models_through_the_boundary() {
-    let mut rt = runtime(scene("settings"));
+    let mut rt = runtime(scene("control"));
+    open_child(&mut rt, WindowKey::Settings);
     // The fixture starts on the documented default: no explicit selection,
     // which the capture runtime resolves to the pinned Whisper.
     assert_eq!(rt.state.snapshot().self_channel.model, None);
     assert_eq!(rt.state.snapshot().peer_channel.model, None);
 
-    choose(&mut rt, "self-model-trigger", "Whisper large-v3-turbo");
+    rt.with_window("settings", |w| {
+        choose(w, "self-model-trigger", "Whisper large-v3-turbo");
+    })
+    .unwrap();
+    rt.frame(FRAME);
     assert_eq!(
         rt.state.snapshot().self_channel.model.as_deref(),
         Some("whisper-large-v3-turbo")
@@ -932,7 +1243,11 @@ fn the_settings_window_selects_asr_models_through_the_boundary() {
     ));
 
     // The channels are independent: the peer selection does not touch self.
-    choose(&mut rt, "peer-model-trigger", "Whisper large-v3-turbo");
+    rt.with_window("settings", |w| {
+        choose(w, "peer-model-trigger", "Whisper large-v3-turbo");
+    })
+    .unwrap();
+    rt.frame(FRAME);
     assert_eq!(
         rt.state.snapshot().peer_channel.model.as_deref(),
         Some("whisper-large-v3-turbo")
@@ -943,27 +1258,26 @@ fn the_settings_window_selects_asr_models_through_the_boundary() {
     );
 
     // The default option clears the selection back to the documented default.
-    choose(
-        &mut rt,
-        "peer-model-trigger",
-        "Default (Whisper large-v3-turbo)",
-    );
+    rt.with_window("settings", |w| {
+        choose(w, "peer-model-trigger", "Default (Whisper large-v3-turbo)");
+    })
+    .unwrap();
+    rt.frame(FRAME);
     assert_eq!(rt.state.snapshot().peer_channel.model, None);
-    assert_eq!(
-        rt.state.open_menu(),
-        None,
-        "the select closed after choosing"
-    );
+    assert_eq!(rt.state.open_menu(WindowKey::Settings), None);
 }
 
 #[test]
 fn asr_model_changes_are_rejected_while_the_pipeline_runs() {
     let mut rt = runtime(scene("running"));
     assert_eq!(rt.state.snapshot().pipeline, PipelineState::Running);
-    rt.update(|state, _| state.set_tab(ui::Tab::Settings));
-    rt.frame(FRAME);
+    open_child(&mut rt, WindowKey::Settings);
 
-    choose(&mut rt, "self-model-trigger", "Whisper large-v3-turbo");
+    rt.with_window("settings", |w| {
+        choose(w, "self-model-trigger", "Whisper large-v3-turbo");
+    })
+    .unwrap();
+    rt.frame(FRAME);
     let snapshot = rt.state.snapshot();
     let Some(outcome) = &snapshot.last_outcome else {
         panic!("the rejection was published");
@@ -986,25 +1300,32 @@ fn the_logging_mode_applies_through_the_injected_applier() {
             Ok(())
         })
     };
-    let mut state = scene("settings").with_log_mode_applier(applier);
+    let mut state = scene("control").with_log_mode_applier(applier);
     state.set_waker(Arc::new(|| {}));
     let mut rt = runtime(state);
+    open_child(&mut rt, WindowKey::Settings);
 
-    choose(&mut rt, "log-mode-trigger", "Debug");
+    rt.with_window("settings", |w| {
+        choose(w, "log-mode-trigger", "Debug");
+    })
+    .unwrap();
+    rt.frame(FRAME);
     assert_eq!(rt.state.snapshot().log_mode, LogMode::Debug);
-    assert_eq!(applied.lock().unwrap().as_slice(), &[LogMode::Debug]);
-    // The select shows the new mode.
-    let tree = rt.accessibility_json();
-    let all = nodes(&tree);
-    assert!(
-        node_by_key(&all, "log-mode-trigger")["value"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Debug")
-    );
-
-    // A second change applies in order.
-    choose(&mut rt, "log-mode-trigger", "Quiet");
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        assert!(
+            node_by_key(&all, "log-mode-trigger")["value"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Debug")
+        );
+        choose(w, "log-mode-trigger", "Quiet");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    assert_eq!(rt.state.snapshot().log_mode, LogMode::Quiet);
     assert_eq!(
         applied.lock().unwrap().as_slice(),
         &[LogMode::Debug, LogMode::Quiet]
@@ -1015,11 +1336,14 @@ fn the_logging_mode_applies_through_the_injected_applier() {
 fn a_logging_mode_application_failure_is_an_honest_error_without_rollback() {
     let applier: ui::LogModeApplier =
         Arc::new(|_mode| Err("the logger rejected the new mode".to_owned()));
-    let mut state = scene("settings").with_log_mode_applier(applier);
+    let mut state = scene("control").with_log_mode_applier(applier);
     state.set_waker(Arc::new(|| {}));
     let mut rt = runtime(state);
+    open_child(&mut rt, WindowKey::Settings);
 
-    choose(&mut rt, "log-mode-trigger", "Quiet");
+    rt.with_window("settings", |w| choose(w, "log-mode-trigger", "Quiet"))
+        .unwrap();
+    rt.frame(FRAME);
     let snapshot = rt.state.snapshot();
     // The settings transaction succeeded and stays; nothing claims a rollback.
     assert_eq!(snapshot.log_mode, LogMode::Quiet);
@@ -1027,7 +1351,8 @@ fn a_logging_mode_application_failure_is_an_honest_error_without_rollback() {
         snapshot.last_outcome,
         Some(IntentOutcome::Saved { .. })
     ));
-    // The runtime application failure is published as an honest error.
+    // The runtime application failure is published as an honest error and is
+    // visible in the primary Control window's error card.
     assert!(
         snapshot
             .errors
@@ -1036,37 +1361,54 @@ fn a_logging_mode_application_failure_is_an_honest_error_without_rollback() {
         "the application failure was published: {:?}",
         snapshot.errors
     );
+    assert!(rt.find("error-0").is_some());
 }
 
 #[test]
-fn choosing_a_locale_in_settings_localizes_the_window_immediately() {
-    let mut rt = runtime(scene("settings"));
-    choose(&mut rt, "ui-language-trigger", "한국어");
+fn choosing_a_locale_in_settings_localizes_all_open_windows_immediately() {
+    let mut rt = runtime(scene("control"));
+    open_child(&mut rt, WindowKey::Settings);
+    rt.with_window("settings", |w| {
+        choose(w, "ui-language-trigger", "한국어");
+    })
+    .unwrap();
+    rt.frame(FRAME);
     assert_eq!(rt.state.snapshot().ui_language, UiLanguage::Korean);
     // The locale choice persists through the boundary.
     assert!(matches!(
         rt.state.snapshot().last_outcome,
         Some(IntentOutcome::Saved { .. })
     ));
-    // The very next published frame renders in the new locale.
+    // The very next published frame renders every window in the new locale.
     let strings = i18n::strings(UiLanguage::Korean);
+    rt.frame(FRAME);
     let tree = rt.accessibility_json();
     let all = nodes(&tree);
     assert_eq!(
-        node_by_key(&all, "tab-settings")["name"].as_str(),
-        Some(strings.tab_settings)
+        node_by_key(&all, "open-settings")["name"].as_str(),
+        Some(strings.window_settings)
     );
-    assert_eq!(
-        node_by_key(&all, "ui-language-trigger")["name"].as_str(),
-        Some(strings.ui_language)
-    );
-    // The select shows the chosen endonym.
-    assert!(
-        node_by_key(&all, "ui-language-trigger")["value"]
-            .as_str()
-            .unwrap_or("")
-            .contains("한국어")
-    );
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        assert_eq!(
+            node_by_key(&all, "title")["name"].as_str(),
+            Some(strings.window_settings)
+        );
+        assert_eq!(
+            node_by_key(&all, "ui-language-trigger")["name"].as_str(),
+            Some(strings.ui_language)
+        );
+        // The select shows the chosen endonym.
+        assert!(
+            node_by_key(&all, "ui-language-trigger")["value"]
+                .as_str()
+                .unwrap_or("")
+                .contains("한국어")
+        );
+    })
+    .unwrap();
 }
 
 /// A quiet fake run for the wake regression: it publishes nothing on its
@@ -1113,30 +1455,34 @@ fn a_worker_event_wakes_the_window_through_the_forwarded_waker() {
     let factory: hex_vrc::capture_runtime::CaptureRunFactory =
         Box::new(|_config| Ok(Box::new(QuietRun)));
     let (capture, client) = hex_vrc::capture_runtime::CaptureRuntime::new(factory).unwrap();
-    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut state = scene("control");
-    state.set_waker({
-        let wakes = Arc::clone(&wakes);
-        Arc::new(move || {
-            wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        })
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let mut rt = runtime(scene("control"));
+    rt.update(|state, _| {
+        state.set_waker({
+            let wakes = Arc::clone(&wakes);
+            Arc::new(move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        // Attaching a client after setup must backfill the installed waker.
+        state.set_capture_client(client);
     });
-    // Attaching a client after setup must backfill the already-installed waker.
-    state.set_capture_client(client);
-    let mut rt = runtime(state);
 
     click(&mut rt, "start-stop");
     // The event becomes visible before the worker increments the wake counter,
-    // so require both observations in the same eventual predicate.
+    // so require both observations in the same eventual predicate, bounded by
+    // a wall-clock deadline.
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut running_and_awake = false;
-    for _ in 0..120 {
+    while Instant::now() < deadline {
         rt.frame(FRAME);
         if rt.state.snapshot().pipeline == PipelineState::Running
-            && wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1
+            && wakes.load(Ordering::SeqCst) >= 1
         {
             running_and_awake = true;
             break;
         }
+        std::thread::sleep(Duration::from_millis(2));
     }
     assert!(
         running_and_awake,
@@ -1171,4 +1517,118 @@ fn cli_commands_drive_the_same_boundary_as_the_window() {
     session.apply(UiIntent::SetUiLanguage(UiLanguage::English));
     session.apply(intent);
     assert_eq!(rt.state.snapshot(), &session.snapshot());
+}
+
+// ---- Real binary headless --window script ---------------------------------
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new(label: &str) -> Self {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "hex-vrc-gui-headless-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn hex_vrc_gui_binary_opens_and_clears_transcription_via_headless_window_script() {
+    if let Err(error) = rune::render::Gpu::try_new(rune::render::Gpu::instance(), None) {
+        eprintln!("no usable GPU adapter ({error}); skipping headless CLI window script");
+        return;
+    }
+    let root = TestRoot::new("transcription");
+    let script = root.path().join("script.json");
+    let snap = root.path().join("transcription.png");
+    let tree = root.path().join("transcription.json");
+    std::fs::write(
+        &script,
+        r#"[
+            { "t": 0.05, "window": "main", "type": "tap", "key": "open-transcription" },
+            { "t": 0.20, "window": "transcription", "type": "tap", "key": "clear-transcripts" }
+        ]"#,
+    )
+    .unwrap();
+
+    let output: Output = Command::new(env!("CARGO_BIN_EXE_hex-vrc-gui"))
+        .env("HEX_VRC_DATA_DIR", root.path().join("var"))
+        .args([
+            "--",
+            "--window",
+            "transcription",
+            "--script",
+            script.to_str().unwrap(),
+            "--at",
+            "0.35",
+            "--scale",
+            "1",
+            "--snap",
+            snap.to_str().unwrap(),
+            "--tree",
+            tree.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "hex-vrc-gui headless failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    assert_eq!(tree_json["title"], "Transcription");
+    let keys: Vec<&str> = tree_json["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["key"].as_str())
+        .collect();
+    assert!(keys.contains(&"clear-transcripts"), "tree keys: {keys:?}");
+    assert!(
+        keys.contains(&"empty"),
+        "Clear emptied the history: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"transcript-0"),
+        "no transcripts remain: {keys:?}"
+    );
+
+    let (width, height) = png_dimensions(&snap);
+    assert_eq!((width, height), (720, 520));
+    let bytes = std::fs::read(&snap).unwrap();
+    assert!(
+        bytes.len() > 4096 && bytes.windows(4).any(|w| w == b"IDAT"),
+        "the snapshot PNG carries a non-trivial image payload"
+    );
+}
+
+/// Read an 8-bit PNG's IHDR width/height after checking its signature.
+fn png_dimensions(path: &Path) -> (u32, u32) {
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(
+        &bytes[..8],
+        b"\x89PNG\r\n\x1a\n",
+        "the snapshot is a PNG file"
+    );
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    (width, height)
 }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use rune::Waker;
+use rune::{Waker, WindowHandle};
 
 use crate::application::{
     CaptureEvent, ModelState, ProbeKind, ProbeReport, ProbeState, UiIntent, UiSession, UiSnapshot,
@@ -39,15 +39,102 @@ pub type PrepareExecutor = Arc<dyn Fn(&str, &AtomicBool) -> Result<(), String> +
 /// back and nothing claims otherwise.
 pub type LogModeApplier = Arc<dyn Fn(LogMode) -> Result<(), String> + Send + Sync>;
 
-/// The Rune app's windows: the Control and Diagnostics verification views,
-/// the Model catalog, and Settings (`docs/gui.md`).
+/// The five native windows of the Rune app (`docs/gui.md`): the compact
+/// primary Control window and the four child windows opened from it.
+///
+/// The windows are independent in the window manager (no owner, transient,
+/// modal, or always-on-top coupling); they only share one [`GuiState`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Tab {
+pub enum WindowKey {
+    /// The primary window; closing it ends the application.
     #[default]
     Control,
+    Transcription,
+    Settings,
     ModelCatalog,
     Diagnostics,
-    Settings,
+}
+
+impl WindowKey {
+    /// Every window, primary first.
+    pub const ALL: [Self; 5] = [
+        Self::Control,
+        Self::Transcription,
+        Self::Settings,
+        Self::ModelCatalog,
+        Self::Diagnostics,
+    ];
+
+    /// The four child windows opened from Control.
+    pub const CHILDREN: [Self; 4] = [
+        Self::Transcription,
+        Self::Settings,
+        Self::ModelCatalog,
+        Self::Diagnostics,
+    ];
+
+    /// Rune's window key: `"main"` for the primary window, a stable technical
+    /// key for each child (also selectable with headless `--window KEY`).
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Control => "main",
+            Self::Transcription => "transcription",
+            Self::Settings => "settings",
+            Self::ModelCatalog => "catalog",
+            Self::Diagnostics => "diagnostics",
+        }
+    }
+
+    /// Resolve a Rune window key back to its window identity.
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|window| window.key() == key)
+    }
+
+    /// Stable technical native title; dynamic title localization is not
+    /// applied so an already-open native window never relabels unexpectedly.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Control => "Hex VRC",
+            Self::Transcription => "Transcription",
+            Self::Settings => "Settings",
+            Self::ModelCatalog => "Model catalog",
+            Self::Diagnostics => "Diagnostics",
+        }
+    }
+
+    /// Initial logical content size: compact Control, larger Transcription
+    /// and Model catalog, medium Settings and Diagnostics.
+    pub const fn size(self) -> (f32, f32) {
+        match self {
+            Self::Control => (480.0, 780.0),
+            Self::Transcription => (720.0, 520.0),
+            Self::Settings => (640.0, 520.0),
+            Self::ModelCatalog => (760.0, 600.0),
+            Self::Diagnostics => (680.0, 520.0),
+        }
+    }
+
+    /// Logical minimum content size.
+    pub const fn min_size(self) -> (f32, f32) {
+        match self {
+            Self::Control => (420.0, 520.0),
+            Self::Transcription => (480.0, 320.0),
+            Self::Settings => (480.0, 400.0),
+            Self::ModelCatalog => (560.0, 400.0),
+            Self::Diagnostics => (480.0, 360.0),
+        }
+    }
+
+    /// Dense index for GUI-local per-window arrays.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Control => 0,
+            Self::Transcription => 1,
+            Self::Settings => 2,
+            Self::ModelCatalog => 3,
+            Self::Diagnostics => 4,
+        }
+    }
 }
 
 /// Which menu is open, if any. Purely visual state.
@@ -69,8 +156,14 @@ pub struct GuiState {
     session: UiSession,
     snapshot: UiSnapshot,
     outbox: Vec<UiIntent>,
-    tab: Tab,
-    open_menu: Option<Menu>,
+    /// Open popup per native window, so a select in one window never leaks
+    /// its dropdown into another window's layer.
+    open_menus: [Option<Menu>; 5],
+    /// GUI-local visual registry of open child native windows. Only used to
+    /// focus/reuse an already-open child instead of queuing a duplicate key;
+    /// cleared by the child's `on_close` so closing drops the child and
+    /// allows a clean reopen.
+    child_handles: [Option<WindowHandle>; 4],
     probe_executor: Option<ProbeExecutor>,
     probe_rx: Option<Receiver<Result<ProbeReport, String>>>,
     prepare_executor: Option<PrepareExecutor>,
@@ -95,8 +188,8 @@ impl GuiState {
             session,
             snapshot,
             outbox: Vec::new(),
-            tab: Tab::Control,
-            open_menu: None,
+            open_menus: [None; 5],
+            child_handles: std::array::from_fn(|_| None),
             probe_executor: None,
             probe_rx: None,
             prepare_executor: None,
@@ -259,29 +352,53 @@ impl GuiState {
         &self.snapshot
     }
 
-    pub fn tab(&self) -> Tab {
-        self.tab
+    pub fn open_menu(&self, window: WindowKey) -> Option<Menu> {
+        self.open_menus[window.index()]
     }
 
-    pub fn set_tab(&mut self, tab: Tab) {
-        self.tab = tab;
-    }
-
-    pub fn open_menu(&self) -> Option<Menu> {
-        self.open_menu
-    }
-
-    /// Open `menu`, or close it when it is already open (a Select's toggle).
-    pub fn toggle_menu(&mut self, menu: Menu) {
-        self.open_menu = if self.open_menu == Some(menu) {
+    /// Open `menu` in `window`, or close it when it is already open (a
+    /// Select's toggle). Other windows' popups are untouched.
+    pub fn toggle_menu(&mut self, window: WindowKey, menu: Menu) {
+        let slot = &mut self.open_menus[window.index()];
+        *slot = if *slot == Some(menu) {
             None
         } else {
             Some(menu)
         };
     }
 
-    pub fn close_menu(&mut self) {
-        self.open_menu = None;
+    pub fn close_menu(&mut self, window: WindowKey) {
+        self.open_menus[window.index()] = None;
+    }
+
+    /// The tracked handle of an open child window, if one is open.
+    pub(crate) fn child_handle(&self, window: WindowKey) -> Option<WindowHandle> {
+        let index = child_index(window)?;
+        self.child_handles[index].clone()
+    }
+
+    /// Record a newly opened child window so repeated open requests focus it.
+    pub(crate) fn register_child(&mut self, window: WindowKey, handle: WindowHandle) {
+        if let Some(index) = child_index(window) {
+            self.child_handles[index] = Some(handle);
+        }
+    }
+
+    /// Drop the registry entry when a child closes so the same key can open
+    /// again cleanly later.
+    pub(crate) fn forget_child(&mut self, window: WindowKey) {
+        if let Some(index) = child_index(window) {
+            self.child_handles[index] = None;
+            self.close_menu(window);
+        }
+    }
+
+    /// Which child windows currently have an open native window.
+    pub fn open_children(&self) -> Vec<WindowKey> {
+        WindowKey::CHILDREN
+            .into_iter()
+            .filter(|window| self.child_handle(*window).is_some())
+            .collect()
     }
 
     /// Queue one intent for the application boundary. This is the only
@@ -296,9 +413,10 @@ impl GuiState {
         self.outbox.len()
     }
 
-    /// Store the app waker so background workers can wake a resting window:
-    /// the probe worker uses it directly, and the capture client forwards it
-    /// to the capture worker's publish path.
+    /// Store the primary app waker so background workers can wake a resting
+    /// window: the probe worker uses it directly, and the capture client
+    /// forwards it to the capture worker's publish path. Only the primary
+    /// `AppSpec::setup` installs this; shared child specs have no setup hook.
     pub fn set_waker(&mut self, waker: Waker) {
         if let Some(client) = &self.capture {
             client.set_waker(waker.clone());
@@ -467,6 +585,17 @@ impl GuiState {
             self.snapshot = self.session.snapshot();
         }
         changed
+    }
+}
+
+/// Index of a child window in `child_handles`, or `None` for Control.
+fn child_index(window: WindowKey) -> Option<usize> {
+    match window {
+        WindowKey::Control => None,
+        WindowKey::Transcription => Some(0),
+        WindowKey::Settings => Some(1),
+        WindowKey::ModelCatalog => Some(2),
+        WindowKey::Diagnostics => Some(3),
     }
 }
 

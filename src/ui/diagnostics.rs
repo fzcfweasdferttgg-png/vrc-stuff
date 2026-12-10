@@ -15,7 +15,7 @@ use super::state::GuiState;
 use crate::application::{LogLevel, ProbeState, UiIntent, UiSnapshot};
 
 /// Build the Diagnostics view.
-pub fn view(snapshot: &UiSnapshot, strings: &Strings, kit: &Kit, _layer: &mut Vec<El>) -> El {
+pub fn view(snapshot: &UiSnapshot, strings: &Strings, kit: &Kit) -> El {
     col()
         .key("diagnostics")
         .gap(space::S3)

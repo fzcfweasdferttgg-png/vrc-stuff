@@ -7,11 +7,11 @@
 //! (language selects) come from `rune-kit` directly.
 
 use rune::tok::{motion, space};
-use rune::{El, col, el, row, text};
+use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Kit, Select};
 
 use super::i18n::Strings;
-use super::state::{GuiState, Menu};
+use super::state::{GuiState, Menu, WindowKey};
 use crate::application::{SUPPORTED_LANGUAGES, UiIntent, UiSnapshot};
 use crate::domain::AudioSource;
 
@@ -137,6 +137,23 @@ pub fn button(
     primary: bool,
     on_press: impl Fn(&mut GuiState) + 'static,
 ) -> El {
+    button_el(kit, key, label, primary).on_press(on_press)
+}
+
+/// The same keyed button whose handler also receives Rune's [`Tx`], for
+/// window-management actions such as opening or focusing a shared child
+/// window. Still only emits intents or manages GUI-local window handles.
+pub fn button_tx(
+    kit: &Kit,
+    key: &str,
+    label: &str,
+    primary: bool,
+    on_press: impl Fn(&mut GuiState, &mut Tx) + 'static,
+) -> El {
+    button_el(kit, key, label, primary).on_press_tx(on_press)
+}
+
+fn button_el(kit: &Kit, key: &str, label: &str, primary: bool) -> El {
     let (fill, ink) = if primary {
         (kit.c.bg_accent, kit.c.text_inverse)
     } else {
@@ -161,7 +178,6 @@ pub fn button(
         )
         .hover(kit.c.hover)
         .press(kit.c.pressed)
-        .on_press(on_press)
         .child(
             text(label)
                 .key("label")
@@ -216,6 +232,7 @@ pub fn language_label(strings: &Strings, code: Option<&str>) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn language_select(
     kit: &Kit,
+    window: WindowKey,
     key: &str,
     label: &str,
     menu: Menu,
@@ -236,15 +253,21 @@ pub fn language_select(
         .current(Some(&current_label))
         .open(open)
         .step_closed(true)
-        .on_toggle(move |state: &mut GuiState| state.toggle_menu(menu))
-        .on_close(|state: &mut GuiState| state.close_menu())
+        .on_toggle_tx(move |state: &mut GuiState, tx: &mut Tx| {
+            state.toggle_menu(window, menu);
+            tx.local_only();
+        })
+        .on_close_tx(move |state: &mut GuiState, tx: &mut Tx| {
+            state.close_menu(window);
+            tx.local_only();
+        })
         .on_choose(move |state: &mut GuiState, value: &str, _tx| {
             let code = chooser
                 .iter()
                 .find(|option| option.label == value)
                 .and_then(|option| option.code.clone());
+            state.close_menu(window);
             on_choose(state, code);
-            state.close_menu();
         })
         .build(kit, layer)
 }
@@ -272,6 +295,7 @@ pub struct Choice<T> {
 #[allow(clippy::too_many_arguments)]
 pub fn choice_select<T: Clone + 'static>(
     kit: &Kit,
+    window: WindowKey,
     key: &str,
     label: &str,
     menu: Menu,
@@ -298,13 +322,19 @@ pub fn choice_select<T: Clone + 'static>(
         .current(current)
         .open(open)
         .step_closed(true)
-        .on_toggle(move |state: &mut GuiState| state.toggle_menu(menu))
-        .on_close(|state: &mut GuiState| state.close_menu())
+        .on_toggle_tx(move |state: &mut GuiState, tx: &mut Tx| {
+            state.toggle_menu(window, menu);
+            tx.local_only();
+        })
+        .on_close_tx(move |state: &mut GuiState, tx: &mut Tx| {
+            state.close_menu(window);
+            tx.local_only();
+        })
         .on_choose(move |state: &mut GuiState, value: &str, _tx| {
+            state.close_menu(window);
             if let Some(choice) = chooser.iter().find(|choice| choice.label == value) {
                 on_choose(state, choice.value.clone());
             }
-            state.close_menu();
         })
         .build(kit, layer)
 }

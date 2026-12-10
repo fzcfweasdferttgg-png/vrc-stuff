@@ -16,7 +16,7 @@ use super::controls::{
     Choice, choice_select, model_display_name, note, outcome_line, section, setting_row,
 };
 use super::i18n::Strings;
-use super::state::{GuiState, Menu};
+use super::state::{GuiState, Menu, WindowKey};
 use crate::application::{ModelRole, UiIntent, UiSnapshot};
 use crate::domain::AudioSource;
 use crate::locale::UiLanguage;
@@ -33,13 +33,9 @@ const UI_LANGUAGES: [UiLanguage; 5] = [
 ];
 
 /// Build the Settings view.
-pub fn view(
-    snapshot: &UiSnapshot,
-    strings: &Strings,
-    kit: &Kit,
-    layer: &mut Vec<El>,
-    open_menu: Option<Menu>,
-) -> El {
+pub fn view(state: &GuiState, strings: &Strings, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let snapshot = state.snapshot();
+    let open_menu = state.open_menu(WindowKey::Settings);
     col()
         .key("settings")
         .gap(space::S3)
@@ -144,6 +140,7 @@ fn model_select(
 ) -> El {
     choice_select(
         kit,
+        WindowKey::Settings,
         key,
         label,
         menu,
@@ -185,6 +182,7 @@ fn logging_card(
             strings.log_mode,
             choice_select(
                 kit,
+                WindowKey::Settings,
                 "log-mode",
                 strings.log_mode,
                 Menu::LogMode,
@@ -239,6 +237,7 @@ fn language_card(
             strings.ui_language,
             choice_select(
                 kit,
+                WindowKey::Settings,
                 "ui-language",
                 strings.ui_language,
                 Menu::UiLocale,

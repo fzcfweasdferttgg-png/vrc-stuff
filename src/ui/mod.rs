@@ -1,12 +1,14 @@
-//! The Rune GUI shell for Hex VRC: the Control and Diagnostics verification
-//! windows, the Model catalog, and the first Settings window (`docs/gui.md`).
+//! The Rune GUI shell for Hex VRC: five independent native windows sharing
+//! one application session — the compact primary Control window, plus the
+//! Transcription, Settings, Model catalog, and Diagnostics child windows
+//! (`docs/gui.md`).
 //!
 //! The boundary is structural: view modules render an immutable
 //! [`UiSnapshot`](crate::application::UiSnapshot) and emit typed
 //! [`UiIntent`](crate::application::UiIntent) values through
-//! [`GuiState::emit`]; only the app `poll` pumps them into the application
-//! session. The GUI owns no capture, model, provider, settings persistence,
-//! logging, or overlay lifecycle.
+//! [`GuiState::emit`]; only the primary app's `poll` pumps them into the
+//! application session. The GUI owns no capture, model, provider, settings
+//! persistence, logging, or overlay lifecycle.
 
 mod catalog;
 mod control;
@@ -15,23 +17,31 @@ mod diagnostics;
 pub mod i18n;
 mod settings;
 mod state;
+mod transcription;
 mod views;
+mod windows;
 
 use rune::{AppSpec, Tx, Waker};
 
 use crate::application::UiIntent;
 use crate::locale::UiLanguage;
 
-pub use state::{GuiState, LogModeApplier, Menu, PrepareExecutor, ProbeExecutor, Tab};
-pub use views::view;
+pub use state::{GuiState, LogModeApplier, Menu, PrepareExecutor, ProbeExecutor, WindowKey};
+pub use views::{
+    catalog_view, control_view, diagnostics_view, settings_view, transcription_view, view,
+};
+pub use windows::{child_spec, open_or_focus};
 
-/// App `poll`: pump queued intents through the application boundary and
-/// republish the snapshot when anything changed.
+/// Primary app `poll`: pump queued intents through the application boundary
+/// and republish the snapshot when anything changed. Child windows have no
+/// poll and redraw only through Rune's shared-state invalidation.
 pub fn poll(state: &mut GuiState, _clock: f64, _tx: &mut Tx) -> bool {
     state.pump()
 }
 
-/// App `setup`: keep the waker so the probe worker can wake a resting window.
+/// Primary app `setup`: keep the waker so the probe and capture workers can
+/// wake a resting window. Shared child specs have no setup hook and never
+/// replace this waker.
 pub fn setup(state: &mut GuiState, waker: Waker) {
     state.set_waker(waker);
 }
@@ -40,14 +50,11 @@ pub fn setup(state: &mut GuiState, waker: Waker) {
 pub type Scene = (&'static str, fn(&mut GuiState));
 
 /// Named starting states for headless snapshots and scripts (`--scene`).
-/// Each builds on the deterministic [`GuiState::fixture`]. The `running`
-/// scene wires the synchronous fake capture client, so Start reaches
-/// `Running` without a worker, model, or VRChat.
+/// Each builds on the deterministic [`GuiState::fixture`] as a data preset;
+/// child windows are opened from Control (by clicking `open-<window>` or via
+/// a headless script) so the real shared-window path is always exercised.
 pub const SCENES: &[Scene] = &[
     ("control", |_| {}),
-    ("catalog", |state| state.set_tab(Tab::ModelCatalog)),
-    ("diagnostics", |state| state.set_tab(Tab::Diagnostics)),
-    ("settings", |state| state.set_tab(Tab::Settings)),
     ("empty", |state| *state = GuiState::bare()),
     ("running", |state| {
         state.set_capture_client(crate::capture_runtime::fake_client(vec![
@@ -65,18 +72,25 @@ pub const SCENES: &[Scene] = &[
     }),
 ];
 
-/// The window as a Rune app spec. The composition root overrides `init` with
-/// the real session (`App::init`); the fixture default keeps headless runs
-/// and tests deterministic.
+/// The primary window as a Rune app spec. The composition root overrides
+/// `init` with the real session (`App::init`); the fixture default keeps
+/// headless runs and tests deterministic. Child windows open on demand via
+/// `Tx::open_shared_window` (`child_spec`).
 pub fn app_spec() -> AppSpec<GuiState> {
+    let control = WindowKey::Control;
     AppSpec::<GuiState> {
-        min_size: Some((640.0, 480.0)),
+        min_size: Some(control.min_size()),
         scenes: SCENES,
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("Hex VRC", (760.0, 600.0), GuiState::fixture, view)
+        ..AppSpec::new(
+            control.title(),
+            control.size(),
+            GuiState::fixture,
+            control_view,
+        )
     }
 }
 
