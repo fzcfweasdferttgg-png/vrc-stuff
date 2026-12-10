@@ -12,7 +12,7 @@
 
 use crate::domain::AudioChunk;
 use crate::resample::StreamingResampler;
-use crate::utterance::UtteranceAssembler;
+use crate::utterance::{UtteranceAssembler, finish_batch_failures, record_batch_failure};
 use crate::vad_runtime::{FrameEngine, SpeechEndReason, VadEvent, VadGating};
 
 pub(crate) struct ChunkStream<E: FrameEngine> {
@@ -54,8 +54,8 @@ impl<E: FrameEngine> ChunkStream<E> {
         &mut self.gating
     }
 
-    pub fn parts(&mut self) -> (&mut VadGating<E>, &mut UtteranceAssembler) {
-        (&mut self.gating, &mut self.assembler)
+    pub fn assembler_mut(&mut self) -> &mut UtteranceAssembler {
+        &mut self.assembler
     }
 
     /// If `chunk` starts a new epoch, carries a discontinuity flag, or
@@ -106,16 +106,62 @@ impl<E: FrameEngine> ChunkStream<E> {
             .map_err(|error| format!("{} audio resampling failed: {error}", self.label))
     }
 
-    /// Seal and return the open utterance when it reaches the sample cap.
-    /// `seal_active_continuing` preserves the unscored partial-frame carry so
-    /// audio already pushed but not yet scored lands in the next utterance.
-    pub fn rollover(&mut self) -> Option<(u64, VadEvent)> {
-        if self.assembler.buffered_samples() < self.max_utterance_samples {
-            return None;
+    /// Feed already-normalized 16 kHz mono audio in bounded pieces of the
+    /// engine's actual `frame_samples`, checking utterance rollover after
+    /// every piece. Non-finite input is rejected up front so no piece of a
+    /// rejected buffer is admitted. The rollover threshold is
+    /// `max_utterance_samples.saturating_sub(frame_samples)`, so once the
+    /// synthetic cap is at least the pre-roll plus start-commit frames, no
+    /// emitted utterance (including a final zero-padded EOF frame) exceeds
+    /// `max_utterance_samples`.
+    ///
+    /// ASR/translation errors inside `consume` are aggregated in stable order
+    /// and feeding continues; a VAD failure salvages the failed batch's
+    /// events and stops feeding further pieces. Continuing rollover seals
+    /// preserve the VAD's unscored partial-frame carry.
+    pub fn push_pieces(
+        &mut self,
+        normalized: &[f32],
+        mut consume: impl FnMut(&mut UtteranceAssembler, Vec<VadEvent>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if normalized.iter().any(|sample| !sample.is_finite()) {
+            return Err(format!("{} audio contains a non-finite sample", self.label));
         }
-        self.gating
-            .seal_active_continuing()
-            .map(|event| (self.epoch.unwrap_or_default(), event))
+        let frame_samples = self.gating.engine().frame_samples().max(1);
+        let rollover_threshold = self.max_utterance_samples.saturating_sub(frame_samples);
+        let mut failures: Vec<String> = Vec::new();
+        let mut suppressed = 0_usize;
+        for piece in normalized.chunks(frame_samples) {
+            match self.gating.push_samples(piece) {
+                Ok(events) => {
+                    if let Err(error) = consume(&mut self.assembler, events) {
+                        record_batch_failure(&mut failures, &mut suppressed, error);
+                    }
+                }
+                Err(failure) => {
+                    let vad_error = failure.error.to_string();
+                    let combined = match consume(&mut self.assembler, failure.events) {
+                        Ok(()) => format!("VAD failed: {vad_error}"),
+                        Err(error) => format!("VAD failed: {vad_error}; {error}"),
+                    };
+                    record_batch_failure(&mut failures, &mut suppressed, combined);
+                    finish_batch_failures(&mut failures, suppressed);
+                    return Err(failures.join("; "));
+                }
+            }
+            if self.assembler.buffered_samples() >= rollover_threshold
+                && let Some(event) = self.gating.seal_active_continuing()
+                && let Err(error) = consume(&mut self.assembler, vec![event])
+            {
+                record_batch_failure(&mut failures, &mut suppressed, error);
+            }
+        }
+        finish_batch_failures(&mut failures, suppressed);
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        }
     }
 
     /// Drain the resampler's tail at end of stream. The resampler is dropped

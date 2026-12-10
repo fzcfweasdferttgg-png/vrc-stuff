@@ -16,7 +16,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -171,14 +171,103 @@ fn is_sample_loss(kind: cpal::ErrorKind) -> bool {
     kind != cpal::ErrorKind::RealtimeDenied
 }
 
+/// Only transient scheduling/reroute notifications are nonfatal. On WASAPI a
+/// default-device replacement or disconnect invalidates the stream
+/// (`StreamInvalidated` / `DeviceNotAvailable`), so those are fatal; unknown
+/// future variants fail closed as fatal.
+pub fn is_fatal_error(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::DeviceBusy
+            | cpal::ErrorKind::DeviceChanged
+            | cpal::ErrorKind::RealtimeDenied
+            | cpal::ErrorKind::Xrun
+    )
+}
+
+/// The first fatal stream error kind recorded by the real-time callback.
+/// Stored lock-free as an `AtomicU8` code; messages are static sanitized
+/// strings with no device names, paths, or host payloads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum MicFatalKind {
+    DeviceNotAvailable = 1,
+    StreamInvalidated = 2,
+    PermissionDenied = 3,
+    HostUnavailable = 4,
+    ResourceExhausted = 5,
+    InvalidInput = 6,
+    UnsupportedConfig = 7,
+    UnsupportedOperation = 8,
+    BackendError = 9,
+    Other = 10,
+}
+
+impl MicFatalKind {
+    fn from_kind(kind: cpal::ErrorKind) -> Self {
+        match kind {
+            cpal::ErrorKind::DeviceNotAvailable => Self::DeviceNotAvailable,
+            cpal::ErrorKind::StreamInvalidated => Self::StreamInvalidated,
+            cpal::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            cpal::ErrorKind::HostUnavailable => Self::HostUnavailable,
+            cpal::ErrorKind::ResourceExhausted => Self::ResourceExhausted,
+            cpal::ErrorKind::InvalidInput => Self::InvalidInput,
+            cpal::ErrorKind::UnsupportedConfig => Self::UnsupportedConfig,
+            cpal::ErrorKind::UnsupportedOperation => Self::UnsupportedOperation,
+            cpal::ErrorKind::BackendError => Self::BackendError,
+            // Includes nonfatal kinds (never recorded as fatal) and any
+            // future unclassified variant.
+            _ => Self::Other,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => None,
+            1 => Some(Self::DeviceNotAvailable),
+            2 => Some(Self::StreamInvalidated),
+            3 => Some(Self::PermissionDenied),
+            4 => Some(Self::HostUnavailable),
+            5 => Some(Self::ResourceExhausted),
+            6 => Some(Self::InvalidInput),
+            7 => Some(Self::UnsupportedConfig),
+            8 => Some(Self::UnsupportedOperation),
+            9 => Some(Self::BackendError),
+            _ => Some(Self::Other),
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::DeviceNotAvailable => "the default microphone is no longer available",
+            Self::StreamInvalidated => {
+                "the microphone stream configuration changed and capture cannot continue"
+            }
+            Self::PermissionDenied => "microphone access was denied by the system",
+            Self::HostUnavailable => "the system audio host is unavailable",
+            Self::ResourceExhausted => "the system ran out of audio resources",
+            Self::InvalidInput
+            | Self::UnsupportedConfig
+            | Self::UnsupportedOperation
+            | Self::BackendError
+            | Self::Other => "microphone capture failed",
+        }
+    }
+}
+
+fn load_fatal(code: &AtomicU8) -> Option<MicFatalKind> {
+    MicFatalKind::from_code(code.load(Ordering::Relaxed))
+}
+
 /// A running default-microphone capture. Dropping it stops the stream.
 pub struct MicCapture {
-    _stream: Stream,
+    stream: Option<Stream>,
     receiver: Receiver<AudioChunk>,
     sample_rate: u32,
     device_name: String,
     dropped_chunks: Arc<AtomicU64>,
     stream_errors: Arc<AtomicU64>,
+    fatal: Arc<AtomicU8>,
 }
 
 impl MicCapture {
@@ -202,7 +291,12 @@ impl MicCapture {
         let (sender, receiver) = std::sync::mpsc::sync_channel(queue_chunks.max(1));
         let dropped_chunks = Arc::new(AtomicU64::new(0));
         let stream_errors = Arc::new(AtomicU64::new(0));
-        let glitched = Arc::new(AtomicBool::new(false));
+        let fatal = Arc::new(AtomicU8::new(0));
+        let telemetry = StreamTelemetry {
+            glitched: Arc::new(AtomicBool::new(false)),
+            errors: Arc::clone(&stream_errors),
+            fatal: Arc::clone(&fatal),
+        };
         let chunk_sender = ChunkSender {
             sender,
             dropped: Arc::clone(&dropped_chunks),
@@ -214,8 +308,7 @@ impl MicCapture {
                 config,
                 make_state(),
                 chunk_sender,
-                &glitched,
-                &stream_errors,
+                &telemetry,
                 |sample: f32| sample,
             ),
             SampleFormat::I16 => build_stream(
@@ -223,8 +316,7 @@ impl MicCapture {
                 config,
                 make_state(),
                 chunk_sender,
-                &glitched,
-                &stream_errors,
+                &telemetry,
                 i16_to_f32,
             ),
             SampleFormat::U16 => build_stream(
@@ -232,8 +324,7 @@ impl MicCapture {
                 config,
                 make_state(),
                 chunk_sender,
-                &glitched,
-                &stream_errors,
+                &telemetry,
                 u16_to_f32,
             ),
             SampleFormat::I32 => build_stream(
@@ -241,8 +332,7 @@ impl MicCapture {
                 config,
                 make_state(),
                 chunk_sender,
-                &glitched,
-                &stream_errors,
+                &telemetry,
                 i32_to_f32,
             ),
             format => return Err(MicError::UnsupportedSampleFormat(format)),
@@ -251,12 +341,13 @@ impl MicCapture {
             .play()
             .map_err(|error| MicError::Start(error.to_string()))?;
         Ok(Self {
-            _stream: stream,
+            stream: Some(stream),
             receiver,
             sample_rate,
             device_name,
             dropped_chunks,
             stream_errors,
+            fatal,
         })
     }
 
@@ -287,54 +378,100 @@ impl MicCapture {
         self.stream_errors.load(Ordering::Relaxed)
     }
 
+    /// The first fatal stream error reported by the host, if any.
+    pub fn fatal_error(&self) -> Option<MicFatalKind> {
+        load_fatal(&self.fatal)
+    }
+
     /// Nonblocking drain of every chunk currently queued by the audio
     /// callback, up to the bounded queue capacity.
     pub fn drain(&self) -> Vec<AudioChunk> {
-        let mut chunks = Vec::new();
-        while let Ok(chunk) = self.receiver.try_recv() {
-            chunks.push(chunk);
-        }
-        chunks
+        drain_receiver(&self.receiver)
     }
 
-    /// Stop microphone capture losslessly: pause the stream first so the
-    /// real-time callback stops offering chunks, then drain everything that
-    /// was queued (including the stop-time tail), and finally release the
-    /// stream when `self` drops. A pause error (for example a device already
-    /// disconnected by the host) is reported beside the drained chunks rather
-    /// than discarding them.
-    pub fn stop(self) -> MicStopOutcome {
-        let pause_error = pause_then(|| self._stream.pause(), || self.drain());
+    /// Stop microphone capture losslessly. `Stream::pause` is asynchronous
+    /// on WASAPI, so it is only submitted as a best-effort immediate
+    /// diagnostic (skipped when a fatal stream error already killed the
+    /// worker). The synchronous stop is dropping the `Stream`, which
+    /// terminates and joins cpal's worker BEFORE the receiver is drained, so
+    /// no callback can push after the stop-time tail was read.
+    pub fn stop(mut self) -> MicStopOutcome {
+        let initial_fatal = self.fatal_error();
+        let pause_result = if initial_fatal.is_some() {
+            None
+        } else {
+            Some(
+                self.stream
+                    .as_ref()
+                    .map_or(Ok(()), cpal::traits::StreamTrait::pause),
+            )
+        };
+        let pause_warning = pause_diagnostic(initial_fatal, pause_result);
+        // Terminate and join cpal's worker BEFORE the final drain.
+        let chunks = terminate_then_drain(
+            || drop(self.stream.take()),
+            || drain_receiver(&self.receiver),
+        );
         MicStopOutcome {
-            chunks: pause_error.1,
+            chunks,
             dropped_chunks: self.dropped_chunks(),
             stream_errors: self.stream_errors(),
-            pause_error: pause_error.0,
+            // The error callback may have fired during pause/termination;
+            // preserve that post-join signal as well as the initial state.
+            fatal_error: self.fatal_error().or(initial_fatal),
+            pause_warning,
         }
     }
 }
 
 /// Outcome of [`MicCapture::stop`]: the stop-time tail plus the run's final
-/// loss counters and any sanitized pause failure.
+/// loss counters, any first fatal stream error, and any immediate pause
+/// diagnostic (never an asynchronous `IAudioClient::Stop` result).
 #[derive(Debug)]
 pub struct MicStopOutcome {
     pub chunks: Vec<AudioChunk>,
     pub dropped_chunks: u64,
     pub stream_errors: u64,
-    pub pause_error: Option<String>,
+    pub fatal_error: Option<MicFatalKind>,
+    pub pause_warning: Option<String>,
 }
 
-/// Pause callbacks before draining so the producer cannot push after the
-/// tail was read. A pause failure never discards the queued tail, and the
-/// reported reason carries only cpal's error category, never device strings.
-fn pause_then(
-    pause: impl FnOnce() -> Result<(), cpal::Error>,
-    drain: impl FnOnce() -> Vec<AudioChunk>,
-) -> (Option<String>, Vec<AudioChunk>) {
-    let pause_error = pause()
+fn drain_receiver(receiver: &Receiver<AudioChunk>) -> Vec<AudioChunk> {
+    let mut chunks = Vec::new();
+    while let Ok(chunk) = receiver.try_recv() {
+        chunks.push(chunk);
+    }
+    chunks
+}
+
+fn pause_diagnostic(
+    fatal: Option<MicFatalKind>,
+    pause_result: Option<Result<(), cpal::Error>>,
+) -> Option<String> {
+    if fatal.is_some() {
+        return None;
+    }
+    pause_result?
         .err()
-        .map(|error| format!("could not stop microphone capture: {}", error.kind()));
-    (pause_error, drain())
+        .map(|error| format!("could not pause microphone capture: {}", error.kind()))
+}
+
+/// Terminate and join the stream worker before draining the receiver, so no
+/// callback can push after the stop-time tail was read. Shared with tests so
+/// the ordering is hardware-free.
+fn terminate_then_drain(
+    terminate: impl FnOnce(),
+    drain: impl FnOnce() -> Vec<AudioChunk>,
+) -> Vec<AudioChunk> {
+    terminate();
+    drain()
+}
+
+#[derive(Clone)]
+struct StreamTelemetry {
+    glitched: Arc<AtomicBool>,
+    errors: Arc<AtomicU64>,
+    fatal: Arc<AtomicU8>,
 }
 
 fn build_stream<T: SizedSample>(
@@ -342,14 +479,14 @@ fn build_stream<T: SizedSample>(
     config: StreamConfig,
     mut state: CaptureState,
     mut sender: ChunkSender,
-    glitched: &Arc<AtomicBool>,
-    errors: &Arc<AtomicU64>,
+    telemetry: &StreamTelemetry,
     convert: impl Fn(T) -> f32 + Send + 'static,
 ) -> Result<Stream, MicError> {
     let channels = usize::from(config.channels);
-    let data_glitched = Arc::clone(glitched);
-    let error_glitched = Arc::clone(glitched);
-    let error_count = Arc::clone(errors);
+    let data_glitched = Arc::clone(&telemetry.glitched);
+    let error_glitched = Arc::clone(&telemetry.glitched);
+    let error_count = Arc::clone(&telemetry.errors);
+    let fatal_code = Arc::clone(&telemetry.fatal);
     device
         .build_input_stream(
             config,
@@ -361,11 +498,20 @@ fn build_stream<T: SizedSample>(
                 sender.offer(&mut state, mono);
             },
             move |error| {
-                // Runs on the audio thread: count and flag only, never log or
-                // lock. The consumer reads the counters from `MicCapture`.
+                // Runs on the audio thread: count and flag only, never log,
+                // allocate, or lock. First fatal kind wins via CAS.
                 error_count.fetch_add(1, Ordering::Relaxed);
-                if is_sample_loss(error.kind()) {
+                let kind = error.kind();
+                if is_sample_loss(kind) {
                     error_glitched.store(true, Ordering::Release);
+                }
+                if is_fatal_error(kind) {
+                    let _ = fatal_code.compare_exchange(
+                        0,
+                        MicFatalKind::from_kind(kind) as u8,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
                 }
             },
             None,
@@ -507,6 +653,35 @@ mod tests {
     }
 
     #[test]
+    fn stop_outcome_reloads_a_fatal_error_recorded_during_termination() {
+        let fatal = AtomicU8::new(0);
+        let initial_fatal = load_fatal(&fatal);
+        assert_eq!(initial_fatal, None);
+        // No fatal error before termination: the immediate pause diagnostic
+        // is computed from the initial state.
+        let pause_warning = pause_diagnostic(
+            initial_fatal,
+            Some(Err(cpal::Error::new(cpal::ErrorKind::DeviceBusy))),
+        );
+        assert!(pause_warning.is_some());
+        // The error callback fires while the stream worker is terminating.
+        let chunks = terminate_then_drain(
+            || {
+                let _ = fatal.compare_exchange(
+                    0,
+                    MicFatalKind::DeviceNotAvailable as u8,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            },
+            Vec::new,
+        );
+        let final_fatal = load_fatal(&fatal).or(initial_fatal);
+        assert_eq!(final_fatal, Some(MicFatalKind::DeviceNotAvailable));
+        assert!(chunks.is_empty());
+    }
+
+    #[test]
     fn only_sample_loss_errors_raise_a_discontinuity() {
         assert!(!is_sample_loss(cpal::ErrorKind::RealtimeDenied));
         for kind in [
@@ -536,37 +711,80 @@ mod tests {
     }
 
     #[test]
-    fn stop_pauses_callbacks_before_draining_the_tail_even_on_pause_error() {
+    fn stop_terminates_and_joins_the_stream_before_the_final_drain() {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<AudioChunk>(4);
         let mut state = CaptureState::new(AudioSource::SelfSource, 0, 48_000);
-        let paused = std::cell::Cell::new(false);
-        let drain = || {
-            assert!(
-                paused.get(),
-                "callbacks must be paused before the tail is drained"
-            );
-            let mut chunks = Vec::new();
-            while let Ok(chunk) = receiver.try_recv() {
-                chunks.push(chunk);
-            }
-            chunks
-        };
+        let terminated = std::cell::Cell::new(false);
         sender.send(state.assemble(vec![0.5; 480])).unwrap();
-        let (pause_error, chunks) = pause_then(
+        let chunks = terminate_then_drain(
+            || terminated.set(true),
             || {
-                paused.set(true);
-                Err(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable))
+                assert!(
+                    terminated.get(),
+                    "the stream worker must be terminated and joined before draining"
+                );
+                drain_receiver(&receiver)
             },
-            drain,
         );
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].samples, vec![0.5; 480]);
-        let Some(reason) = pause_error else {
-            panic!("pause error is reported");
+        let warning = pause_diagnostic(
+            None,
+            Some(Err(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable))),
+        )
+        .unwrap();
+        assert!(warning.starts_with("could not pause microphone capture: "));
+        assert!(!warning.contains("microphone name"));
+    }
+
+    #[test]
+    fn a_recorded_fatal_error_skips_the_spurious_pause_warning() {
+        let warning = pause_diagnostic(
+            Some(MicFatalKind::StreamInvalidated),
+            Some(Err(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable))),
+        );
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn only_transient_error_kinds_are_nonfatal_and_first_fatal_wins() {
+        for kind in [
+            cpal::ErrorKind::DeviceBusy,
+            cpal::ErrorKind::DeviceChanged,
+            cpal::ErrorKind::RealtimeDenied,
+            cpal::ErrorKind::Xrun,
+        ] {
+            assert!(!is_fatal_error(kind), "{kind:?} must be nonfatal");
+        }
+        for kind in [
+            cpal::ErrorKind::StreamInvalidated,
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::PermissionDenied,
+            cpal::ErrorKind::HostUnavailable,
+            cpal::ErrorKind::BackendError,
+            cpal::ErrorKind::Other,
+        ] {
+            assert!(is_fatal_error(kind), "{kind:?} must be fatal");
+        }
+        let fatal = AtomicU8::new(0);
+        let record = |kind: cpal::ErrorKind| {
+            if is_fatal_error(kind) {
+                let _ = fatal.compare_exchange(
+                    0,
+                    MicFatalKind::from_kind(kind) as u8,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
         };
-        assert!(reason.starts_with("could not stop microphone capture: "));
-        assert!(reason.len() > "could not stop microphone capture: ".len());
-        assert!(!reason.contains("microphone name"));
+        record(cpal::ErrorKind::RealtimeDenied);
+        assert_eq!(load_fatal(&fatal), None);
+        record(cpal::ErrorKind::DeviceChanged);
+        assert_eq!(load_fatal(&fatal), None);
+        record(cpal::ErrorKind::StreamInvalidated);
+        record(cpal::ErrorKind::DeviceNotAvailable);
+        assert_eq!(load_fatal(&fatal), Some(MicFatalKind::StreamInvalidated));
+        assert!(load_fatal(&fatal).unwrap().message().contains("microphone"));
     }
 
     #[test]

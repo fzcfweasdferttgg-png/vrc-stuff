@@ -27,13 +27,14 @@ use crate::translation_history::TranslationHistory;
 use crate::utterance::{Assembled, finish_batch_failures, record_batch_failure};
 use crate::vad::installed_puripuly_path;
 use crate::vad_runtime::{
-    FrameEngine, VadEvent, VadFailure, VadGating, VadGatingConfig, VadModel, VadSessionEngine,
+    FrameEngine, VadEvent, VadGating, VadGatingConfig, VadModel, VadSessionEngine,
 };
 use std::path::Path;
 use std::sync::Arc;
 
 /// Default cap on one self utterance's audio: 30 s at 16 kHz, the ASR decode
-/// window. Checked between chunks, like the peer pipeline's rollover cap.
+/// window. Checked after every engine-sized frame piece, like the peer
+/// pipeline's rollover cap.
 pub const MAX_SELF_UTTERANCE_SAMPLES: usize = 30 * TARGET_SAMPLE_RATE as usize;
 
 pub trait SpeechTranscriber {
@@ -297,14 +298,13 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
         &mut self,
         samples: &[f32],
     ) -> Result<Vec<UtteranceTranscript>, PipelineError> {
-        match self.stream.gating_mut().push_samples(samples) {
-            Ok(events) => self.consume(events),
-            Err(failure) => Err(self.salvage(failure)),
-        }
+        let mut completed = Vec::new();
+        let result = self.push_pieces(samples, &mut completed);
+        finish_result(result, completed)
     }
 
-    /// Resample one self microphone chunk to 16 kHz mono, score it through
-    /// the self VAD session, and transcribe every utterance the events seal.
+    /// Resample one self microphone chunk once to 16 kHz mono, then feed it
+    /// in bounded frame-sized pieces with rollover checked after each piece.
     /// A discontinuity seal that fails does not drop the triggering chunk:
     /// the chunk is still processed, and failures are aggregated in a stable
     /// order (the seal failure first, then the new chunk's).
@@ -342,36 +342,8 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
                 });
             }
         };
-        match self.stream.gating_mut().push_samples(&resampled) {
-            Ok(events) => match self.consume(events) {
-                Ok(mut utterances) => completed.append(&mut utterances),
-                Err(error) => {
-                    completed.extend(error.completed);
-                    failures.push(error.error);
-                    return Err(PipelineError {
-                        error: failures.join("; "),
-                        completed,
-                    });
-                }
-            },
-            Err(failure) => {
-                let salvaged = self.salvage(failure);
-                completed.extend(salvaged.completed);
-                failures.push(salvaged.error);
-                return Err(PipelineError {
-                    error: failures.join("; "),
-                    completed,
-                });
-            }
-        }
-        if let Some((_epoch, event)) = self.stream.rollover() {
-            match self.consume(vec![event]) {
-                Ok(mut utterances) => completed.append(&mut utterances),
-                Err(error) => {
-                    completed.extend(error.completed);
-                    failures.push(error.error);
-                }
-            }
+        if let Err(error) = self.push_pieces(&resampled, &mut completed) {
+            failures.push(error);
         }
         if failures.is_empty() {
             Ok(completed)
@@ -383,36 +355,18 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
         }
     }
 
-    /// End of stream: drain any live resampler tail into the VAD, then score
-    /// the zero-padded final frame and seal any active utterance as
-    /// [`SpeechEndReason::SourceEof`]. When only [`Self::push_samples`] was
-    /// used there is no resampler, so this behaves exactly as before.
+    /// End of stream: drain any live resampler tail through the same bounded
+    /// piecewise rollover path, then score the zero-padded final frame and
+    /// seal any active utterance as `SourceEof`.
     pub fn flush(&mut self) -> Result<Vec<UtteranceTranscript>, PipelineError> {
         let mut completed = Vec::new();
         let mut failures: Vec<String> = Vec::new();
         match self.stream.finish_resampler() {
-            Ok(Some(tail)) => match self.stream.gating_mut().push_samples(&tail) {
-                Ok(events) => match self.consume(events) {
-                    Ok(mut utterances) => completed.append(&mut utterances),
-                    Err(error) => {
-                        completed.extend(error.completed);
-                        failures.push(error.error);
-                        return Err(PipelineError {
-                            error: failures.join("; "),
-                            completed,
-                        });
-                    }
-                },
-                Err(failure) => {
-                    let salvaged = self.salvage(failure);
-                    completed.extend(salvaged.completed);
-                    failures.push(salvaged.error);
-                    return Err(PipelineError {
-                        error: failures.join("; "),
-                        completed,
-                    });
+            Ok(Some(tail)) => {
+                if let Err(error) = self.push_pieces(&tail, &mut completed) {
+                    failures.push(error);
                 }
-            },
+            }
             Ok(None) => {}
             Err(error) => {
                 failures.push(error);
@@ -422,19 +376,42 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
                 });
             }
         }
-        match self.stream.gating_mut().flush() {
-            Ok(events) => match self.consume(events) {
-                Ok(mut utterances) => completed.append(&mut utterances),
-                Err(error) => {
-                    completed.extend(error.completed);
-                    failures.push(error.error);
+        let flushed = {
+            let Self {
+                stream,
+                transcriber,
+                language,
+                translation,
+            } = self;
+            let flushed_events = stream.gating_mut().flush();
+            let assembler = stream.assembler_mut();
+            match flushed_events {
+                Ok(events) => consume_events(
+                    assembler,
+                    transcriber,
+                    language,
+                    translation.as_ref(),
+                    events,
+                    &mut completed,
+                ),
+                Err(failure) => {
+                    let vad_error = failure.error.to_string();
+                    match consume_events(
+                        assembler,
+                        transcriber,
+                        language,
+                        translation.as_ref(),
+                        failure.events,
+                        &mut completed,
+                    ) {
+                        Ok(()) => Err(format!("VAD failed: {vad_error}")),
+                        Err(error) => Err(format!("VAD failed: {vad_error}; {error}")),
+                    }
                 }
-            },
-            Err(failure) => {
-                let salvaged = self.salvage(failure);
-                completed.extend(salvaged.completed);
-                failures.push(salvaged.error);
             }
+        };
+        if let Err(error) = flushed {
+            failures.push(error);
         }
         if failures.is_empty() {
             Ok(completed)
@@ -446,22 +423,27 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
         }
     }
 
-    /// Consume whatever the failed VAD batch emitted before the failure (the
-    /// gating seals any active utterance into `VadFailure::events`), then
-    /// surface the VAD error with those completions attached instead of
-    /// dropping them.
-    fn salvage(&mut self, failure: VadFailure) -> PipelineError {
-        let vad_error = failure.error.to_string();
-        match self.consume(failure.events) {
-            Ok(completed) => PipelineError {
-                error: format!("VAD failed: {vad_error}"),
+    fn push_pieces(
+        &mut self,
+        normalized: &[f32],
+        completed: &mut Vec<UtteranceTranscript>,
+    ) -> Result<(), String> {
+        let Self {
+            stream,
+            transcriber,
+            language,
+            translation,
+        } = self;
+        stream.push_pieces(normalized, |assembler, events| {
+            consume_events(
+                assembler,
+                transcriber,
+                language,
+                translation.as_ref(),
+                events,
                 completed,
-            },
-            Err(mut error) => {
-                error.error = format!("VAD failed: {vad_error}; {}", error.error);
-                error
-            }
-        }
+            )
+        })
     }
 
     pub fn reset(&mut self) {
@@ -476,74 +458,99 @@ impl<E: FrameEngine, T: SpeechTranscriber> SelfPipeline<E, T> {
         self.stream.gating_mut()
     }
 
-    /// Assemble and transcribe every utterance in `events`. Failures (ASR
-    /// errors, VAD desync) are aggregated instead of aborting the batch, so
-    /// later utterances are never dropped and the assembler never desyncs;
-    /// they are reported in [`PipelineError`] together with every utterance
-    /// that did complete.
     fn consume(
         &mut self,
         events: Vec<VadEvent>,
     ) -> Result<Vec<UtteranceTranscript>, PipelineError> {
         let mut completed = Vec::new();
-        let mut failures: Vec<String> = Vec::new();
-        let mut suppressed_failures = 0;
-        let (_, assembler) = self.stream.parts();
-        for event in events {
-            match assembler.push(event) {
-                Assembled::Pending => {}
-                Assembled::Desync(message) => {
-                    record_batch_failure(&mut failures, &mut suppressed_failures, message);
-                }
-                Assembled::Completed(utterance) => {
-                    match self.transcriber.transcribe(
-                        &utterance.samples,
-                        &self.language,
-                        &CancelToken::new(),
-                    ) {
-                        Ok(report) => {
-                            let translation = if report.text.trim().is_empty() {
-                                // Blank ASR output is never sent to a
-                                // translation provider (it could fabricate an
-                                // answer) and never becomes Chatbox-eligible.
-                                None
-                            } else {
-                                self.translation
-                                    .as_ref()
-                                    .map(|stage| stage.translate(&report.text))
-                            };
-                            completed.push(UtteranceTranscript {
-                                utterance_id: utterance.utterance_id,
-                                report,
-                                translation,
-                            });
-                        }
-                        Err(error) => {
-                            // Keep processing the batch: later utterances are
-                            // still assembled and transcribed. The assembler
-                            // was already cleared by the seal.
-                            record_batch_failure(
-                                &mut failures,
-                                &mut suppressed_failures,
-                                format!(
-                                    "ASR failed for utterance {}: {error}",
-                                    utterance.utterance_id
-                                ),
-                            );
-                        }
+        let result = {
+            let Self {
+                stream,
+                transcriber,
+                language,
+                translation,
+            } = self;
+            consume_events(
+                stream.assembler_mut(),
+                transcriber,
+                language,
+                translation.as_ref(),
+                events,
+                &mut completed,
+            )
+        };
+        finish_result(result, completed)
+    }
+}
+
+fn finish_result(
+    result: Result<(), String>,
+    completed: Vec<UtteranceTranscript>,
+) -> Result<Vec<UtteranceTranscript>, PipelineError> {
+    match result {
+        Ok(()) => Ok(completed),
+        Err(error) => Err(PipelineError { error, completed }),
+    }
+}
+
+/// Assemble and transcribe every utterance in `events`, appending completed
+/// utterances to `completed`. ASR/translation failures and VAD desyncs are
+/// aggregated in a stable bounded order instead of aborting the batch.
+pub(crate) fn consume_events<T: SpeechTranscriber>(
+    assembler: &mut crate::utterance::UtteranceAssembler,
+    transcriber: &mut T,
+    language: &str,
+    translation: Option<&TranslationStage>,
+    events: Vec<VadEvent>,
+    completed: &mut Vec<UtteranceTranscript>,
+) -> Result<(), String> {
+    let mut failures: Vec<String> = Vec::new();
+    let mut suppressed_failures = 0;
+    for event in events {
+        match assembler.push(event) {
+            Assembled::Pending => {}
+            Assembled::Desync(message) => {
+                record_batch_failure(&mut failures, &mut suppressed_failures, message);
+            }
+            Assembled::Completed(utterance) => {
+                match transcriber.transcribe(&utterance.samples, language, &CancelToken::new()) {
+                    Ok(report) => {
+                        let translation = if report.text.trim().is_empty() {
+                            // Blank ASR output is never sent to a translation
+                            // provider (it could fabricate an answer) and
+                            // never becomes Chatbox-eligible.
+                            None
+                        } else {
+                            translation.map(|stage| stage.translate(&report.text))
+                        };
+                        completed.push(UtteranceTranscript {
+                            utterance_id: utterance.utterance_id,
+                            report,
+                            translation,
+                        });
+                    }
+                    Err(error) => {
+                        // Keep processing the batch: later utterances are
+                        // still assembled and transcribed. The assembler was
+                        // already cleared by the seal.
+                        record_batch_failure(
+                            &mut failures,
+                            &mut suppressed_failures,
+                            format!(
+                                "ASR failed for utterance {}: {error}",
+                                utterance.utterance_id
+                            ),
+                        );
                     }
                 }
             }
         }
-        finish_batch_failures(&mut failures, suppressed_failures);
-        if failures.is_empty() {
-            Ok(completed)
-        } else {
-            Err(PipelineError {
-                error: failures.join("; "),
-                completed,
-            })
-        }
+    }
+    finish_batch_failures(&mut failures, suppressed_failures);
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
     }
 }
 
@@ -1168,7 +1175,8 @@ mod tests {
 
     #[test]
     fn rollover_seals_at_the_cap_and_preserves_unscored_carry() {
-        let mut pipeline = chunk_pipeline(&[0.99; 8]).with_max_utterance_samples(2048);
+        // Cap 2560 has threshold 2048: four frames seal at 2048 (<= cap).
+        let mut pipeline = chunk_pipeline(&[0.99; 8]).with_max_utterance_samples(2560);
         let mut first = vec![0.5; 4 * 512];
         first.extend([0.7; 200]);
         let sealed = pipeline
@@ -1192,6 +1200,41 @@ mod tests {
         assert_eq!(flushed.len(), 1);
         assert_eq!(flushed[0].utterance_id, 2);
         assert_eq!(flushed[0].report.text, "en:1536");
+    }
+
+    #[test]
+    fn push_samples_and_eof_tails_enforce_the_rollover_cap() {
+        let cap = 10_000;
+        let mut pipeline = chunk_pipeline(&[0.99; 400]).with_max_utterance_samples(cap);
+        // 16 silence frames fill the 500 ms pre-roll ring.
+        pipeline.push_samples(&[0.0; 16 * 512]).unwrap();
+        // One six-second offline slice (96,000 samples) rolls over in pieces.
+        let mut completed = pipeline.push_samples(&[0.5; 6 * 16_000]).unwrap();
+        // 18 frames (9216) plus a partial 48 kHz resampler tail at EOF.
+        pipeline
+            .push_chunk(self_chunk(1, 0, TARGET_SAMPLE_RATE, vec![0.5; 18 * 512]))
+            .unwrap();
+        pipeline
+            .push_chunk(self_chunk(1, 0, 48_000, vec![0.5; 512]))
+            .unwrap();
+        completed.extend(pipeline.flush().unwrap());
+        assert!(completed.len() > 6);
+        for item in &completed {
+            let samples: usize = item
+                .report
+                .text
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                samples <= cap,
+                "utterance {} exceeded the cap: {}",
+                item.utterance_id,
+                item.report.text
+            );
+        }
     }
 
     #[test]

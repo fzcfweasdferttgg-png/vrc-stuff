@@ -30,11 +30,12 @@
 //!   Every successfully published event wakes the UI through the installed
 //!   [`WakeFn`] so a resting window pumps immediately; backpressure retries
 //!   never wake.
-//! - Teardown is bounded and lossless: microphone callbacks are paused FIRST,
-//!   then both the microphone queue and the peer helper's stop-time tail are
-//!   drained into their pipelines, resamplers/VAD/ASR are flushed, completed
-//!   transcripts are published, and the single VRChat scene tailer (if any)
-//!   is shut down before `Stopped` is published.
+//! - Teardown is bounded and lossless: the microphone stream worker is
+//!   terminated and joined FIRST, then both the microphone queue and the
+//!   peer helper's stop-time tail are drained into their pipelines,
+//!   resamplers/VAD/ASR are flushed, completed transcripts are published,
+//!   and the single VRChat scene tailer (if any) is shut down before
+//!   `Stopped` is published.
 //!
 //! Translation follows the existing policy: disabled means no stage, no
 //! provider, no network, and no VRChat log is ever read. Enabled builds only
@@ -52,7 +53,7 @@ use std::time::Duration;
 
 use crate::application::{CaptureEvent, LogLevel, PipelineState, TranscriptEntry, UiSnapshot};
 use crate::asr_runtime::{AsrHandle, AsrRuntimes, model_key};
-use crate::cpal_input::{DEFAULT_QUEUE_CHUNKS as MIC_QUEUE_CHUNKS, MicCapture};
+use crate::cpal_input::{DEFAULT_QUEUE_CHUNKS as MIC_QUEUE_CHUNKS, MicCapture, MicFatalKind};
 use crate::domain::{AudioChunk, AudioSource, ModelKey};
 use crate::paths::AppPaths;
 use crate::peer_capture::{
@@ -165,6 +166,9 @@ pub struct RunPipelineError {
 pub struct CapturePoll {
     pub chunks: Vec<AudioChunk>,
     pub peer_end: Option<PeerRunEnd>,
+    /// Sanitized, deduplicated fatal microphone failure (for example device
+    /// loss or stream invalidation). Ends the run unless Stop was requested.
+    pub self_failure: Option<String>,
     /// Sanitized non-fatal diagnostics (for example microphone queue loss).
     pub warnings: Vec<String>,
 }
@@ -173,6 +177,7 @@ pub struct CapturePoll {
 #[derive(Debug, Default)]
 pub struct CaptureStop {
     pub peer_end: Option<PeerRunEnd>,
+    pub self_failure: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -516,6 +521,7 @@ fn run_capture(
 ) -> bool {
     let mut stop_requested = false;
     let mut run_end = None;
+    let mut self_failure = None;
     while !stop_requested && !sink.shutdown.load(Ordering::SeqCst) {
         while let Ok(command) = commands.try_recv() {
             match command {
@@ -537,16 +543,16 @@ fn run_capture(
                 return false;
             }
         }
-        if poll.peer_end.is_some() {
+        if poll.self_failure.is_some() || poll.peer_end.is_some() {
+            self_failure = poll.self_failure;
             run_end = poll.peer_end;
             break;
         }
         thread::sleep(RUN_POLL);
     }
     // Teardown is lossless: drain what arrived between the last poll and the
-    // stop, stop both sources (pausing microphone callbacks first so their
-    // stop-time tails land in the queues), drain those tails, then flush the
-    // pipelines. Captured audio is never discarded silently.
+    // stop, terminate both sources (joining the microphone worker before its
+    // final drain), drain the stop-time tails, then flush the pipelines.
     let poll = run.poll();
     if !publish_warnings(&poll.warnings, sink) {
         return false;
@@ -556,12 +562,18 @@ fn run_capture(
             return false;
         }
     }
+    if self_failure.is_none() {
+        self_failure = poll.self_failure;
+    }
     if run_end.is_none() {
         run_end = poll.peer_end;
     }
     let stop = run.stop();
     if !publish_warnings(&stop.warnings, sink) {
         return false;
+    }
+    if self_failure.is_none() {
+        self_failure = stop.self_failure;
     }
     for chunk in run.take() {
         if !push_chunk(run, chunk, sink) {
@@ -574,14 +586,21 @@ fn run_capture(
     publish_pipeline_result(run.flush(), sink);
     run.shutdown();
     if stop_requested || sink.shutdown.load(Ordering::SeqCst) {
-        // A requested stop is a clean end even when the drained tail carried
-        // a run end; the tail is noted, not reported as a failure.
+        // A requested stop is a clean end even when a source failed at the
+        // same time; the failure is reported beside the clean Stopped state.
+        if let Some(reason) = self_failure
+            && !sink.publish(CaptureEvent::Error(reason))
+        {
+            return false;
+        }
         if let Some(end) = run_end
             && !sink.publish(CaptureEvent::Log(LogLevel::Info, run_end_message(&end)))
         {
             return false;
         }
         sink.publish(CaptureEvent::Stopped)
+    } else if let Some(reason) = self_failure {
+        sink.publish(CaptureEvent::Failed(reason))
     } else {
         match run_end {
             Some(end) => sink.publish(CaptureEvent::Failed(run_end_message(&end))),
@@ -683,22 +702,26 @@ pub struct MicPoll {
     pub chunks: Vec<AudioChunk>,
     pub dropped_chunks: u64,
     pub stream_errors: u64,
+    /// Sanitized fatal microphone failure, reported at most once per run.
+    pub self_failure: Option<String>,
 }
 
-/// Microphone stop result: the stop-time tail plus any remaining loss and
-/// sanitized pause error.
+/// Microphone stop result: the stop-time tail plus any remaining loss, any
+/// fatal failure not already reported, and any immediate pause diagnostic.
 #[derive(Debug, Default)]
 pub struct MicStop {
     pub chunks: Vec<AudioChunk>,
     pub dropped_chunks: u64,
     pub stream_errors: u64,
-    pub pause_error: Option<String>,
+    pub self_failure: Option<String>,
+    pub pause_warning: Option<String>,
 }
 
 /// The narrow microphone port owned by the combined native run.
 pub trait MicrophonePort: Send {
     fn poll(&mut self) -> MicPoll;
-    /// Pause callbacks first, then drain buffered chunks including the tail.
+    /// Terminate/join callbacks first, then drain buffered chunks including
+    /// the tail.
     fn stop(&mut self) -> MicStop;
 }
 
@@ -707,6 +730,7 @@ pub struct CpalMicrophone {
     capture: Option<MicCapture>,
     reported_dropped: u64,
     reported_errors: u64,
+    reported_fatal: bool,
 }
 
 impl CpalMicrophone {
@@ -717,7 +741,17 @@ impl CpalMicrophone {
             capture: Some(capture),
             reported_dropped: 0,
             reported_errors: 0,
+            reported_fatal: false,
         })
+    }
+
+    fn report_fatal(&mut self, kind: Option<MicFatalKind>) -> Option<String> {
+        let kind = kind?;
+        if self.reported_fatal {
+            return None;
+        }
+        self.reported_fatal = true;
+        Some(format!("microphone capture failed: {}", kind.message()))
     }
 }
 
@@ -736,10 +770,12 @@ impl MicrophonePort for CpalMicrophone {
         };
         let dropped = capture.dropped_chunks();
         let errors = capture.stream_errors();
+        let fatal = capture.fatal_error();
         let poll = MicPoll {
             chunks: capture.drain(),
             dropped_chunks: dropped.saturating_sub(self.reported_dropped),
             stream_errors: errors.saturating_sub(self.reported_errors),
+            self_failure: self.report_fatal(fatal),
         };
         self.reported_dropped = dropped;
         self.reported_errors = errors;
@@ -751,11 +787,13 @@ impl MicrophonePort for CpalMicrophone {
             return MicStop::default();
         };
         let outcome = capture.stop();
+        let self_failure = self.report_fatal(outcome.fatal_error);
         let stop = MicStop {
             chunks: outcome.chunks,
             dropped_chunks: outcome.dropped_chunks.saturating_sub(self.reported_dropped),
             stream_errors: outcome.stream_errors.saturating_sub(self.reported_errors),
-            pause_error: outcome.pause_error,
+            self_failure,
+            pause_warning: outcome.pause_warning,
         };
         self.reported_dropped = outcome.dropped_chunks;
         self.reported_errors = outcome.stream_errors;
@@ -1134,6 +1172,7 @@ impl CaptureRun for NativeCaptureRun {
                 poll.warnings.push(warning);
             }
             poll.chunks.extend(mic.chunks);
+            poll.self_failure = mic.self_failure;
         }
         if let Some(peer) = &mut self.peer {
             let peer_poll = peer.poll();
@@ -1190,12 +1229,13 @@ impl CaptureRun for NativeCaptureRun {
         let mut stop = CaptureStop::default();
         if let Some(mut microphone) = self.microphone.take() {
             let outcome = microphone.stop();
-            if let Some(error) = outcome.pause_error {
-                stop.warnings.push(error);
+            if let Some(warning) = outcome.pause_warning {
+                stop.warnings.push(warning);
             }
             if let Some(warning) = mic_loss_warning(outcome.dropped_chunks, outcome.stream_errors) {
                 stop.warnings.push(warning);
             }
+            stop.self_failure = outcome.self_failure;
             self.stopped_chunks.extend(outcome.chunks);
         }
         if let Some(peer) = &mut self.peer {
@@ -1744,11 +1784,13 @@ mod tests {
 
     /// A gate that holds the factory inside the build until released.
     struct Gate {
+        entered: AtomicBool,
         released: AtomicBool,
     }
 
     impl Gate {
         fn wait(&self) {
+            self.entered.store(true, Ordering::SeqCst);
             let deadline = Instant::now() + Duration::from_secs(5);
             while !self.released.load(Ordering::SeqCst) {
                 assert!(Instant::now() < deadline, "the gate was never released");
@@ -1766,6 +1808,7 @@ mod tests {
         let (_directory, mut session) = peer_session("stop-while-starting");
         let probe = Arc::new(Probe::default());
         let gate = Arc::new(Gate {
+            entered: AtomicBool::new(false),
             released: AtomicBool::new(false),
         });
         let factory: CaptureRunFactory = {
@@ -1982,7 +2025,10 @@ mod tests {
         mic_stops: usize,
         peer_stops: usize,
         mic_poll_chunks: VecDeque<Vec<AudioChunk>>,
+        mic_failures: VecDeque<Option<String>>,
+        mic_gate: Option<Arc<Gate>>,
         mic_stop_tail: Vec<AudioChunk>,
+        mic_stop_failure: Option<String>,
         peer_polls: VecDeque<PeerPoll>,
         peer_take: Vec<AudioChunk>,
         scene_starts: usize,
@@ -1993,16 +2039,23 @@ mod tests {
     struct FakeMic {
         state: Arc<Mutex<FakeSourceState>>,
         polls: VecDeque<Vec<AudioChunk>>,
+        failures: VecDeque<Option<String>>,
+        gate: Option<Arc<Gate>>,
         stop_tail: Vec<AudioChunk>,
+        stop_failure: Option<String>,
     }
 
     impl MicrophonePort for FakeMic {
         fn poll(&mut self) -> MicPoll {
+            if let Some(gate) = self.gate.take() {
+                gate.wait();
+            }
             let chunks = self.polls.pop_front().unwrap_or_default();
+            let self_failure = self.failures.pop_front().flatten();
             MicPoll {
                 chunks,
-                dropped_chunks: 0,
-                stream_errors: 0,
+                self_failure,
+                ..MicPoll::default()
             }
         }
 
@@ -2012,9 +2065,8 @@ mod tests {
             state.order.push("mic-stop");
             MicStop {
                 chunks: std::mem::take(&mut self.stop_tail),
-                dropped_chunks: 0,
-                stream_errors: 0,
-                pause_error: None,
+                self_failure: self.stop_failure.take(),
+                ..MicStop::default()
             }
         }
     }
@@ -2145,10 +2197,16 @@ mod tests {
                 state.mic_opens += 1;
                 state.order.push("mic-open");
                 let polls = std::mem::take(&mut state.mic_poll_chunks);
+                let failures = std::mem::take(&mut state.mic_failures);
+                let gate = state.mic_gate.take();
+                let stop_failure = state.mic_stop_failure.take();
                 Ok(Box::new(FakeMic {
                     state: Arc::clone(&mic_state),
                     polls,
+                    failures,
+                    gate,
                     stop_tail: mic_tail.clone(),
+                    stop_failure,
                 }) as Box<dyn MicrophonePort>)
             });
             let peer_state = Arc::clone(&self.state);
@@ -2999,5 +3057,120 @@ mod tests {
         assert!(stopped_flag.load(Ordering::SeqCst));
         drop(runtime);
         runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn self_only_fatal_device_loss_drains_chunks_and_fails_instead_of_running_forever() {
+        let (_directory, mut session) = self_session("self-device-loss");
+        let (harness, runtimes) =
+            TestHarness::new("self-device-loss-hw", &[(DEFAULT_ASR_MODEL, b"asr")]);
+        {
+            let mut state = lock(&harness.state);
+            state.mic_poll_chunks = vec![vec![sixteen_khz(AudioSource::SelfSource, 1, 2)]].into();
+            state.mic_failures = VecDeque::from([
+                None,
+                Some(
+                    "microphone capture failed: the default microphone is no longer available"
+                        .to_owned(),
+                ),
+            ]);
+        }
+        let mut adapters = harness.adapters(false, false, false);
+        let paths = AppPaths::under_root(harness.directory.path().join("var"));
+        let history = TranslationHistory::new();
+        let worker_runtimes = Arc::clone(&runtimes);
+        let (runtime, mut client) = CaptureRuntime::new(Box::new(move |config| {
+            build_native_run_with(&paths, &worker_runtimes, &history, config, &mut adapters)
+        }))
+        .unwrap();
+
+        session.apply(UiIntent::Start);
+        assert!(pump_until(&mut session, &mut client, |snapshot| {
+            snapshot.pipeline == PipelineState::Failed
+        }));
+        let snapshot = session.snapshot();
+        assert_eq!(
+            snapshot.transcripts.len(),
+            1,
+            "chunks drained before the failure were processed"
+        );
+        assert_eq!(snapshot.transcripts[0].source, AudioSource::SelfSource);
+        assert_eq!(snapshot.transcripts[0].text, "en:1024");
+        assert!(snapshot.errors.iter().any(|error| {
+            error
+                .message
+                .contains("the default microphone is no longer available")
+        }));
+        assert_eq!(lock(&harness.state).mic_stops, 1);
+        assert!(
+            !snapshot
+                .logs
+                .iter()
+                .any(|log| log.message.contains("could not pause microphone capture")),
+            "no misleading pause warning after a fatal stream error"
+        );
+        drop(runtime);
+        runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn requested_stop_settles_stopped_when_fatal_error_arrives_during_teardown() {
+        for fail_in_stop in [false, true] {
+            let label = if fail_in_stop {
+                "stop-race-in-stop"
+            } else {
+                "stop-race-in-poll"
+            };
+            let (_directory, mut session) = self_session(label);
+            let (harness, runtimes) = TestHarness::new(label, &[(DEFAULT_ASR_MODEL, b"asr")]);
+            let reason =
+                "microphone capture failed: the microphone stream configuration changed and capture cannot continue"
+                    .to_owned();
+            let gate = Arc::new(Gate {
+                entered: AtomicBool::new(false),
+                released: AtomicBool::new(false),
+            });
+            {
+                let mut state = lock(&harness.state);
+                state.mic_gate = Some(Arc::clone(&gate));
+                state.mic_failures = VecDeque::from([None, Some(reason.clone())]);
+                if fail_in_stop {
+                    state.mic_stop_failure = Some(reason.clone());
+                }
+            }
+            let mut adapters = harness.adapters(false, false, false);
+            let paths = AppPaths::under_root(harness.directory.path().join("var"));
+            let history = TranslationHistory::new();
+            let worker_runtimes = Arc::clone(&runtimes);
+            let (runtime, mut client) = CaptureRuntime::new(Box::new(move |config| {
+                build_native_run_with(&paths, &worker_runtimes, &history, config, &mut adapters)
+            }))
+            .unwrap();
+
+            session.apply(UiIntent::Start);
+            pump(&mut session, &mut client); // sync sends Start.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !gate.entered.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the first mic poll never started"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Queue Stop while the worker is blocked inside the first poll;
+            // the teardown poll then observes the fatal error.
+            session.apply(UiIntent::Stop);
+            pump(&mut session, &mut client);
+            gate.release();
+            assert!(pump_until(&mut session, &mut client, |snapshot| {
+                snapshot.pipeline == PipelineState::Stopped
+            }));
+            let snapshot = session.snapshot();
+            assert_eq!(snapshot.pipeline, PipelineState::Stopped);
+            assert!(snapshot.errors.iter().any(|error| error.message == reason));
+            assert_eq!(lock(&harness.state).mic_stops, 1);
+            drop(runtime);
+            runtimes.shutdown(Duration::from_secs(1));
+        }
     }
 }
