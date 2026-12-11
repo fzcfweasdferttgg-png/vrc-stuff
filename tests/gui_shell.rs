@@ -1787,7 +1787,7 @@ fn a_logging_mode_application_failure_is_an_honest_error_without_rollback() {
 /// row below the fold.
 fn scroll_child_to(w: &mut Runtime<GuiState>, key: &str) {
     let bottom = w.viewport.1 - 36.0;
-    for _ in 0..16 {
+    for _ in 0..48 {
         if let Some((_, y)) = w.find(key)
             && y > 72.0
             && y < bottom
@@ -2269,4 +2269,475 @@ fn png_dimensions(path: &Path) -> (u32, u32) {
     let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
     let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
     (width, height)
+}
+
+// ---- Translation provider settings ----------------------------------------
+
+fn rt_draft_key(w: &Runtime<GuiState>) -> &str {
+    &w.state
+        .provider_draft(hex_vrc::domain::ProviderSlot::Primary)
+        .api_key
+        .text
+}
+
+/// Focus a `TextInput` keyed `key` (scrolled into view) and replace its text/// through Rune's real pointer + select-all + paste input path.
+fn fill_text_input(w: &mut Runtime<GuiState>, key: &str, value: &str) {
+    scroll_child_to(w, key);
+    let rect = w
+        .elements()
+        .into_iter()
+        .find(|e| e.path.contains(key) && e.path.ends_with("/input"))
+        .unwrap_or_else(|| panic!("no inner editor for {key}"))
+        .rect;
+    let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+    w.pointer_down(x, y);
+    w.pointer_up(x, y);
+    w.frame(FRAME);
+    w.key(rune::KeyEvent {
+        key: rune::Key::Command('a'),
+        mods: Default::default(),
+    });
+    w.frame(FRAME);
+    w.paste(value);
+    w.frame(FRAME);
+}
+
+#[test]
+fn provider_save_remove_and_secret_editor_lifecycle_through_the_boundary() {
+    use hex_vrc::domain::ProviderSlot;
+    use hex_vrc::settings::ProviderProtocol;
+
+    const CANARY: &str = "sk-gui-canary-1a2b3c4d5e6f7081";
+    let root = TestRoot::new("provider-gui");
+    let store = SettingsStore::load(&root.path().join("settings.json"));
+    let mut session = UiSession::new(store);
+    session.apply(UiIntent::SetUiLanguage(UiLanguage::English));
+    let mut state = GuiState::new(session);
+    state.set_waker(Arc::new(|| {}));
+    let mut rt = runtime(state);
+    open_child(&mut rt, WindowKey::Settings);
+
+    rt.with_window("settings", |w| {
+        assert_accessible_window(w, WindowKey::Settings);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        for key in [
+            "provider-primary-protocol-trigger",
+            "provider-primary-base-url",
+            "provider-primary-model",
+            "provider-primary-max-tokens",
+            "provider-primary-timeout-ms",
+            "provider-primary-secret-name",
+            "provider-primary-api-key",
+            "provider-primary-save",
+            "provider-primary-remove",
+            "provider-backup-save",
+        ] {
+            let _ = node_by_key(&all, key);
+        }
+        assert_eq!(
+            node_by_key(&all, "provider-primary-readiness")["name"].as_str(),
+            Some("Provider: Not configured")
+        );
+        assert!(
+            w.find("test-connection").is_none(),
+            "no dead network test button"
+        );
+
+        // Edit the primary slot through the real widgets, including a masked
+        // plaintext API key. Nothing reaches settings or secrets before Save.
+        scroll_child_to(w, "provider-primary-protocol-trigger");
+        choose(
+            w,
+            "provider-primary-protocol-trigger",
+            "OpenAI Chat Completions",
+        );
+        fill_text_input(w, "provider-primary-base-url", "https://api.openai.com/v1");
+        fill_text_input(w, "provider-primary-model", "gpt-4o-mini");
+        fill_text_input(w, "provider-primary-max-tokens", "512");
+        fill_text_input(w, "provider-primary-timeout-ms", "8000");
+        fill_text_input(w, "provider-primary-api-key", CANARY);
+        w.frame(FRAME);
+
+        // The masked secure editor exposes no value at all to element Debug
+        // or the accessibility tree — never the canary — while the draft
+        // holds the pasted text until Save is queued.
+        assert_eq!(
+            rt_draft_key(w),
+            CANARY,
+            "pasting into the masked editor updates the local draft"
+        );
+        let element_debug = format!("{:?}", w.elements());
+        let tree_json = w.accessibility_json().to_string();
+        assert!(!element_debug.contains(CANARY));
+        assert!(!tree_json.contains(CANARY));
+        let secure_node = w
+            .elements()
+            .into_iter()
+            .find(|e| e.path.contains("provider-primary-api-key") && e.path.ends_with("/input"))
+            .expect("the API key input is mounted");
+        assert_eq!(secure_node.text, None, "Rune redacts secure field text");
+        assert_eq!(
+            w.state.pending_intents(),
+            0,
+            "editing drafts emits no intents"
+        );
+
+        scroll_child_to(w, "provider-primary-save");
+        click(w, "provider-primary-save");
+        // Queueing a save wipes the transient secret editor immediately,
+        // even before the primary window pumps the intents.
+        assert!(
+            w.state
+                .provider_draft(ProviderSlot::Primary)
+                .api_key
+                .text
+                .is_empty()
+        );
+        assert_eq!(w.state.pending_intents(), 2);
+    })
+    .unwrap();
+    rt.frame(FRAME);
+
+    let snapshot = rt.state.snapshot();
+    assert_eq!(
+        snapshot.translation.providers.primary.readiness,
+        hex_vrc::application::ProviderReadiness::Ready
+    );
+    assert!(snapshot.translation.providers.primary.secret_configured);
+    assert!(matches!(
+        snapshot.last_outcome,
+        Some(IntentOutcome::SecretSaved {
+            slot: ProviderSlot::Primary
+        })
+    ));
+    assert!(!serde_json::to_string(&snapshot).unwrap().contains(CANARY));
+    assert!(!format!("{snapshot:?}").contains(CANARY));
+
+    let settings_json = std::fs::read_to_string(root.path().join("settings.json")).unwrap();
+    let secrets_json = std::fs::read_to_string(root.path().join("secrets.json")).unwrap();
+    assert!(settings_json.contains("gpt-4o-mini"));
+    assert!(!settings_json.contains(CANARY));
+    assert!(secrets_json.contains(CANARY));
+
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        assert_eq!(
+            node_by_key(&nodes(&tree), "provider-primary-readiness")["name"].as_str(),
+            Some("Provider: Ready")
+        );
+
+        // Invalid edits are rejected without overwriting the saved slot.
+        fill_text_input(w, "provider-primary-base-url", "");
+        scroll_child_to(w, "provider-primary-save");
+        click(w, "provider-primary-save");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    let snapshot = rt.state.snapshot();
+    assert!(matches!(
+        snapshot.last_outcome,
+        Some(IntentOutcome::Rejected { .. })
+    ));
+    assert_eq!(
+        snapshot.translation.providers.primary.readiness,
+        hex_vrc::application::ProviderReadiness::Ready
+    );
+    assert_eq!(
+        rt.state
+            .provider_draft(ProviderSlot::Primary)
+            .base_url
+            .text
+            .as_str(),
+        "",
+        "a rejected save keeps the local draft for correction"
+    );
+
+    // Configure backup as Anthropic, then leave a transient key in its editor
+    // and close Settings: closing must wipe the secret buffer.
+    rt.with_window("settings", |w| {
+        scroll_child_to(w, "provider-backup-protocol-trigger");
+        choose(w, "provider-backup-protocol-trigger", "Anthropic Messages");
+        fill_text_input(w, "provider-backup-base-url", "https://api.anthropic.com");
+        fill_text_input(w, "provider-backup-model", "claude-sonnet-4-5");
+        fill_text_input(w, "provider-backup-api-key", CANARY);
+        scroll_child_to(w, "provider-backup-save");
+        click(w, "provider-backup-save");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state
+            .snapshot()
+            .translation
+            .providers
+            .backup
+            .config
+            .as_ref()
+            .map(|config| config.protocol),
+        Some(ProviderProtocol::AnthropicMessages)
+    );
+
+    rt.with_window("settings", |w| {
+        fill_text_input(w, "provider-backup-api-key", "sk-unsaved-transient");
+    })
+    .unwrap();
+    assert!(rt.request_close_window("settings"));
+    rt.frame(FRAME);
+    assert!(
+        rt.state
+            .provider_draft(ProviderSlot::Backup)
+            .api_key
+            .text
+            .is_empty(),
+        "closing Settings clears unsaved plaintext keys"
+    );
+
+    // Reopen: primary is still Ready; removing backup leaves primary intact.
+    open_child(&mut rt, WindowKey::Settings);
+    rt.with_window("settings", |w| {
+        scroll_child_to(w, "provider-backup-remove");
+        click(w, "provider-backup-remove");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    let snapshot = rt.state.snapshot();
+    assert_eq!(
+        snapshot.translation.providers.primary.readiness,
+        hex_vrc::application::ProviderReadiness::Ready
+    );
+    assert_eq!(
+        snapshot.translation.providers.backup.readiness,
+        hex_vrc::application::ProviderReadiness::NotConfigured
+    );
+    assert!(
+        !format!(
+            "{:?}",
+            rt.state.provider_draft(ProviderSlot::Backup).api_key
+        )
+        .contains("sk-unsaved-transient")
+    );
+}
+
+#[test]
+fn failed_provider_config_save_blocks_the_paired_secret_write() {
+    use hex_vrc::domain::ProviderSlot;
+
+    const INITIAL_KEY: &str = "sk-initial-valid-key-11223344";
+    const CANARY: &str = "sk-blocked-canary-ffeeddccbbaa";
+    let root = TestRoot::new("blocked-secret");
+    let store = SettingsStore::load(&root.path().join("settings.json"));
+    let mut session = UiSession::new(store);
+    session.apply(UiIntent::SetUiLanguage(UiLanguage::English));
+    session.apply(UiIntent::SaveProviderConfig {
+        slot: ProviderSlot::Primary,
+        config: hex_vrc::settings::ProviderSettings {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o-mini".into(),
+            secret: "translation_primary".into(),
+            ..hex_vrc::settings::ProviderSettings::default()
+        },
+    });
+    session.apply(UiIntent::SetProviderSecret {
+        slot: ProviderSlot::Primary,
+        secret_name: "translation_primary".into(),
+        api_key: hex_vrc::secret::SecretString::new(INITIAL_KEY),
+    });
+    let mut state = GuiState::new(session);
+    state.set_waker(Arc::new(|| {}));
+    let mut rt = runtime(state);
+    open_child(&mut rt, WindowKey::Settings);
+
+    // An invalid base URL on a slot that already has a valid saved config and
+    // key must block the paired secret write for both primary and backup.
+    rt.with_window("settings", |w| {
+        fill_text_input(w, "provider-primary-base-url", "http://example.com");
+        fill_text_input(w, "provider-primary-api-key", CANARY);
+        scroll_child_to(w, "provider-primary-save");
+        click(w, "provider-primary-save");
+        assert!(
+            w.state
+                .provider_draft(ProviderSlot::Primary)
+                .api_key
+                .text
+                .is_empty()
+        );
+
+        fill_text_input(w, "provider-backup-base-url", "");
+        fill_text_input(w, "provider-backup-api-key", CANARY);
+        scroll_child_to(w, "provider-backup-save");
+        click(w, "provider-backup-save");
+        assert!(
+            w.state
+                .provider_draft(ProviderSlot::Backup)
+                .api_key
+                .text
+                .is_empty()
+        );
+    })
+    .unwrap();
+    rt.frame(FRAME);
+
+    let snapshot = rt.state.snapshot();
+    assert_eq!(
+        snapshot.last_outcome,
+        Some(IntentOutcome::SecretFailed {
+            slot: ProviderSlot::Backup,
+            reason: "base URL is empty".to_owned()
+        })
+    );
+    let secrets_json = std::fs::read_to_string(root.path().join("secrets.json")).unwrap();
+    assert!(secrets_json.contains(INITIAL_KEY));
+    assert!(!secrets_json.contains(CANARY));
+    assert!(!secrets_json.contains("translation_backup"));
+    let settings_json = std::fs::read_to_string(root.path().join("settings.json")).unwrap();
+    assert!(settings_json.contains("https://api.openai.com/v1"));
+    assert!(!settings_json.contains(CANARY));
+
+    let surfaces = [
+        serde_json::to_string(&snapshot).unwrap(),
+        serde_json::to_string(&snapshot.last_outcome).unwrap(),
+        format!("{snapshot:?}"),
+        serde_json::to_string(&snapshot.errors).unwrap(),
+        serde_json::to_string(&snapshot.logs).unwrap(),
+        format!(
+            "{:?}",
+            rt.state.provider_draft(ProviderSlot::Primary).api_key
+        ),
+        format!(
+            "{:?}",
+            rt.state.provider_draft(ProviderSlot::Backup).api_key
+        ),
+    ]
+    .join("\n");
+    assert!(!surfaces.contains(CANARY));
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn settings_provider_sections_render_and_mask_in_all_five_locales() {
+    const CANARY: &str = "sk-locale-canary-9988776655443322";
+    let dir = snapshot_dir();
+    for language in ALL_LOCALES {
+        for dark in [false, true] {
+            let mut rt = runtime_themed(scene("control"), dark);
+            rt.update(|state, _| state.emit(UiIntent::SetUiLanguage(language)));
+            rt.frame(FRAME);
+            rt.update(|state, _| {
+                state
+                    .provider_draft_mut(hex_vrc::domain::ProviderSlot::Primary)
+                    .api_key
+                    .replace_text(CANARY);
+            });
+            open_child(&mut rt, WindowKey::Settings);
+            let strings = i18n::strings(language);
+            rt.with_window("settings", |w| {
+                w.frame(FRAME);
+                scroll_child_to(w, "provider-primary-base-url");
+                w.settle_all();
+                w.frame(0.0);
+                assert_accessible_window(w, WindowKey::Settings);
+                let tree = w.accessibility_json();
+                let all = nodes(&tree);
+                assert_eq!(
+                    node_by_key(&all, "provider-primary-save")["name"].as_str(),
+                    Some(strings.provider_save)
+                );
+                assert_eq!(
+                    node_by_key(&all, "provider-backup-remove")["name"].as_str(),
+                    Some(strings.provider_remove)
+                );
+                assert_eq!(
+                    all.iter()
+                        .copied()
+                        .find(|node| {
+                            node["key"].as_str() == Some("input")
+                                && node["name"].as_str() == Some(strings.provider_api_key)
+                        })
+                        .map(|node| node["name"].as_str().unwrap()),
+                    Some(strings.provider_api_key)
+                );
+                assert!(!w.accessibility_json().to_string().contains(CANARY));
+                assert!(!format!("{:?}", w.elements()).contains(CANARY));
+                if let Some((width, height, pixels)) = render_rt(w) {
+                    rune::render::write_png(
+                        &dir.join(format!(
+                            "settings-providers-{}-{theme}.png",
+                            language.code(),
+                            theme = if dark { "dark" } else { "light" }
+                        )),
+                        width,
+                        height,
+                        &pixels,
+                    )
+                    .unwrap();
+                }
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn gui_cli_json_never_exposes_provider_secrets() {
+    const CANARY: &str = "sk-cli-json-canary-a1b2c3d4e5f60718";
+    let root = TestRoot::new("cli-json-secret");
+    let user = root.path().join("var/data_user");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("settings.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "translation": {
+                "providers": {
+                    "primary": {
+                        "protocol": "openai",
+                        "base_url": "https://api.openai.com/v1",
+                        "model": "gpt-4o-mini",
+                        "secret": "translation_primary"
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        user.join("secrets.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "values": { "translation_primary": CANARY }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_hex-vrc-gui"))
+        .env("HEX_VRC_DATA_DIR", root.path().join("var"))
+        .args(["--command", "translation on"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stdout.contains(CANARY));
+    assert!(!stderr.contains(CANARY));
+    let snapshot: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        snapshot["translation"]["providers"]["primary"]["readiness"],
+        "ready"
+    );
+    assert_eq!(
+        snapshot["translation"]["providers"]["primary"]["secret_configured"],
+        true
+    );
+
+    // No CLI command accepts a plaintext API key.
+    let rejected = Command::new(env!("CARGO_BIN_EXE_hex-vrc-gui"))
+        .env("HEX_VRC_DATA_DIR", root.path().join("var"))
+        .args(["--command", "provider-secret primary dummy"])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(rejected.stdout.is_empty());
 }

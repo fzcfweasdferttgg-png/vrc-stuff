@@ -8,19 +8,23 @@
 //! never silently replaced or implied to have been tested on this host.
 
 use rune::tok::space;
-use rune::{El, ScrollSpec, col, row, text};
-use rune_kit::Kit;
+use rune::{El, ScrollSpec, Tx, col, row, text};
+use rune_kit::{Field, Kit, TextInput};
 
 use super::controls::{
-    Choice, choice_select, model_display_name, note, outcome_line, section, setting_row,
+    BadgeTone, Choice, badge, button, choice_select, error_line, model_display_name, note,
+    outcome_line, section, setting_row,
 };
 use super::i18n::Strings;
 use super::state::{GuiState, Menu, WindowKey};
-use crate::application::{ModelRole, UiIntent, UiSnapshot};
-use crate::domain::{AudioSource, ComputeBackend, DeviceSummary};
+use crate::application::{
+    ModelRole, ProviderReadiness, ProviderSlotSnapshot, UiIntent, UiSnapshot,
+};
+use crate::domain::{AudioSource, ComputeBackend, DeviceSummary, ProviderSlot};
 use crate::locale::UiLanguage;
 use crate::logging::LogMode;
 use crate::model_catalog::ModelDefinition;
+use crate::settings::ProviderProtocol;
 
 /// The five GUI locales, in menu order. The names are endonyms (each language
 /// names itself), matching `docs/gui.md`; they are not translated.
@@ -55,6 +59,9 @@ pub fn view(state: &GuiState, strings: &Strings, kit: &Kit, layer: &mut Vec<El>)
             layer,
             open_menu,
             ModelRole::Vad,
+        ))
+        .child(providers_section(
+            state, snapshot, strings, kit, layer, open_menu,
         ))
         .child(logging_card(snapshot, strings, kit, layer, open_menu))
         .child(language_card(snapshot, strings, kit, layer, open_menu));
@@ -590,13 +597,318 @@ fn ui_language_name(language: UiLanguage) -> &'static str {
     }
 }
 
+/// Primary and backup translation provider editors. Nonsecret drafts live in
+/// `GuiState` only while the Settings window is open; Save emits typed intents
+/// and never performs a network request. API keys use Rune's masked secure
+/// `TextInput` and are wiped from the editor immediately after queueing Save.
+fn providers_section(
+    state: &GuiState,
+    snapshot: &UiSnapshot,
+    strings: &Strings,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+    open_menu: Option<Menu>,
+) -> El {
+    let mut rows = vec![note_row(kit, "providers-note", strings.provider_note)];
+    if let Some(warning) = &snapshot.secrets_warning {
+        rows.push(note_row(kit, "providers-secrets-warning", warning));
+    }
+    for slot in ProviderSlot::ALL {
+        let slot_snapshot = match slot {
+            ProviderSlot::Primary => &snapshot.translation.providers.primary,
+            ProviderSlot::Backup => &snapshot.translation.providers.backup,
+        };
+        rows.push(provider_card(
+            state,
+            slot,
+            slot_snapshot,
+            strings,
+            kit,
+            layer,
+            open_menu,
+        ));
+    }
+    section(
+        kit,
+        "translation-providers",
+        strings.translation_providers,
+        rows,
+        false,
+    )
+}
+
+fn provider_card(
+    state: &GuiState,
+    slot: ProviderSlot,
+    slot_snapshot: &ProviderSlotSnapshot,
+    strings: &Strings,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+    open_menu: Option<Menu>,
+) -> El {
+    let prefix = match slot {
+        ProviderSlot::Primary => "provider-primary",
+        ProviderSlot::Backup => "provider-backup",
+    };
+    let title = match slot {
+        ProviderSlot::Primary => strings.primary_provider,
+        ProviderSlot::Backup => strings.backup_provider,
+    };
+    let menu = match slot {
+        ProviderSlot::Primary => Menu::PrimaryProviderProtocol,
+        ProviderSlot::Backup => Menu::BackupProviderProtocol,
+    };
+    let draft = state.provider_draft(slot);
+
+    let (status_label, tone) = match slot_snapshot.readiness {
+        ProviderReadiness::NotConfigured => (strings.provider_not_configured, BadgeTone::Idle),
+        ProviderReadiness::Ready => (strings.provider_ready, BadgeTone::Ok),
+        ProviderReadiness::Unusable => (strings.provider_unusable, BadgeTone::Error),
+    };
+    let mut body = col()
+        .key(format!("{prefix}-body"))
+        .px(space::S3)
+        .py(space::S2)
+        .gap(space::S2)
+        .child(
+            row()
+                .key(format!("{prefix}-header"))
+                .center_y()
+                .justify_between()
+                .child(
+                    text(title)
+                        .key("title")
+                        .font(kit.ty.ui_medium)
+                        .color(kit.c.text_base),
+                )
+                .child(badge(
+                    kit,
+                    &format!("{prefix}-readiness"),
+                    strings.provider_badge_label,
+                    status_label,
+                    tone,
+                )),
+        );
+
+    if let Some(problem) = &slot_snapshot.problem {
+        body = body.child(error_line(kit, &format!("{prefix}-problem"), problem));
+    }
+
+    let protocol_choices = [
+        Choice {
+            label: "OpenAI Chat Completions".to_owned(),
+            value: ProviderProtocol::OpenAiChatCompletions,
+        },
+        Choice {
+            label: "Anthropic Messages".to_owned(),
+            value: ProviderProtocol::AnthropicMessages,
+        },
+    ];
+    let current_protocol = match draft.protocol {
+        ProviderProtocol::OpenAiChatCompletions => "OpenAI Chat Completions",
+        ProviderProtocol::AnthropicMessages => "Anthropic Messages",
+    };
+    body = body.child(field_row(
+        kit,
+        &format!("{prefix}-protocol"),
+        strings.provider_protocol,
+        choice_select(
+            kit,
+            WindowKey::Settings,
+            &format!("{prefix}-protocol"),
+            strings.provider_protocol,
+            menu,
+            &protocol_choices,
+            Some(current_protocol),
+            strings.not_selected,
+            false,
+            open_menu == Some(menu),
+            layer,
+            move |state: &mut GuiState, protocol: ProviderProtocol| {
+                state.provider_draft_mut(slot).protocol = protocol;
+            },
+        ),
+    ));
+
+    let url_placeholder = match draft.protocol {
+        ProviderProtocol::OpenAiChatCompletions => "https://api.openai.com/v1",
+        ProviderProtocol::AnthropicMessages => "https://api.anthropic.com",
+    };
+    body = body.child(text_field(
+        kit,
+        slot,
+        &format!("{prefix}-base-url"),
+        strings.provider_base_url,
+        url_placeholder,
+        &draft.base_url,
+        false,
+        |draft| &mut draft.base_url,
+    ));
+    body = body.child(text_field(
+        kit,
+        slot,
+        &format!("{prefix}-model"),
+        strings.provider_model,
+        "model-id",
+        &draft.model,
+        false,
+        |draft| &mut draft.model,
+    ));
+    body = body.child(
+        row()
+            .key(format!("{prefix}-limits"))
+            .gap(space::S2)
+            .child(
+                text_field(
+                    kit,
+                    slot,
+                    &format!("{prefix}-max-tokens"),
+                    strings.provider_max_tokens,
+                    "256",
+                    &draft.max_tokens,
+                    draft.invalid_number,
+                    |draft| &mut draft.max_tokens,
+                )
+                .grow(1.0),
+            )
+            .child(
+                text_field(
+                    kit,
+                    slot,
+                    &format!("{prefix}-timeout-ms"),
+                    strings.provider_timeout_ms,
+                    "10000",
+                    &draft.timeout_ms,
+                    draft.invalid_number,
+                    |draft| &mut draft.timeout_ms,
+                )
+                .grow(1.0),
+            ),
+    );
+    body = body.child(text_field(
+        kit,
+        slot,
+        &format!("{prefix}-secret-name"),
+        strings.provider_secret_name,
+        slot.default_secret_name(),
+        &draft.secret_name,
+        false,
+        |draft| &mut draft.secret_name,
+    ));
+
+    let key_placeholder = if slot_snapshot.secret_configured {
+        strings.provider_api_key_configured
+    } else {
+        strings.provider_api_key_placeholder
+    };
+    body = body.child(
+        Field::new()
+            .label(strings.provider_api_key)
+            .suffix(strings.provider_api_key_note)
+            .control(
+                TextInput::new(&draft.api_key)
+                    .label(strings.provider_api_key)
+                    .placeholder(key_placeholder)
+                    .secure()
+                    .width(None)
+                    .on_edit(move |state: &mut GuiState| {
+                        &mut state.provider_draft_mut(slot).api_key
+                    })
+                    .on_change(|_state: &mut GuiState, tx: &mut Tx| {
+                        tx.local_only();
+                    })
+                    .build(kit)
+                    .key(format!("{prefix}-api-key")),
+            )
+            .build(kit)
+            .key(format!("{prefix}-api-key-field")),
+    );
+
+    if draft.invalid_number {
+        body = body.child(error_line(
+            kit,
+            &format!("{prefix}-number-error"),
+            strings.provider_invalid_number,
+        ));
+    }
+
+    body.child(
+        row()
+            .key(format!("{prefix}-actions"))
+            .gap(space::S2)
+            .justify_end()
+            .child(button(
+                kit,
+                &format!("{prefix}-remove"),
+                strings.provider_remove,
+                false,
+                move |state: &mut GuiState| state.remove_provider_draft(slot),
+            ))
+            .child(button(
+                kit,
+                &format!("{prefix}-save"),
+                strings.provider_save,
+                true,
+                move |state: &mut GuiState| state.save_provider_draft(slot),
+            )),
+    )
+}
+
+/// A visible form row with a labelled single-line editor bound to one draft
+/// field. Typing only mutates GUI-local state (`tx.local_only()`).
+#[allow(clippy::too_many_arguments)]
+fn text_field(
+    kit: &Kit,
+    slot: ProviderSlot,
+    key: &str,
+    label: &str,
+    placeholder: &str,
+    edit: &rune::TextEdit,
+    invalid: bool,
+    select: fn(&mut super::state::ProviderDraft) -> &mut rune::TextEdit,
+) -> El {
+    Field::new()
+        .label(label)
+        .control(
+            TextInput::new(edit)
+                .label(label)
+                .placeholder(placeholder)
+                .invalid(invalid)
+                .width(None)
+                .on_edit(move |state: &mut GuiState| select(state.provider_draft_mut(slot)))
+                .on_change(|_state: &mut GuiState, tx: &mut Tx| {
+                    tx.local_only();
+                })
+                .build(kit)
+                .key(key),
+        )
+        .build(kit)
+        .key(format!("{key}-field"))
+}
+
+fn field_row(kit: &Kit, key: &str, label: &str, control: El) -> El {
+    row()
+        .key(key)
+        .min_h(40.0)
+        .center_y()
+        .justify_between()
+        .gap(space::S3)
+        .child(
+            text(label)
+                .key("label")
+                .font(kit.ty.ui)
+                .color(kit.c.text_base),
+        )
+        .child(control)
+}
+
 /// A quiet full-width note inside a card.
 fn note_row(kit: &Kit, key: &str, value: &str) -> El {
     row()
         .key(key)
         .px(space::S3)
         .py(space::S1)
-        .child(note(kit, "value", value))
+        .child(note(kit, "value", value).wrap())
 }
 
 /// A subtle channel group header separating self and peer rows.

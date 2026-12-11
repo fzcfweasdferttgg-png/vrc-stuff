@@ -18,12 +18,16 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{AudioSource, ComputeBackend, DeviceSummary};
+use crate::domain::{AudioSource, ComputeBackend, DeviceSummary, ProviderSlot};
 use crate::locale::UiLanguage;
 use crate::logging::LogMode;
 use crate::model_catalog::ModelDefinition;
 pub use crate::model_catalog::ModelRole;
-use crate::settings::{ModelAssignment, Settings, SettingsStore, validate_device_id};
+use crate::secret::{SecretString, SecretsStore, sibling_secrets_path};
+use crate::settings::{
+    ModelAssignment, ProviderSettings, Settings, SettingsStore, validate_device_id,
+};
+use crate::translation_providers::provider_config;
 
 /// Newest transcript entries kept for the Control view; older ones drop off.
 pub const MAX_TRANSCRIPTS: usize = 50;
@@ -339,12 +343,43 @@ impl VadChannelSnapshot {
     }
 }
 
-/// Translation stage as the Control view renders it.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Readiness of one translation provider slot, computed locally without any
+/// network request. `Ready` means the nonsecret configuration passes the
+/// adapter's validation and the named plaintext secret entry is non-empty.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderReadiness {
+    #[default]
+    NotConfigured,
+    Ready,
+    Unusable,
+}
+
+/// One translation provider slot as the Settings view renders it. Only
+/// nonsecret settings and the boolean presence of the secret are exposed.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProviderSlotSnapshot {
+    pub config: Option<ProviderSettings>,
+    pub secret_configured: bool,
+    pub readiness: ProviderReadiness,
+    /// Sanitized configuration/readiness problem; never a secret value or URL.
+    pub problem: Option<String>,
+}
+
+/// Primary and backup provider slots as rendered by the Settings window.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProviderSlotsSnapshot {
+    pub primary: ProviderSlotSnapshot,
+    pub backup: ProviderSlotSnapshot,
+}
+
+/// Translation stage as the Control and Settings views render it.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TranslationSnapshot {
     pub enabled: bool,
     pub self_target: String,
     pub peer_target: String,
+    pub providers: ProviderSlotsSnapshot,
 }
 
 /// One completed transcript line in the Control view.
@@ -481,19 +516,31 @@ pub enum IntentOutcome {
     Reverted { intent: UiIntent, reason: String },
     /// The intent failed validation; nothing changed.
     Rejected { intent: UiIntent, reason: String },
+    /// A secret-bearing intent was persisted. Only the slot is recorded: the
+    /// secret-bearing intent itself never enters a snapshot, Debug output,
+    /// or CLI JSON.
+    SecretSaved { slot: ProviderSlot },
+    /// A secret-bearing intent failed validation or persistence; redacted to
+    /// its slot for the same reason.
+    SecretFailed { slot: ProviderSlot, reason: String },
 }
 
 impl IntentOutcome {
     /// Whether the intent changed application state.
     pub fn is_applied(&self) -> bool {
-        matches!(self, Self::Saved { .. } | Self::Applied { .. })
+        matches!(
+            self,
+            Self::Saved { .. } | Self::Applied { .. } | Self::SecretSaved { .. }
+        )
     }
 
     /// The rejection or rollback reason, when there is one.
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Self::Reverted { reason, .. } | Self::Rejected { reason, .. } => Some(reason),
-            Self::Saved { .. } | Self::Applied { .. } => None,
+            Self::Reverted { reason, .. }
+            | Self::Rejected { reason, .. }
+            | Self::SecretFailed { reason, .. } => Some(reason),
+            Self::Saved { .. } | Self::Applied { .. } | Self::SecretSaved { .. } => None,
         }
     }
 }
@@ -528,6 +575,9 @@ pub struct UiSnapshot {
     pub manual_text: ManualTextState,
     /// Settings-load warning (repaired fields, read-only fallback), if any.
     pub settings_warning: Option<String>,
+    /// Plaintext `secrets.json` load warning (read-only refusal after an
+    /// invalid read), if any. Never contains a secret value.
+    pub secrets_warning: Option<String>,
     /// Typed result of the most recently applied intent.
     pub last_outcome: Option<IntentOutcome>,
 }
@@ -592,6 +642,25 @@ pub enum UiIntent {
     /// process logger after the transaction succeeds; a runtime application
     /// failure is published as an error without rolling the setting back.
     SetLogMode(LogMode),
+    /// Persist one slot's validated nonsecret provider configuration. The
+    /// other slot is untouched; no network request is made.
+    SaveProviderConfig {
+        slot: ProviderSlot,
+        config: ProviderSettings,
+    },
+    /// Remove one slot's nonsecret configuration without touching the other
+    /// slot or deleting named entries from `secrets.json`.
+    RemoveProviderConfig {
+        slot: ProviderSlot,
+    },
+    /// Atomically write one plaintext API key into `secrets.json`. The
+    /// outcome is always redacted to `SecretSaved`/`SecretFailed { slot }`,
+    /// and API keys are never accepted on CLI commands.
+    SetProviderSecret {
+        slot: ProviderSlot,
+        secret_name: String,
+        api_key: SecretString,
+    },
     Start,
     Stop,
     /// Explicitly download and verify one catalog model (Hugging Face,
@@ -617,6 +686,7 @@ pub enum UiIntent {
 /// settings transactions, and pipeline/probe state rules.
 pub struct UiSession {
     store: SettingsStore,
+    secrets_store: SecretsStore,
     settings: Settings,
     self_enabled: bool,
     peer_enabled: bool,
@@ -637,9 +707,11 @@ impl UiSession {
     /// the composition root (real portable paths in the app, a temporary
     /// directory in tests); the session never discovers paths itself.
     pub fn new(store: SettingsStore) -> Self {
+        let secrets_store = SecretsStore::load(&sibling_secrets_path(&store));
         let settings = store.settings().clone();
         Self {
             store,
+            secrets_store,
             settings,
             self_enabled: true,
             peer_enabled: true,
@@ -656,8 +728,22 @@ impl UiSession {
         }
     }
 
+    /// Inject the composition root's explicitly located secrets store (the
+    /// portable `var/data_user/secrets.json` beside `settings.json`).
+    pub fn with_secrets_store(mut self, secrets_store: SecretsStore) -> Self {
+        self.secrets_store = secrets_store;
+        self
+    }
+
+    /// Read-only access to the plaintext secrets store for composition roots
+    /// and diagnostics. Views only receive `ProviderSlotSnapshot` booleans.
+    pub fn secrets_store(&self) -> &SecretsStore {
+        &self.secrets_store
+    }
+
     /// Publish the current immutable snapshot.
     pub fn snapshot(&self) -> UiSnapshot {
+        let providers = &self.settings.translation.providers;
         UiSnapshot {
             revision: self.revision,
             pipeline: self.pipeline,
@@ -676,6 +762,10 @@ impl UiSession {
                 enabled: self.settings.translation.enabled,
                 self_target: self.settings.translation.self_target_language.clone(),
                 peer_target: self.settings.translation.peer_target_language.clone(),
+                providers: ProviderSlotsSnapshot {
+                    primary: self.provider_slot_snapshot(providers.primary.as_ref()),
+                    backup: self.provider_slot_snapshot(providers.backup.as_ref()),
+                },
             },
             overlay_enabled: self.settings.overlay.enabled,
             ui_language: self.settings.ui.language,
@@ -687,7 +777,32 @@ impl UiSession {
             logs: self.logs.iter().cloned().collect(),
             manual_text: self.manual_text,
             settings_warning: self.store.warning().map(str::to_owned),
+            secrets_warning: self.secrets_store.warning().map(str::to_owned),
             last_outcome: self.last_outcome.clone(),
+        }
+    }
+
+    fn provider_slot_snapshot(&self, config: Option<&ProviderSettings>) -> ProviderSlotSnapshot {
+        let Some(config) = config else {
+            return ProviderSlotSnapshot {
+                secret_configured: false,
+                ..ProviderSlotSnapshot::default()
+            };
+        };
+        let secret_configured = self.secrets_store.is_configured(&config.secret);
+        match provider_config(config, self.secrets_store.secrets()) {
+            Ok(_) => ProviderSlotSnapshot {
+                config: Some(config.clone()),
+                secret_configured,
+                readiness: ProviderReadiness::Ready,
+                problem: None,
+            },
+            Err(problem) => ProviderSlotSnapshot {
+                config: Some(config.clone()),
+                secret_configured,
+                readiness: ProviderReadiness::Unusable,
+                problem: Some(problem),
+            },
         }
     }
 
@@ -760,6 +875,15 @@ impl UiSession {
                 self.settings.logging.mode = *mode;
                 self.persist(intent.clone())
             }
+            UiIntent::SaveProviderConfig { slot, config } => {
+                self.save_provider_config(*slot, config.clone(), &intent)
+            }
+            UiIntent::RemoveProviderConfig { slot } => self.remove_provider_config(*slot, &intent),
+            UiIntent::SetProviderSecret {
+                slot,
+                secret_name,
+                api_key,
+            } => self.set_provider_secret(*slot, secret_name, api_key),
             UiIntent::Start => self.start(&intent),
             UiIntent::Stop => self.stop(&intent),
             UiIntent::PrepareModel { id } => self.prepare_model(id, &intent),
@@ -949,6 +1073,69 @@ impl UiSession {
         }
         self.assignment_for(role, source).device_id = device_id;
         self.persist(intent.clone())
+    }
+
+    /// Validate and atomically persist one provider slot's nonsecret
+    /// configuration. The other slot is untouched, and no network request
+    /// is made; edited settings and secrets apply on the next provider load.
+    fn save_provider_config(
+        &mut self,
+        slot: ProviderSlot,
+        config: ProviderSettings,
+        intent: &UiIntent,
+    ) -> IntentOutcome {
+        let normalized = ProviderSettings {
+            base_url: config.base_url.trim().to_owned(),
+            model: config.model.trim().to_owned(),
+            ..config
+        };
+        if let Err(reason) = normalized.validate() {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason,
+            };
+        }
+        *self.settings.translation.providers.slot_mut(slot) = Some(normalized);
+        self.persist(intent.clone())
+    }
+
+    fn remove_provider_config(&mut self, slot: ProviderSlot, intent: &UiIntent) -> IntentOutcome {
+        *self.settings.translation.providers.slot_mut(slot) = None;
+        self.persist(intent.clone())
+    }
+
+    /// Persist one plaintext API key into `secrets.json`. Every return path
+    /// uses a redacted outcome variant so the secret-bearing intent can never
+    /// enter `UiSnapshot`, `last_outcome`, CLI JSON, or Debug output.
+    fn set_provider_secret(
+        &mut self,
+        slot: ProviderSlot,
+        secret_name: &str,
+        api_key: &SecretString,
+    ) -> IntentOutcome {
+        let Some(config) = self.settings.translation.providers.get(slot) else {
+            return IntentOutcome::SecretFailed {
+                slot,
+                reason: "save a valid provider configuration before setting its API key".to_owned(),
+            };
+        };
+        if let Err(reason) = config.validate() {
+            return IntentOutcome::SecretFailed { slot, reason };
+        }
+        match self.secrets_store.set(secret_name, api_key.clone()) {
+            Ok(()) => IntentOutcome::SecretSaved { slot },
+            Err(reason) => IntentOutcome::SecretFailed { slot, reason },
+        }
+    }
+
+    /// Publish a redacted secret-update failure when a paired provider
+    /// configuration save in the same GUI batch was rejected or reverted.
+    /// The plaintext key is never passed here and never written to disk.
+    pub fn reject_provider_secret(&mut self, slot: ProviderSlot, reason: impl Into<String>) {
+        self.last_outcome = Some(IntentOutcome::SecretFailed {
+            slot,
+            reason: reason.into(),
+        });
     }
 
     fn start(&mut self, intent: &UiIntent) -> IntentOutcome {
@@ -2615,5 +2802,342 @@ mod tests {
             IntentOutcome::Saved { .. }
         ));
         assert_eq!(session.snapshot().log_mode, LogMode::Quiet);
+    }
+
+    fn openai_slot(base_url: &str) -> ProviderSettings {
+        ProviderSettings {
+            protocol: crate::settings::ProviderProtocol::OpenAiChatCompletions,
+            base_url: base_url.to_owned(),
+            model: "gpt-translation".to_owned(),
+            max_tokens: 300,
+            timeout_ms: 5_000,
+            secret: "translation_primary".to_owned(),
+        }
+    }
+
+    fn anthropic_slot(base_url: &str) -> ProviderSettings {
+        ProviderSettings {
+            protocol: crate::settings::ProviderProtocol::AnthropicMessages,
+            base_url: base_url.to_owned(),
+            model: "claude-translation".to_owned(),
+            max_tokens: 400,
+            timeout_ms: 6_000,
+            secret: "translation_backup".to_owned(),
+        }
+    }
+
+    #[test]
+    fn provider_config_and_secrets_save_validate_and_remove_independently() {
+        let (directory, mut session) = session("providers");
+        assert_eq!(
+            session.snapshot().translation.providers.primary.readiness,
+            ProviderReadiness::NotConfigured
+        );
+        assert_eq!(
+            session.snapshot().translation.providers.backup.readiness,
+            ProviderReadiness::NotConfigured
+        );
+
+        assert!(matches!(
+            session.apply(UiIntent::SaveProviderConfig {
+                slot: ProviderSlot::Primary,
+                config: openai_slot("https://api.openai.com/v1"),
+            }),
+            IntentOutcome::Saved { .. }
+        ));
+        assert!(matches!(
+            session.apply(UiIntent::SaveProviderConfig {
+                slot: ProviderSlot::Backup,
+                config: anthropic_slot("https://api.anthropic.com"),
+            }),
+            IntentOutcome::Saved { .. }
+        ));
+        // Without keys in secrets.json, both configured slots are Unusable.
+        let snapshot = session.snapshot();
+        assert_eq!(
+            snapshot.translation.providers.primary.readiness,
+            ProviderReadiness::Unusable
+        );
+        assert!(
+            snapshot
+                .translation
+                .providers
+                .primary
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("translation_primary")
+        );
+
+        // Setting the primary key readies primary without touching backup.
+        let outcome = session.apply(UiIntent::SetProviderSecret {
+            slot: ProviderSlot::Primary,
+            secret_name: "translation_primary".into(),
+            api_key: SecretString::new("sk-primary-canary"),
+        });
+        assert_eq!(
+            outcome,
+            IntentOutcome::SecretSaved {
+                slot: ProviderSlot::Primary
+            }
+        );
+        assert_eq!(
+            session.snapshot().translation.providers.primary.readiness,
+            ProviderReadiness::Ready
+        );
+        assert_eq!(
+            session.snapshot().translation.providers.backup.readiness,
+            ProviderReadiness::Unusable
+        );
+
+        // Invalid provider edits are rejected honestly and leave state intact.
+        for bad in [
+            ProviderSettings {
+                base_url: "".into(),
+                ..openai_slot("https://api.openai.com/v1")
+            },
+            ProviderSettings {
+                max_tokens: 0,
+                ..openai_slot("https://api.openai.com/v1")
+            },
+            ProviderSettings {
+                base_url: "http://example.com".into(),
+                ..openai_slot("http://example.com")
+            },
+            ProviderSettings {
+                secret: " padded ".into(),
+                ..openai_slot("https://api.openai.com/v1")
+            },
+        ] {
+            let before = session.snapshot().translation;
+            let outcome = session.apply(UiIntent::SaveProviderConfig {
+                slot: ProviderSlot::Primary,
+                config: bad,
+            });
+            assert!(matches!(outcome, IntentOutcome::Rejected { .. }));
+            assert_eq!(session.snapshot().translation, before);
+        }
+
+        // Empty keys and invalid secret names are rejected with redacted outcomes.
+        let outcome = session.apply(UiIntent::SetProviderSecret {
+            slot: ProviderSlot::Primary,
+            secret_name: "translation_primary".into(),
+            api_key: SecretString::new(""),
+        });
+        assert!(matches!(outcome, IntentOutcome::SecretFailed { .. }));
+        assert_eq!(
+            session
+                .secrets_store()
+                .secrets()
+                .values
+                .get("translation_primary")
+                .map(SecretString::expose),
+            Some("sk-primary-canary")
+        );
+
+        // Removing backup never disables primary and keeps named secrets.
+        assert!(matches!(
+            session.apply(UiIntent::RemoveProviderConfig {
+                slot: ProviderSlot::Backup
+            }),
+            IntentOutcome::Saved { .. }
+        ));
+        assert_eq!(
+            session.snapshot().translation.providers.backup.readiness,
+            ProviderReadiness::NotConfigured
+        );
+        assert_eq!(
+            session.snapshot().translation.providers.primary.readiness,
+            ProviderReadiness::Ready
+        );
+        let reloaded = SettingsStore::load(&directory.path().join("settings.json"));
+        assert!(reloaded.settings().translation.providers.backup.is_none());
+        assert_eq!(
+            reloaded
+                .settings()
+                .translation
+                .providers
+                .primary
+                .as_ref()
+                .unwrap()
+                .model,
+            "gpt-translation"
+        );
+
+        // A failed settings write rolls the slot edit back atomically.
+        std::fs::write(directory.path().join("settings.json"), b"broken").unwrap();
+        let outcome = session.apply(UiIntent::RemoveProviderConfig {
+            slot: ProviderSlot::Primary,
+        });
+        assert!(matches!(outcome, IntentOutcome::Reverted { .. }));
+        assert_eq!(
+            session.snapshot().translation.providers.primary.readiness,
+            ProviderReadiness::Ready
+        );
+    }
+
+    #[test]
+    fn provider_secret_canary_never_enters_snapshot_outcome_debug_cli_or_logs() {
+        let (_directory, mut session) = session("canary");
+        const CANARY: &str = "sk-canary-7f3a9c1e5b2d48f0";
+        session.apply(UiIntent::SaveProviderConfig {
+            slot: ProviderSlot::Primary,
+            config: ProviderSettings {
+                secret: "translation_primary".into(),
+                ..openai_slot("https://api.openai.com/v1")
+            },
+        });
+        let outcome = session.apply(UiIntent::SetProviderSecret {
+            slot: ProviderSlot::Primary,
+            secret_name: "translation_primary".into(),
+            api_key: SecretString::new(CANARY),
+        });
+        assert!(outcome.is_applied());
+        assert_eq!(outcome.reason(), None);
+
+        let snapshot = session.snapshot();
+        let serialized = [
+            serde_json::to_string(&snapshot).unwrap(),
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&session.settings()).unwrap(),
+            format!("{snapshot:?}"),
+            format!("{outcome:?}"),
+            format!("{:?}", session.secrets_store()),
+            serde_json::to_string(&snapshot.logs).unwrap(),
+            serde_json::to_string(&snapshot.errors).unwrap(),
+        ]
+        .join("\n");
+        assert!(!serialized.contains(CANARY));
+
+        // Even formatting the secret-bearing intent itself is redacted, and
+        // no CLI command accepts an API key.
+        let intent = UiIntent::SetProviderSecret {
+            slot: ProviderSlot::Primary,
+            secret_name: "translation_primary".into(),
+            api_key: SecretString::new(CANARY),
+        };
+        assert!(!format!("{intent:?}").contains(CANARY));
+        assert!(parse_command(&["set-provider-secret", "primary", CANARY]).is_err());
+        assert!(parse_command(&["provider-secret", "primary", CANARY]).is_err());
+
+        // Plaintext storage is intentional only in secrets.json.
+        let secrets_json = std::fs::read_to_string(session.secrets_store().path()).unwrap();
+        assert!(secrets_json.contains(CANARY));
+        assert!(
+            !std::fs::read_to_string(session.store.path())
+                .unwrap()
+                .contains(CANARY)
+        );
+    }
+
+    #[test]
+    fn edited_openai_and_anthropic_providers_apply_on_next_translation_load() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn serve_once(response_body: &str) -> (String, std::thread::JoinHandle<(String, String)>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let body = response_body.to_owned();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let header_end = loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    bytes.extend_from_slice(&buffer[..read]);
+                    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+                let length: usize = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse().ok())
+                    .unwrap_or(0);
+                while bytes.len() < header_end + length {
+                    let read = stream.read(&mut buffer).unwrap();
+                    bytes.extend_from_slice(&buffer[..read]);
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                (
+                    headers,
+                    String::from_utf8(bytes[header_end..].to_vec()).unwrap(),
+                )
+            });
+            (base_url, handle)
+        }
+
+        let directory = TestDirectory::new("next-load");
+        let paths = crate::paths::AppPaths::under_root(directory.path().join("var"));
+        std::fs::create_dir_all(paths.prompts_dir.parent().unwrap()).unwrap();
+        copy_test_prompts(&paths.prompts_dir);
+        let mut session = UiSession::new(SettingsStore::load(&paths.settings_file));
+
+        // 1. OpenAI primary edited through the boundary, then loaded for self.
+        let (openai_url, openai_server) =
+            serve_once(r#"{"choices":[{"finish_reason":"stop","message":{"content":"hello"}}]}"#);
+        session.apply(UiIntent::SaveProviderConfig {
+            slot: ProviderSlot::Primary,
+            config: openai_slot(&openai_url),
+        });
+        session.apply(UiIntent::SetProviderSecret {
+            slot: ProviderSlot::Primary,
+            secret_name: "translation_primary".into(),
+            api_key: SecretString::new("sk-openai-next"),
+        });
+        let self_stage =
+            crate::translation_providers::load_translation_stage(&paths, "ko").unwrap();
+        let output = self_stage.translate("안녕하세요").unwrap();
+        assert_eq!(output.text, "hello");
+        assert_eq!(output.provider, ProviderSlot::Primary);
+        let (headers, body) = openai_server.join().unwrap();
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-openai-next")
+        );
+        assert!(body.contains("gpt-translation"));
+
+        // 2. Anthropic backup edited through the boundary, then loaded for peer.
+        let (anthropic_url, anthropic_server) =
+            serve_once(r#"{"stop_reason":"end_turn","content":[{"type":"text","text":"world"}]}"#);
+        session.apply(UiIntent::SaveProviderConfig {
+            slot: ProviderSlot::Backup,
+            config: anthropic_slot(&anthropic_url),
+        });
+        session.apply(UiIntent::SetProviderSecret {
+            slot: ProviderSlot::Backup,
+            secret_name: "translation_backup".into(),
+            api_key: SecretString::new("sk-anthropic-next"),
+        });
+        let peer_stage =
+            crate::translation_providers::load_peer_translation_stage(&paths, "ko").unwrap();
+        let output = peer_stage.translate("안녕하세요").unwrap();
+        assert_eq!(output.text, "world");
+        assert_eq!(output.provider, ProviderSlot::Backup);
+        let (headers, body) = anthropic_server.join().unwrap();
+        let lower = headers.to_ascii_lowercase();
+        assert!(lower.contains("x-api-key: sk-anthropic-next"));
+        assert!(lower.contains("anthropic-version:"));
+        assert!(body.contains("claude-translation"));
+    }
+
+    fn copy_test_prompts(target: &std::path::Path) {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/prompts");
+        std::fs::create_dir_all(target).unwrap();
+        for entry in std::fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+            }
+        }
     }
 }

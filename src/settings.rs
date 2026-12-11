@@ -3,17 +3,143 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::de::{DeserializeOwned, IntoDeserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::domain::{ComputeBackend, ModelKey};
+use crate::domain::{ComputeBackend, ModelKey, ProviderSlot};
 use crate::durable::atomic_write;
 use crate::locale::{DefaultTargets, UiLanguage};
 use crate::logging::LogMode;
 use crate::model_catalog::{ModelDefinition, ModelRole};
+use crate::secret::SecretString;
+use crate::translate::ProviderConfig;
+
+/// Maximum length of a named secret entry in `settings.json` / `secrets.json`.
+pub const MAX_SECRET_NAME_CHARS: usize = 128;
+
+/// Protocol spoken by one translation provider endpoint. The wire names match
+/// the existing `settings.json` values (`openai` and `anthropic`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderProtocol {
+    #[default]
+    #[serde(rename = "openai")]
+    OpenAiChatCompletions,
+    #[serde(rename = "anthropic")]
+    AnthropicMessages,
+}
+
+/// Nonsecret configuration of one translation provider slot. API keys are
+/// never stored here: `secret` names the entry in `secrets.json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderSettings {
+    pub protocol: ProviderProtocol,
+    pub base_url: String,
+    pub model: String,
+    pub max_tokens: u32,
+    pub timeout_ms: u64,
+    pub secret: String,
+}
+
+impl ProviderSettings {
+    /// Draft defaults for a slot, including its conventional secret entry name.
+    pub fn for_slot(slot: ProviderSlot) -> Self {
+        Self {
+            secret: slot.default_secret_name().to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Validate the nonsecret configuration and secret entry name by reusing
+    /// the adapter's own [`ProviderConfig`] rules (no network access).
+    pub fn validate(&self) -> Result<(), String> {
+        validate_secret_name(&self.secret)?;
+        let candidate = ProviderConfig::new(
+            self.protocol.into(),
+            self.base_url.trim(),
+            self.model.trim(),
+            // Only the field-validation path reads `api_key`; no real secret
+            // is needed to validate the nonsecret fields.
+            SecretString::new("nonsecret-validation"),
+            self.max_tokens,
+            Duration::from_millis(self.timeout_ms),
+        );
+        candidate.validate().map_err(str::to_owned)
+    }
+}
+
+impl Default for ProviderSettings {
+    fn default() -> Self {
+        Self {
+            protocol: ProviderProtocol::OpenAiChatCompletions,
+            base_url: String::new(),
+            model: String::new(),
+            max_tokens: 256,
+            timeout_ms: 10_000,
+            secret: String::new(),
+        }
+    }
+}
+
+impl From<ProviderProtocol> for crate::translate::TranslationProtocol {
+    fn from(protocol: ProviderProtocol) -> Self {
+        match protocol {
+            ProviderProtocol::OpenAiChatCompletions => Self::OpenAiChatCompletions,
+            ProviderProtocol::AnthropicMessages => Self::AnthropicMessages,
+        }
+    }
+}
+
+/// Primary and backup provider configurations. Each slot is optional and
+/// independent: removing or invalidating one never disables the other.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderSlots {
+    pub primary: Option<ProviderSettings>,
+    pub backup: Option<ProviderSettings>,
+}
+
+impl ProviderSlots {
+    pub fn get(&self, slot: ProviderSlot) -> Option<&ProviderSettings> {
+        match slot {
+            ProviderSlot::Primary => self.primary.as_ref(),
+            ProviderSlot::Backup => self.backup.as_ref(),
+        }
+    }
+
+    pub fn slot_mut(&mut self, slot: ProviderSlot) -> &mut Option<ProviderSettings> {
+        match slot {
+            ProviderSlot::Primary => &mut self.primary,
+            ProviderSlot::Backup => &mut self.backup,
+        }
+    }
+}
+
+/// Validate a `secrets.json` entry name. Existing identifier-like names are
+/// retained; surrounding whitespace, control characters, and unbounded names
+/// are rejected so hand-edited or typed mistakes surface honestly.
+pub fn validate_secret_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("no secret name is configured".into());
+    }
+    if name.trim() != name {
+        return Err("a secret name must not have surrounding whitespace".into());
+    }
+    if name.chars().count() > MAX_SECRET_NAME_CHARS {
+        return Err(format!(
+            "a secret name must be at most {MAX_SECRET_NAME_CHARS} characters"
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("a secret name must not contain control characters".into());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -175,6 +301,7 @@ pub struct TranslationSettings {
     pub enabled: bool,
     pub self_target_language: String,
     pub peer_target_language: String,
+    pub providers: ProviderSlots,
 }
 
 impl Default for TranslationSettings {
@@ -184,6 +311,7 @@ impl Default for TranslationSettings {
             enabled: false,
             self_target_language: targets.self_target,
             peer_target_language: targets.peer_target,
+            providers: ProviderSlots::default(),
         }
     }
 }
@@ -278,6 +406,14 @@ impl SettingsStore {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn is_writable(&self) -> bool {
+        self.writable
     }
 
     pub fn warning(&self) -> Option<&str> {
@@ -391,7 +527,7 @@ fn backup_invalid(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write(&backup, bytes)
 }
 
-fn preserve_unknown(saved: &mut Value, original: &Value) {
+pub(crate) fn preserve_unknown(saved: &mut Value, original: &Value) {
     if let (Value::Object(saved), Value::Object(original)) = (saved, original) {
         for (key, value) in original {
             match saved.get_mut(key) {
@@ -586,5 +722,117 @@ mod tests {
         store.save().unwrap();
         let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["future"]["answer"], 42);
+    }
+
+    #[test]
+    fn provider_settings_validate_with_provider_config_rules() {
+        let valid = ProviderSettings {
+            protocol: ProviderProtocol::AnthropicMessages,
+            base_url: "https://api.anthropic.com/v1".into(),
+            model: "claude-sonnet".into(),
+            max_tokens: 512,
+            timeout_ms: 5_000,
+            secret: "translation_primary".into(),
+        };
+        assert!(valid.validate().is_ok());
+
+        for (base_url, model, max_tokens, timeout_ms, secret) in [
+            ("", "m", 256, 10_000, "translation_primary"),
+            (
+                "http://example.com",
+                "m",
+                256,
+                10_000,
+                "translation_primary",
+            ),
+            (
+                "https://example.com/#frag",
+                "m",
+                256,
+                10_000,
+                "translation_primary",
+            ),
+            (
+                "https://example.com",
+                " ",
+                256,
+                10_000,
+                "translation_primary",
+            ),
+            ("https://example.com", "m", 0, 10_000, "translation_primary"),
+            ("https://example.com", "m", 256, 0, "translation_primary"),
+            ("https://example.com", "m", 256, 10_000, ""),
+            ("https://example.com", "m", 256, 10_000, " padded "),
+        ] {
+            let invalid = ProviderSettings {
+                base_url: base_url.into(),
+                model: model.into(),
+                max_tokens,
+                timeout_ms,
+                secret: secret.into(),
+                ..ProviderSettings::default()
+            };
+            assert!(invalid.validate().is_err(), "{invalid:?}");
+        }
+        assert!(
+            ProviderSettings::for_slot(ProviderSlot::Primary)
+                .secret
+                .eq("translation_primary")
+        );
+        assert!(
+            ProviderSettings::for_slot(ProviderSlot::Backup)
+                .secret
+                .eq("translation_backup")
+        );
+    }
+
+    #[test]
+    fn provider_slots_load_and_repair_independently() {
+        let directory = TestDirectory::new("provider-slots");
+        let path = directory.path().join("settings.json");
+        fs::write(
+            &path,
+            br#"{
+                "translation": {
+                    "providers": {
+                        "primary": {
+                            "protocol": "anthropic",
+                            "base_url": "https://primary.invalid",
+                            "model": "primary-model",
+                            "max_tokens": "not-a-number",
+                            "secret": "custom_primary"
+                        },
+                        "backup": {
+                            "protocol": "openai",
+                            "base_url": "https://backup.invalid",
+                            "model": "backup-model",
+                            "secret": "custom_backup"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let store = SettingsStore::load(&path);
+        assert!(store.warning().is_some());
+        let primary = store
+            .settings()
+            .translation
+            .providers
+            .primary
+            .as_ref()
+            .unwrap();
+        assert_eq!(primary.protocol, ProviderProtocol::AnthropicMessages);
+        assert_eq!(primary.max_tokens, 256);
+        assert_eq!(primary.secret, "custom_primary");
+        let backup = store
+            .settings()
+            .translation
+            .providers
+            .backup
+            .as_ref()
+            .unwrap();
+        assert_eq!(backup.protocol, ProviderProtocol::OpenAiChatCompletions);
+        assert_eq!(backup.secret, "custom_backup");
     }
 }

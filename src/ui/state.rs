@@ -16,12 +16,15 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use rune::{TextEdit, Waker, WindowHandle};
 
 use crate::application::{
-    CaptureEvent, MAX_MANUAL_TEXT_CHARS, ModelState, ProbeKind, ProbeReport, ProbeState, UiIntent,
-    UiSession, UiSnapshot,
+    CaptureEvent, MAX_MANUAL_TEXT_CHARS, ModelState, ProbeKind, ProbeReport, ProbeState,
+    ProviderSlotSnapshot, ProviderSlotsSnapshot, UiIntent, UiSession, UiSnapshot,
 };
 use crate::capture_runtime::CaptureClient;
+use crate::domain::ProviderSlot;
 use crate::logging::LogMode;
+use crate::secret::SecretString;
 use crate::self_output::ManualTextRequest;
+use crate::settings::{ProviderProtocol, ProviderSettings};
 
 /// Runs one probe off the UI thread. Injected by the composition root: the
 /// real binary supervises `hex-vrc-probe`, tests use an instant fake.
@@ -158,8 +161,64 @@ pub enum Menu {
     PeerVadModel,
     PeerVadBackend,
     PeerVadDevice,
+    PrimaryProviderProtocol,
+    BackupProviderProtocol,
     LogMode,
     UiLocale,
+}
+
+/// GUI-local editing draft for one translation provider slot. The nonsecret
+/// fields live only while the Settings window is open; `api_key` is a secure
+/// `TextEdit` cleared immediately after queueing a save and when Settings
+/// closes, and never enters `UiSnapshot`.
+pub struct ProviderDraft {
+    pub protocol: ProviderProtocol,
+    pub base_url: TextEdit,
+    pub model: TextEdit,
+    pub max_tokens: TextEdit,
+    pub timeout_ms: TextEdit,
+    pub secret_name: TextEdit,
+    pub api_key: TextEdit,
+    /// Set when a numeric field cannot be parsed as a positive integer so the
+    /// view can show a localized input hint without emitting a partial intent.
+    pub invalid_number: bool,
+}
+
+impl ProviderDraft {
+    fn from_settings(settings: &ProviderSettings) -> Self {
+        Self {
+            protocol: settings.protocol,
+            base_url: TextEdit::new(&settings.base_url),
+            model: TextEdit::new(&settings.model),
+            max_tokens: TextEdit::new(settings.max_tokens.to_string()),
+            timeout_ms: TextEdit::new(settings.timeout_ms.to_string()),
+            secret_name: TextEdit::new(&settings.secret),
+            api_key: TextEdit::new("").secure(),
+            invalid_number: false,
+        }
+    }
+
+    fn for_slot(slot: ProviderSlot) -> Self {
+        Self::from_settings(&ProviderSettings::for_slot(slot))
+    }
+
+    fn clear_secret(&mut self) {
+        self.api_key.replace_text("");
+    }
+
+    fn from_snapshot(snapshot: &ProviderSlotSnapshot, slot: ProviderSlot) -> Self {
+        match &snapshot.config {
+            Some(config) => Self::from_settings(config),
+            None => Self::for_slot(slot),
+        }
+    }
+}
+
+fn provider_drafts_from(providers: &ProviderSlotsSnapshot) -> [ProviderDraft; 2] {
+    [
+        ProviderDraft::from_snapshot(&providers.primary, ProviderSlot::Primary),
+        ProviderDraft::from_snapshot(&providers.backup, ProviderSlot::Backup),
+    ]
 }
 
 /// The Rune app's state: an application session behind a one-way boundary,
@@ -194,6 +253,10 @@ pub struct GuiState {
     /// never part of `UiSnapshot`; cleared only when the boundary accepts
     /// `SubmitManualText`, never on rejection.
     manual_draft: TextEdit,
+    /// GUI-local provider drafts for the Settings window. Synced once when
+    /// the window opens so later snapshot publications never clobber typing.
+    provider_drafts: [ProviderDraft; 2],
+    provider_drafts_synced: bool,
 }
 
 impl GuiState {
@@ -202,6 +265,7 @@ impl GuiState {
         let snapshot = session.snapshot();
         let mut manual_draft = TextEdit::new("");
         manual_draft.set_max_len(Some(MAX_MANUAL_TEXT_CHARS));
+        let provider_drafts = provider_drafts_from(&snapshot.translation.providers);
         Self {
             session,
             snapshot,
@@ -217,6 +281,8 @@ impl GuiState {
             capture: None,
             waker: None,
             manual_draft,
+            provider_drafts,
+            provider_drafts_synced: true,
         }
     }
 
@@ -437,6 +503,90 @@ impl GuiState {
         }
     }
 
+    /// The GUI-local editing draft for one provider slot.
+    pub fn provider_draft(&self, slot: ProviderSlot) -> &ProviderDraft {
+        &self.provider_drafts[slot.index()]
+    }
+
+    /// Mutable access for the Settings window's `TextInput::on_edit` bindings.
+    pub fn provider_draft_mut(&mut self, slot: ProviderSlot) -> &mut ProviderDraft {
+        &mut self.provider_drafts[slot.index()]
+    }
+
+    /// Initialize drafts from the published snapshot once when Settings opens.
+    /// While the window stays open, user edits are never overwritten by
+    /// unrelated snapshot publications from other windows.
+    pub(crate) fn sync_provider_drafts(&mut self) {
+        if !self.provider_drafts_synced {
+            self.provider_drafts = provider_drafts_from(&self.snapshot.translation.providers);
+            self.provider_drafts_synced = true;
+        }
+    }
+
+    /// Clear both transient API-key editors (used on Settings close and drop).
+    pub fn clear_provider_secrets(&mut self) {
+        for draft in &mut self.provider_drafts {
+            draft.clear_secret();
+        }
+    }
+
+    /// Queue a validated whole-slot save from the local draft. If a new API
+    /// key was typed, queue its secret write too and immediately wipe the
+    /// transient editor buffer — even before the boundary runs.
+    pub fn save_provider_draft(&mut self, slot: ProviderSlot) {
+        let intents = {
+            let draft = &mut self.provider_drafts[slot.index()];
+            let max_tokens = draft
+                .max_tokens
+                .text
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|v| *v > 0);
+            let timeout_ms = draft
+                .timeout_ms
+                .text
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|v| *v > 0);
+            let (Some(max_tokens), Some(timeout_ms)) = (max_tokens, timeout_ms) else {
+                draft.invalid_number = true;
+                return;
+            };
+            draft.invalid_number = false;
+            let config = ProviderSettings {
+                protocol: draft.protocol,
+                base_url: draft.base_url.text.trim().to_owned(),
+                model: draft.model.text.trim().to_owned(),
+                max_tokens,
+                timeout_ms,
+                secret: draft.secret_name.text.trim().to_owned(),
+            };
+            let mut intents = vec![UiIntent::SaveProviderConfig {
+                slot,
+                config: config.clone(),
+            }];
+            if !draft.api_key.text.is_empty() {
+                let api_key = SecretString::new(std::mem::take(&mut draft.api_key.text));
+                draft.api_key.replace_text("");
+                intents.push(UiIntent::SetProviderSecret {
+                    slot,
+                    secret_name: config.secret,
+                    api_key,
+                });
+            }
+            intents
+        };
+        self.outbox.extend(intents);
+    }
+
+    /// Queue removal of one slot's configuration and reset its local draft.
+    pub fn remove_provider_draft(&mut self, slot: ProviderSlot) {
+        self.emit(UiIntent::RemoveProviderConfig { slot });
+        self.provider_drafts[slot.index()] = ProviderDraft::for_slot(slot);
+    }
+
     pub fn open_menu(&self, window: WindowKey) -> Option<Menu> {
         self.open_menus[window.index()]
     }
@@ -475,6 +625,12 @@ impl GuiState {
         if let Some(index) = child_index(window) {
             self.child_handles[index] = None;
             self.close_menu(window);
+            if window == WindowKey::Settings {
+                // Never leave a typed plaintext key in a closed window's
+                // editing buffer, and re-sync nonsecret fields on next open.
+                self.clear_provider_secrets();
+                self.provider_drafts_synced = false;
+            }
         }
     }
 
@@ -515,8 +671,24 @@ impl GuiState {
     /// validated probe or preparation on its worker. Returns true when a new
     /// snapshot was published. Called from the app `poll` only.
     pub(crate) fn pump(&mut self) -> bool {
+        self.sync_provider_drafts();
         let mut changed = false;
+        // A provider slot's secret write is paired with its preceding config
+        // save: if that config save is rejected or reverted, the key must not
+        // be written even when an older valid config still exists on disk.
+        let mut provider_config_errors: [Option<String>; 2] = [None, None];
         for intent in std::mem::take(&mut self.outbox) {
+            if let UiIntent::SetProviderSecret { slot, .. } = &intent
+                && let Some(reason) = provider_config_errors[slot.index()].take()
+            {
+                self.session.reject_provider_secret(*slot, reason);
+                changed = true;
+                continue;
+            }
+            let saved_provider_slot = match &intent {
+                UiIntent::SaveProviderConfig { slot, .. } => Some(*slot),
+                _ => None,
+            };
             // A logging-mode change reaches the process logger only after its
             // settings transaction succeeded; the applier is the composition
             // root's narrow port, never view I/O. An application failure is
@@ -531,6 +703,18 @@ impl GuiState {
                 _ => None,
             };
             let outcome = self.session.apply(intent);
+            if let Some(slot) = saved_provider_slot {
+                provider_config_errors[slot.index()] = if outcome.is_applied() {
+                    None
+                } else {
+                    Some(
+                        outcome
+                            .reason()
+                            .unwrap_or("provider configuration could not be saved")
+                            .to_owned(),
+                    )
+                };
+            }
             if let Some(text) = manual_text
                 && outcome.is_applied()
             {
@@ -734,5 +918,6 @@ impl Drop for GuiState {
     /// signal-only.
     fn drop(&mut self) {
         self.prepare_cancel.store(true, Ordering::SeqCst);
+        self.clear_provider_secrets();
     }
 }

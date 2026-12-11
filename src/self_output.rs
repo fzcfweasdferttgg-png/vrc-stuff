@@ -1021,4 +1021,131 @@ mod tests {
         assert_eq!(output.overlay_config.locale, "ko");
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn portable_manual_processor_reloads_edited_settings_and_secrets() {
+        use crate::application::{UiIntent, UiSession};
+        use crate::domain::ProviderSlot;
+        use crate::paths::AppPaths;
+        use crate::secret::{SecretString, SecretsStore};
+        use crate::settings::{ProviderSettings, SettingsStore};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::path::Path;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "hex-vrc-manual-next-load-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths::under_root(root.join("var"));
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/prompts");
+        std::fs::create_dir_all(&paths.prompts_dir).unwrap();
+        for entry in std::fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), paths.prompts_dir.join(entry.file_name())).unwrap();
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let header_end = loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    bytes.extend_from_slice(&buffer[..read]);
+                    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+                let length: usize = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse().ok())
+                    .unwrap_or(0);
+                while bytes.len() < header_end + length {
+                    let read = stream.read(&mut buffer).unwrap();
+                    bytes.extend_from_slice(&buffer[..read]);
+                }
+                let body =
+                    r#"{"choices":[{"finish_reason":"stop","message":{"content":"translated"}}]}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                requests.push((
+                    headers,
+                    String::from_utf8(bytes[header_end..].to_vec()).unwrap(),
+                ));
+            }
+            requests
+        });
+
+        let mut session = UiSession::new(SettingsStore::load(&paths.settings_file))
+            .with_secrets_store(SecretsStore::load(&paths.secrets_file));
+        let save = |session: &mut UiSession, model: &str, key: &str| {
+            session.apply(UiIntent::SaveProviderConfig {
+                slot: ProviderSlot::Primary,
+                config: ProviderSettings {
+                    base_url: base_url.clone(),
+                    model: model.to_owned(),
+                    secret: "translation_primary".into(),
+                    ..ProviderSettings::default()
+                },
+            });
+            session.apply(UiIntent::SetProviderSecret {
+                slot: ProviderSlot::Primary,
+                secret_name: "translation_primary".into(),
+                api_key: SecretString::new(key),
+            });
+        };
+        save(&mut session, "manual-model-v1", "sk-manual-v1");
+        let mut processor = ManualTextProcessor::portable(paths, TranslationHistory::new());
+        let (first, _) = processor.handle(&ManualTextRequest {
+            text: "first".into(),
+            source_language: "ko".into(),
+            translation_target: Some("en".into()),
+        });
+        assert_eq!(first.translation.as_deref(), Some("translated"));
+
+        // Editing settings and secrets through the boundary is picked up by
+        // the very next manual submission without restarting the processor.
+        save(&mut session, "manual-model-v2", "sk-manual-v2");
+        let (second, _) = processor.handle(&ManualTextRequest {
+            text: "second".into(),
+            source_language: "ko".into(),
+            translation_target: Some("en".into()),
+        });
+        assert_eq!(second.translation.as_deref(), Some("translated"));
+
+        let requests = server.join().unwrap();
+        assert!(
+            requests[0]
+                .0
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-manual-v1")
+        );
+        assert!(requests[0].1.contains("manual-model-v1"));
+        assert!(
+            requests[1]
+                .0
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-manual-v2")
+        );
+        assert!(requests[1].1.contains("manual-model-v2"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

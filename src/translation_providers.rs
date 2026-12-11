@@ -18,55 +18,15 @@
 //!   and nothing is built (so no network access can follow) until at least
 //!   one usable provider exists.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize;
-
 use crate::paths::AppPaths;
 use crate::prompt::{InputChannel, PromptSet};
-use crate::secret::SecretsFile;
+use crate::secret::{SecretsFile, SecretsStore};
 use crate::self_pipeline::TranslationStage;
-use crate::settings::SettingsStore;
-use crate::translate::{ProviderConfig, TranslationProtocol, Translator};
-
-/// Translation provider settings read from the portable plaintext
-/// `settings.json` under `translation.providers`. API keys are never stored
-/// here; each provider names its entry in `secrets.json`.
-///
-/// Slots are deserialized independently: a typed-invalid slot lands in
-/// `problems` and never disables the other usable slot.
-#[derive(Clone, Debug, Default)]
-pub struct TranslationProviders {
-    pub primary: Option<ProviderSettings>,
-    pub backup: Option<ProviderSettings>,
-    pub problems: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default)]
-pub struct ProviderSettings {
-    pub protocol: String,
-    pub base_url: String,
-    pub model: String,
-    pub max_tokens: u32,
-    pub timeout_ms: u64,
-    pub secret: String,
-}
-
-impl Default for ProviderSettings {
-    fn default() -> Self {
-        Self {
-            protocol: "openai".into(),
-            base_url: String::new(),
-            model: String::new(),
-            max_tokens: 256,
-            timeout_ms: 10_000,
-            secret: String::new(),
-        }
-    }
-}
+use crate::settings::{ProviderSettings, SettingsStore};
+use crate::translate::{ProviderConfig, Translator};
 
 /// Translation policy shared by the self and peer stages: validated
 /// primary/backup providers from the portable settings/secrets files plus
@@ -96,16 +56,33 @@ pub enum OptionalProviders {
 /// Load providers without treating "none configured" as an error, so a
 /// diagnostics report can mark translation `skipped` instead of failing.
 pub fn load_optional_translation_providers(paths: &AppPaths) -> Result<OptionalProviders, String> {
-    let providers = translation_providers(&paths.settings_file)?;
-    let secrets = load_secrets(&paths.secrets_file)?;
-    let mut problems = providers.problems.clone();
+    let settings_store = SettingsStore::load(&paths.settings_file);
+    let secrets_store = SecretsStore::load(&paths.secrets_file);
+    if !settings_store.is_writable() {
+        return Err(settings_store
+            .warning()
+            .unwrap_or("settings could not be read")
+            .to_owned());
+    }
+    if !secrets_store.is_writable() {
+        return Err(secrets_store
+            .warning()
+            .unwrap_or("secrets could not be read")
+            .to_owned());
+    }
+    let providers = &settings_store.settings().translation.providers;
+    let secrets = secrets_store.secrets();
+    let mut problems = Vec::new();
+    if let Some(warning) = settings_store.warning() {
+        problems.push(format!("settings: {warning}"));
+    }
     let primary = select_provider(
         "primary",
         providers.primary.as_ref(),
-        &secrets,
+        secrets,
         &mut problems,
     );
-    let backup = select_provider("backup", providers.backup.as_ref(), &secrets, &mut problems);
+    let backup = select_provider("backup", providers.backup.as_ref(), secrets, &mut problems);
     if primary.is_none() && backup.is_none() {
         if problems.is_empty() {
             return Ok(OptionalProviders::NotConfigured);
@@ -242,101 +219,14 @@ fn select_provider(
     }
 }
 
-fn translation_providers(settings_file: &Path) -> Result<TranslationProviders, String> {
-    let bytes = match std::fs::read(settings_file) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(TranslationProviders::default());
-        }
-        Err(error) => return Err(format!("settings could not be read: {error}")),
-    };
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("settings JSON is invalid: {error}"))?;
-    let providers = value
-        .get("translation")
-        .and_then(|translation| translation.get("providers"));
-    Ok(providers.map_or_else(TranslationProviders::default, parse_providers))
-}
-
-/// Deserialize each provider slot independently so a typed-invalid slot is
-/// reported in `problems` without disabling the other slot.
-fn parse_providers(value: &serde_json::Value) -> TranslationProviders {
-    if !value.is_object() {
-        return TranslationProviders {
-            problems: vec!["translation.providers must be an object".into()],
-            ..TranslationProviders::default()
-        };
-    }
-    let mut problems = Vec::new();
-    let primary = parse_provider_slot(value, "primary", &mut problems);
-    let backup = parse_provider_slot(value, "backup", &mut problems);
-    TranslationProviders {
-        primary,
-        backup,
-        problems,
-    }
-}
-
-fn parse_provider_slot(
-    value: &serde_json::Value,
-    slot: &str,
-    problems: &mut Vec<String>,
-) -> Option<ProviderSettings> {
-    let slot_value = value.get(slot)?;
-    match serde_json::from_value::<ProviderSettings>(slot_value.clone()) {
-        Ok(settings) => Some(settings),
-        Err(error) => {
-            // serde_json's Display can quote the offending value. Settings
-            // are not a secret store, but users can paste a key into the
-            // wrong field, so diagnostics retain only the error category.
-            problems.push(format!(
-                "{slot}: invalid provider settings ({:?} at line {}, column {})",
-                error.classify(),
-                error.line(),
-                error.column()
-            ));
-            None
-        }
-    }
-}
-
-fn load_secrets(secrets_file: &Path) -> Result<SecretsFile, String> {
-    let bytes = match std::fs::read(secrets_file) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(SecretsFile::default());
-        }
-        Err(error) => return Err(format!("secrets could not be read: {error}")),
-    };
-    serde_json::from_slice(&bytes).map_err(|error| format!("secrets JSON is invalid: {error}"))
-}
-
-fn provider_config(
+/// Build and validate one provider configuration from typed settings and the
+/// plaintext secret map. Shared with the application snapshot so GUI readiness
+/// and runtime loading never disagree; performs no I/O and no network access.
+pub(crate) fn provider_config(
     settings: &ProviderSettings,
     secrets: &SecretsFile,
 ) -> Result<ProviderConfig, String> {
-    let protocol = match settings.protocol.trim().to_ascii_lowercase().as_str() {
-        "openai" | "openai-chat-completions" | "chat-completions" => {
-            TranslationProtocol::OpenAiChatCompletions
-        }
-        "anthropic" | "anthropic-messages" | "messages" => TranslationProtocol::AnthropicMessages,
-        other => return Err(format!("unknown translation protocol: {other}")),
-    };
-    if settings.base_url.trim().is_empty() {
-        return Err("base URL is empty".into());
-    }
-    if settings.model.trim().is_empty() {
-        return Err("model is empty".into());
-    }
-    if settings.max_tokens == 0 {
-        return Err("max_tokens must be positive".into());
-    }
-    if settings.timeout_ms == 0 {
-        return Err("timeout must be positive".into());
-    }
-    if settings.secret.trim().is_empty() {
-        return Err("no secret name is configured".into());
-    }
+    settings.validate()?;
     let api_key = secrets
         .values
         .get(&settings.secret)
@@ -354,9 +244,9 @@ fn provider_config(
         ));
     }
     Ok(ProviderConfig::new(
-        protocol,
-        settings.base_url.clone(),
-        settings.model.clone(),
+        settings.protocol.into(),
+        settings.base_url.trim(),
+        settings.model.trim(),
         api_key,
         settings.max_tokens,
         Duration::from_millis(settings.timeout_ms),
@@ -398,8 +288,10 @@ mod tests {
 
     use super::*;
     use crate::secret::SecretString;
+    use crate::settings::{ProviderProtocol, ProviderSlots};
+    use crate::translate::TranslationProtocol;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     struct TestRoot(PathBuf);
 
@@ -475,24 +367,35 @@ mod tests {
 
     #[test]
     fn provider_settings_use_defaults_and_named_secrets() {
-        let providers = parse_providers(&serde_json::json!({
-            "primary": {
-                "protocol": "openai",
-                "base_url": "https://primary.invalid",
-                "model": "primary-model",
-                "secret": "translation_primary"
-            },
-            "backup": {
-                "protocol": "anthropic",
-                "base_url": "https://backup.invalid",
-                "model": "backup-model",
-                "max_tokens": 99,
-                "timeout_ms": 5,
-                "secret": "translation_backup"
-            }
-        }));
-        assert!(providers.problems.is_empty());
-        let primary = providers.primary.unwrap();
+        let root = TestRoot::new("defaults");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        write_settings(
+            &paths,
+            &serde_json::json!({
+                "translation": {
+                    "providers": {
+                        "primary": {
+                            "protocol": "openai",
+                            "base_url": "https://primary.invalid",
+                            "model": "primary-model",
+                            "secret": "translation_primary"
+                        },
+                        "backup": {
+                            "protocol": "anthropic",
+                            "base_url": "https://backup.invalid",
+                            "model": "backup-model",
+                            "max_tokens": 99,
+                            "timeout_ms": 5,
+                            "secret": "translation_backup"
+                        }
+                    }
+                }
+            }),
+        );
+        let store = SettingsStore::load(&paths.settings_file);
+        assert!(store.warning().is_none());
+        let providers = &store.settings().translation.providers;
+        let primary = providers.primary.as_ref().unwrap();
         assert_eq!(primary.max_tokens, 256);
         assert_eq!(primary.timeout_ms, 10_000);
         let secrets = SecretsFile {
@@ -505,38 +408,52 @@ mod tests {
             ]),
             ..SecretsFile::default()
         };
-        let config = provider_config(&primary, &secrets).unwrap();
+        let config = provider_config(primary, &secrets).unwrap();
         assert_eq!(config.protocol, TranslationProtocol::OpenAiChatCompletions);
         assert_eq!(config.api_key.expose(), "sk-primary");
-        let backup = provider_config(&providers.backup.unwrap(), &secrets).unwrap();
+        let backup = provider_config(providers.backup.as_ref().unwrap(), &secrets).unwrap();
         assert_eq!(backup.protocol, TranslationProtocol::AnthropicMessages);
         assert_eq!(backup.max_tokens, 99);
         assert_eq!(backup.timeout, Duration::from_millis(5));
     }
 
     #[test]
-    fn a_typed_invalid_slot_does_not_disable_the_other_slot() {
-        let providers = parse_providers(&serde_json::json!({
-            "primary": {
-                "protocol": "openai",
-                "base_url": "https://primary.invalid",
-                "model": "primary-model",
-                "max_tokens": "not-a-number",
-                "secret": "translation_primary"
-            },
-            "backup": {
-                "protocol": "anthropic",
-                "base_url": "https://backup.invalid",
-                "model": "backup-model",
-                "secret": "translation_backup"
-            }
-        }));
-        assert!(providers.primary.is_none());
-        assert!(providers.backup.is_some());
-        assert_eq!(providers.problems.len(), 1);
-        assert!(providers.problems[0].contains("primary"));
-        assert!(providers.problems[0].contains("invalid provider settings"));
-        assert!(!providers.problems[0].contains("not-a-number"));
+    fn a_typed_invalid_field_is_repaired_without_disabling_the_other_slot() {
+        let root = TestRoot::new("typed-repair");
+        let paths = AppPaths::under_root(root.0.join("var"));
+        write_settings(
+            &paths,
+            &serde_json::json!({
+                "translation": {
+                    "providers": {
+                        "primary": {
+                            "protocol": "openai",
+                            "base_url": "https://primary.invalid",
+                            "model": "primary-model",
+                            "max_tokens": "not-a-number",
+                            "secret": "translation_primary"
+                        },
+                        "backup": {
+                            "protocol": "anthropic",
+                            "base_url": "https://backup.invalid",
+                            "model": "backup-model",
+                            "secret": "translation_backup"
+                        }
+                    }
+                }
+            }),
+        );
+        let store = SettingsStore::load(&paths.settings_file);
+        assert!(store.warning().is_some());
+        let providers = &store.settings().translation.providers;
+        let primary = providers.primary.as_ref().unwrap();
+        assert_eq!(primary.max_tokens, 256);
+        assert_eq!(primary.base_url, "https://primary.invalid");
+        assert_eq!(
+            providers.backup.as_ref().unwrap().protocol,
+            ProviderProtocol::AnthropicMessages
+        );
+        assert!(!format!("{:?}", store.warning()).contains("not-a-number"));
     }
 
     #[test]
@@ -549,31 +466,26 @@ mod tests {
         };
         let error = provider_config(&settings, &SecretsFile::default()).unwrap_err();
         assert!(error.contains("translation_primary"));
-        let settings = ProviderSettings {
-            protocol: "other".into(),
-            ..ProviderSettings::default()
-        };
+        let settings = ProviderSettings::default();
         assert!(provider_config(&settings, &SecretsFile::default()).is_err());
     }
 
     #[test]
     fn an_invalid_slot_never_disables_the_other_usable_provider() {
-        let providers = TranslationProviders {
+        let providers = ProviderSlots {
             primary: Some(ProviderSettings {
-                protocol: "other".into(),
-                base_url: "https://primary.invalid".into(),
+                base_url: "not a url".into(),
                 model: "primary-model".into(),
                 secret: "translation_primary".into(),
                 ..ProviderSettings::default()
             }),
             backup: Some(ProviderSettings {
-                protocol: "anthropic".into(),
+                protocol: ProviderProtocol::AnthropicMessages,
                 base_url: "https://backup.invalid".into(),
                 model: "backup-model".into(),
                 secret: "translation_backup".into(),
                 ..ProviderSettings::default()
             }),
-            problems: Vec::new(),
         };
         let secrets = SecretsFile {
             values: std::collections::BTreeMap::from([
@@ -600,7 +512,7 @@ mod tests {
         );
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("primary"));
-        assert!(problems[0].contains("unknown translation protocol"));
+        assert!(problems[0].contains("base URL is invalid"));
         assert!(!problems[0].contains("sk-primary"));
     }
 
@@ -615,8 +527,8 @@ mod tests {
                     "self_target_language": "en",
                     "providers": {
                         "primary": {
-                            "protocol": "other",
-                            "base_url": "https://primary.invalid",
+                            "protocol": "openai",
+                            "base_url": "",
                             "model": "primary-model",
                             "secret": "translation_primary"
                         },
@@ -712,10 +624,10 @@ mod tests {
                 "translation": {
                     "providers": {
                         "primary": {
-                            "protocol": "other",
+                            "protocol": "anthropic",
                             "base_url": "https://primary.invalid",
                             "model": "primary-model",
-                            "secret": "translation_primary"
+                            "secret": "missing_primary_secret"
                         }
                     }
                 }

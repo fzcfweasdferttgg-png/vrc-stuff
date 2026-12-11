@@ -1,4 +1,44 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
+
+/// One of the two ordered translation provider slots. Primary and backup are
+/// configured and validated independently: neither slot can disable the other.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderSlot {
+    Primary,
+    Backup,
+}
+
+impl ProviderSlot {
+    pub const ALL: [Self; 2] = [Self::Primary, Self::Backup];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Primary => 0,
+            Self::Backup => 1,
+        }
+    }
+
+    /// The default `secrets.json` entry name for this slot. Existing custom
+    /// secret names in settings remain untouched.
+    pub const fn default_secret_name(self) -> &'static str {
+        match self {
+            Self::Primary => "translation_primary",
+            Self::Backup => "translation_backup",
+        }
+    }
+}
+
+impl fmt::Display for ProviderSlot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Primary => formatter.write_str("primary"),
+            Self::Backup => formatter.write_str("backup"),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct ModelKey {

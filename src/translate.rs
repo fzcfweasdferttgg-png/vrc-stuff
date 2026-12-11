@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 use crate::prompt::{InputChannel, PeerRequestKind, PromptSet, build_user_message};
 use crate::secret::SecretString;
 
+pub use crate::domain::ProviderSlot;
+
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
@@ -93,6 +95,17 @@ impl ProviderConfig {
         }
         None
     }
+
+    /// Validate the full configuration without contacting the provider,
+    /// including endpoint scheme/host/fragment rules. Shared by runtime
+    /// attempts and settings transactions so a saved provider is always one
+    /// the adapter accepts.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(reason) = self.validation_error() {
+            return Err(reason);
+        }
+        endpoint(self).map(|_| ())
+    }
 }
 
 impl fmt::Debug for ProviderConfig {
@@ -106,21 +119,6 @@ impl fmt::Debug for ProviderConfig {
             .field("base_url", &"[omitted]")
             .field("api_key", &self.api_key)
             .finish()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProviderSlot {
-    Primary,
-    Backup,
-}
-
-impl fmt::Display for ProviderSlot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Primary => formatter.write_str("primary"),
-            Self::Backup => formatter.write_str("backup"),
-        }
     }
 }
 

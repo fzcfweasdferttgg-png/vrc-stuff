@@ -46,6 +46,9 @@ pub fn open_or_focus(state: &mut GuiState, tx: &mut Tx, window: WindowKey) {
         return;
     }
     let handle = tx.open_shared_window(child_spec(window));
+    if window == WindowKey::Settings {
+        state.sync_provider_drafts();
+    }
     state.register_child(window, handle);
 }
 

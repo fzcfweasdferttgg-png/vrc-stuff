@@ -28,6 +28,7 @@ use hex_vrc::model_catalog::{self, ModelDefinition};
 use hex_vrc::model_download::ModelProvider;
 use hex_vrc::paths::AppPaths;
 use hex_vrc::probe_client::{self, ProbeMode, ProbeRequest};
+use hex_vrc::secret::SecretsStore;
 use hex_vrc::self_output::{ManualTextProcessor, ProductionSelfOutput};
 use hex_vrc::settings::SettingsStore;
 use hex_vrc::transcribe::enumerate_devices;
@@ -66,7 +67,8 @@ fn main() -> ExitCode {
         }
     };
     let store = SettingsStore::load(&paths.settings_file);
-    let mut session = UiSession::new(store);
+    let mut session =
+        UiSession::new(store).with_secrets_store(SecretsStore::load(&paths.secrets_file));
     // The initial model inventory is file presence only: a present file is
     // `Unverified`, never `Verified` — verification happens only through an
     // explicit preparation.
