@@ -18,22 +18,25 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hex_vrc::application::{self, ModelState, ProbeKind, ProbeReport, UiSession};
+use hex_vrc::artifact::verify_file;
 use hex_vrc::asr_runtime::{AsrRuntimeConfig, AsrRuntimes, CatalogArtifacts, GgufEngineLoader};
-use hex_vrc::capture_runtime::{CaptureRuntime, native_capture_factory_with_history};
+use hex_vrc::capture_runtime::{CaptureRuntime, native_capture_factory_with_catalog};
 use hex_vrc::logging::Logging;
 use hex_vrc::model_catalog::{self, ModelDefinition};
 use hex_vrc::model_download::ModelProvider;
+use hex_vrc::model_import::{CatalogStore, GgufFilePicker, GgufRoleValidator, ImportOutcome};
+use hex_vrc::native_picker::Win32GgufPicker;
 use hex_vrc::paths::AppPaths;
 use hex_vrc::probe_client::{self, ProbeMode, ProbeRequest};
 use hex_vrc::secret::SecretsStore;
 use hex_vrc::self_output::{ManualTextProcessor, ProductionSelfOutput};
 use hex_vrc::settings::SettingsStore;
-use hex_vrc::transcribe::enumerate_devices;
+use hex_vrc::transcribe::{CpuGgufRoleValidator, enumerate_devices};
 use hex_vrc::translation_history::TranslationHistory;
-use hex_vrc::ui::{self, GuiState, PrepareExecutor, ProbeExecutor};
+use hex_vrc::ui::{self, GuiState, ImportExecutor, PrepareExecutor, ProbeExecutor};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -67,12 +70,16 @@ fn main() -> ExitCode {
         }
     };
     let store = SettingsStore::load(&paths.settings_file);
-    let mut session =
-        UiSession::new(store).with_secrets_store(SecretsStore::load(&paths.secrets_file));
+    // One owned imported-model catalog shared by the session, the single
+    // import worker, ASR resolution, and capture VAD loading — no globals.
+    let catalog = CatalogStore::load(&paths.catalog_file, &paths.models_dir);
+    let mut session = UiSession::new(store)
+        .with_secrets_store(SecretsStore::load(&paths.secrets_file))
+        .with_catalog_store(catalog.clone());
     // The initial model inventory is file presence only: a present file is
     // `Unverified`, never `Verified` — verification happens only through an
-    // explicit preparation.
-    session.publish_model_inventory(&model_inventory(&paths));
+    // explicit preparation or import.
+    session.publish_model_inventory(&model_inventory(&paths, &catalog));
     // Native CPU/Vulkan enumeration belongs to the composition root only;
     // the session and views receive the immutable device snapshot list.
     let devices = enumerate_devices().unwrap_or_else(|error| {
@@ -102,7 +109,10 @@ fn main() -> ExitCode {
     // self channel acquiring the same key shares the peer's loaded model
     // instead of duplicating it. Artifacts verify before they load.
     let runtimes = match AsrRuntimes::new(
-        Arc::new(CatalogArtifacts::new(paths.models_dir.clone())),
+        Arc::new(CatalogArtifacts::with_catalog(
+            paths.models_dir.clone(),
+            catalog.clone(),
+        )),
         Arc::new(GgufEngineLoader),
         AsrRuntimeConfig::default(),
     ) {
@@ -129,7 +139,12 @@ fn main() -> ExitCode {
     // window only sees the client. Dropping the runtime after `app.run()`
     // joins the worker and shuts down the overlay, so nothing outlives it.
     let (capture, capture_client) = match CaptureRuntime::with_output(
-        native_capture_factory_with_history(paths.clone(), runtimes, history),
+        native_capture_factory_with_catalog(
+            paths.clone(),
+            runtimes,
+            history,
+            Some(catalog.clone()),
+        ),
         manual,
         output,
     ) {
@@ -142,7 +157,12 @@ fn main() -> ExitCode {
 
     let mut state = GuiState::new(session)
         .with_probe_executor(probe_executor(paths.clone()))
-        .with_prepare_executor(prepare_executor(paths.clone()))
+        .with_prepare_executor(prepare_executor(paths.clone(), catalog.clone()))
+        .with_import_executor(import_executor(
+            catalog,
+            Arc::new(Win32GgufPicker),
+            Arc::new(CpuGgufRoleValidator),
+        ))
         .with_capture_client(capture_client);
     if let Some(logging) = &logging {
         let logging = Arc::clone(logging);
@@ -211,8 +231,8 @@ fn run_commands(mut session: UiSession, commands: &[String]) -> ExitCode {
 /// `var/models` directory. Presence is honestly `Unverified`: only an
 /// explicit preparation that passes exact size + SHA-256 verification may
 /// publish `Verified`.
-fn model_inventory(paths: &AppPaths) -> Vec<(String, ModelState)> {
-    model_catalog::DEFINITIONS
+fn model_inventory(paths: &AppPaths, catalog: &CatalogStore) -> Vec<(String, ModelState)> {
+    let mut inventory: Vec<(String, ModelState)> = model_catalog::DEFINITIONS
         .iter()
         .map(|definition| {
             let state = if definition.installed_path(&paths.models_dir).is_file() {
@@ -222,26 +242,66 @@ fn model_inventory(paths: &AppPaths) -> Vec<(String, ModelState)> {
             };
             (definition.id.as_str().to_owned(), state)
         })
-        .collect()
+        .collect();
+    inventory.extend(catalog.inventory());
+    inventory
 }
 
-/// The real model preparation executor: the existing catalog preparation —
-/// Hugging Face at the pinned revision, staged download, exact byte count and
-/// SHA-256 verification, atomic promotion — run on the GUI's worker thread
-/// with its cancellation flag. ModelScope mappings remain unavailable, so no
-/// provider choice is offered here. The failure string is the download
-/// layer's sanitized reason.
-fn prepare_executor(paths: AppPaths) -> PrepareExecutor {
+/// The real model preparation executor: built-ins download from Hugging Face
+/// at the pinned revision; imported models only re-verify their local bytes
+/// against the recorded size + SHA-256 and never touch the network.
+fn prepare_executor(
+    paths: AppPaths,
+    catalog: hex_vrc::model_import::SharedCatalog,
+) -> PrepareExecutor {
     Arc::new(move |id: &str, cancelled: &AtomicBool| {
-        let definition =
-            ModelDefinition::by_id(id).ok_or_else(|| format!("unknown model: {id}"))?;
-        model_catalog::prepare(
-            definition,
-            ModelProvider::HuggingFace,
-            &paths.models_dir,
+        if let Some(definition) = ModelDefinition::by_id(id) {
+            return model_catalog::prepare(
+                definition,
+                ModelProvider::HuggingFace,
+                &paths.models_dir,
+                cancelled,
+            )
+            .map(|_| ());
+        }
+        let record = catalog
+            .find(id)
+            .ok_or_else(|| format!("unknown model: {id}"))?;
+        let path = record.installed_path(&paths.models_dir);
+        if !path.is_file() {
+            return Err("the imported model file is missing; re-import the GGUF file".to_owned());
+        }
+        verify_file(&path, &record.spec(), cancelled)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// The real GGUF import executor: the injected native picker port chooses the
+/// source file on the worker thread, then the shared catalog streams, hashes,
+/// validates the role on CPU, atomically promotes, re-verifies, and saves.
+fn import_executor(
+    catalog: hex_vrc::model_import::SharedCatalog,
+    picker: Arc<dyn GgufFilePicker>,
+    validator: Arc<dyn GgufRoleValidator>,
+) -> ImportExecutor {
+    Arc::new(move |role, name, cancelled| {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(ImportOutcome::Cancelled);
+        }
+        let Some(source) = picker.pick_gguf(role)? else {
+            return Ok(ImportOutcome::Cancelled);
+        };
+        catalog.import(
+            &hex_vrc::model_import::ImportRequest {
+                source: &source,
+                role,
+                name,
+                imported_at: &jiff::Timestamp::now().to_string(),
+            },
+            validator.as_ref(),
             cancelled,
         )
-        .map(|_| ())
     })
 }
 

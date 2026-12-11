@@ -12,6 +12,7 @@ pub struct AppPaths {
     pub overlay_dir: PathBuf,
     pub settings_file: PathBuf,
     pub secrets_file: PathBuf,
+    pub catalog_file: PathBuf,
     pub models_dir: PathBuf,
     pub logs_dir: PathBuf,
 }
@@ -45,6 +46,7 @@ impl AppPaths {
             installation_root,
             settings_file: user.join("settings.json"),
             secrets_file: user.join("secrets.json"),
+            catalog_file: user.join("model_catalog.json"),
             models_dir: root.join("models"),
             logs_dir: root.join("logs"),
         }
@@ -66,6 +68,10 @@ mod tests {
         assert_eq!(
             paths.secrets_file,
             Path::new("P:/app/var/data_user/secrets.json")
+        );
+        assert_eq!(
+            paths.catalog_file,
+            Path::new("P:/app/var/data_user/model_catalog.json")
         );
         assert_eq!(paths.models_dir, Path::new("P:/app/var/models"));
         assert_eq!(paths.logs_dir, Path::new("P:/app/var/logs"));

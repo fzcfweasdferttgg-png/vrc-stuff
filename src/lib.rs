@@ -11,6 +11,9 @@ pub mod locale;
 pub mod logging;
 pub mod model_catalog;
 pub mod model_download;
+pub mod model_import;
+#[cfg(all(feature = "gui", windows))]
+pub mod native_picker;
 pub mod osc_chatbox;
 pub mod overlay;
 pub mod overlay_bridge;

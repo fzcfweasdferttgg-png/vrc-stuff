@@ -66,7 +66,8 @@ use transcribe_cpp::CancelToken;
 
 use crate::artifact::{ArtifactSpec, verify_file};
 use crate::domain::ModelKey;
-use crate::model_catalog::{ModelDefinition, ModelRole};
+use crate::model_catalog::{ModelRole, resolve_artifact};
+use crate::model_import::SharedCatalog;
 use crate::resample::TARGET_SAMPLE_RATE;
 use crate::runtime::{CancelToken as OwnerCancelToken, Job, JobOutcome, SingleOwner, SubmitError};
 use crate::self_pipeline::SpeechTranscriber;
@@ -179,29 +180,41 @@ pub trait AsrEngineLoader: Send + Sync {
     fn load(&self, path: &Path, backend: &BackendSelection) -> Result<Engine, String>;
 }
 
-/// The production catalog adapter: artifact ids are [`ModelDefinition`] ids
-/// and files live under the portable `var/models` tree.
+/// The production catalog adapter: artifact ids are built-in
+/// [`ModelDefinition`](crate::model_catalog::ModelDefinition) ids or imported [`crate::model_import::ImportedModel`] ids in the injected
+/// shared catalog, and files live under the portable `var/models` tree.
 pub struct CatalogArtifacts {
     models_dir: PathBuf,
+    catalog: Option<SharedCatalog>,
 }
 
 impl CatalogArtifacts {
     pub fn new(models_dir: impl Into<PathBuf>) -> Self {
         Self {
             models_dir: models_dir.into(),
+            catalog: None,
+        }
+    }
+
+    /// Built-ins plus the shared imported-model catalog owned by the root.
+    pub fn with_catalog(models_dir: impl Into<PathBuf>, catalog: SharedCatalog) -> Self {
+        Self {
+            models_dir: models_dir.into(),
+            catalog: Some(catalog),
         }
     }
 }
 
 impl AsrArtifactCatalog for CatalogArtifacts {
     fn resolve(&self, artifact: &str) -> Result<AsrArtifact, String> {
-        let definition = ModelDefinition::by_id(artifact)
-            .filter(|definition| definition.role == ModelRole::Asr)
-            .ok_or_else(|| format!("unknown ASR model artifact: {artifact}"))?;
-        Ok(AsrArtifact {
-            path: definition.installed_path(&self.models_dir),
-            spec: definition.spec(),
-        })
+        let (path, spec) = resolve_artifact(
+            self.catalog.as_deref(),
+            &self.models_dir,
+            artifact,
+            ModelRole::Asr,
+        )
+        .map_err(|error| format!("unknown ASR model artifact: {error}"))?;
+        Ok(AsrArtifact { path, spec })
     }
 }
 
@@ -1917,5 +1930,45 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn catalog_artifacts_resolve_imported_models_with_exact_spec() {
+        struct Allow;
+        impl crate::model_import::GgufRoleValidator for Allow {
+            fn validate_role(&self, _: &Path, _: ModelRole, _: &AtomicBool) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("hex-vrc-asr-import-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("secret-source.gguf");
+        let bytes = b"GGUF-imported-asr-weights";
+        std::fs::write(&source, bytes).unwrap();
+        let catalog =
+            crate::model_import::CatalogStore::load(root.join("catalog.json"), root.join("models"));
+        let outcome = catalog
+            .import(
+                &crate::model_import::ImportRequest {
+                    source: &source,
+                    role: ModelRole::Asr,
+                    name: "Imported ASR",
+                    imported_at: "2026-12-11T00:00:00Z",
+                },
+                &Allow,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let record = outcome.record().unwrap().clone();
+        let artifacts = CatalogArtifacts::with_catalog(root.join("models"), catalog.clone());
+        let resolved = artifacts.resolve(&record.id).unwrap();
+        assert_eq!(resolved.path, record.installed_path(&root.join("models")));
+        assert_eq!(resolved.spec.bytes, bytes.len() as u64);
+        assert_eq!(resolved.spec.sha256, format!("{:x}", Sha256::digest(bytes)));
+        assert!(artifacts.resolve("silero-vad-v6.2").is_err());
+        assert!(artifacts.resolve("missing").is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

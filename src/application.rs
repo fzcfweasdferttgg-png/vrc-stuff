@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{AudioSource, ComputeBackend, DeviceSummary, ProviderSlot};
 use crate::locale::UiLanguage;
 use crate::logging::LogMode;
-use crate::model_catalog::ModelDefinition;
 pub use crate::model_catalog::ModelRole;
+use crate::model_catalog::{ModelDefinition, resolve_artifact};
+use crate::model_import::{ImportOutcome, SharedCatalog, validate_import_name};
 use crate::secret::{SecretString, SecretsStore, sibling_secrets_path};
 use crate::settings::{
     ModelAssignment, ProviderSettings, Settings, SettingsStore, validate_device_id,
@@ -476,16 +477,20 @@ pub enum ModelState {
     Failed(String),
 }
 
-/// One catalog model as the Model catalog window renders it. The definition
-/// fields (id, role, exact byte size) come from the pinned catalog; the state
-/// is the session's honest knowledge about the installed artifact.
+/// One catalog model as the Model catalog window renders it. Built-ins come
+/// from the pinned definitions; imported entries come from the shared catalog.
+/// The state is the session's honest knowledge about the installed artifact.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ModelEntry {
-    /// Stable catalog id (`model_catalog::ModelId::as_str`).
+    /// Stable catalog id (`ModelId::as_str` or content-derived imported id).
     pub id: String,
+    /// Display name (built-in technical name or user-chosen imported name).
+    pub name: String,
     pub role: ModelRole,
     /// The exact pinned byte count of the artifact.
     pub bytes: u64,
+    /// `true` for the two pinned download definitions, `false` for imports.
+    pub builtin: bool,
     pub state: ModelState,
 }
 
@@ -496,11 +501,40 @@ fn initial_model_entries() -> Vec<ModelEntry> {
         .iter()
         .map(|definition| ModelEntry {
             id: definition.id.as_str().to_owned(),
+            name: builtin_display_name(definition.id.as_str()).to_owned(),
             role: definition.role,
             bytes: definition.bytes,
+            builtin: true,
             state: ModelState::Unknown,
         })
         .collect()
+}
+
+/// Canonical technical display name for the two pinned definitions.
+pub fn builtin_display_name(id: &str) -> &str {
+    match id {
+        "whisper-large-v3-turbo" => "Whisper large-v3-turbo",
+        "silero-vad-v6.2" => "Silero VAD 6.2",
+        other => other,
+    }
+}
+
+/// In-flight or completed outcome of an explicit GGUF import. Carries no
+/// source path or filename.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImportState {
+    #[default]
+    Idle,
+    Importing {
+        role: ModelRole,
+        name: String,
+    },
+    Imported {
+        id: String,
+        already_exists: bool,
+    },
+    Failed(String),
 }
 
 /// The typed result of applying one [`UiIntent`].
@@ -568,6 +602,11 @@ pub struct UiSnapshot {
     pub transcripts: Vec<TranscriptEntry>,
     pub errors: Vec<UiError>,
     pub models: Vec<ModelEntry>,
+    /// Honest in-flight or completed explicit GGUF import state.
+    pub import: ImportState,
+    /// Read-only fallback warning when the imported catalog file could not be
+    /// loaded safely; never contains file contents or source paths.
+    pub catalog_warning: Option<String>,
     pub probe: ProbeState,
     pub logs: Vec<LogEntry>,
     /// Honest in-flight state of the manual self-text composer. The draft
@@ -580,6 +619,14 @@ pub struct UiSnapshot {
     pub secrets_warning: Option<String>,
     /// Typed result of the most recently applied intent.
     pub last_outcome: Option<IntentOutcome>,
+}
+
+impl UiSnapshot {
+    /// Whether a model download/re-verification or GGUF import is in flight.
+    pub fn import_is_busy(&self) -> bool {
+        matches!(self.import, ImportState::Importing { .. })
+            || self.models.iter().any(|m| m.state == ModelState::Preparing)
+    }
 }
 
 /// One typed command from any frontend.
@@ -669,6 +716,14 @@ pub enum UiIntent {
     PrepareModel {
         id: String,
     },
+    /// Explicitly import a user-picked GGUF into `var/models` as `role` with
+    /// the chosen display `name`. The native file picker runs in the
+    /// composition root's worker port; no path travels in the intent or
+    /// snapshot. Shares the one-job bound with [`UiIntent::PrepareModel`].
+    ImportGguf {
+        role: ModelRole,
+        name: String,
+    },
     RunProbe {
         kind: ProbeKind,
     },
@@ -694,6 +749,8 @@ pub struct UiSession {
     transcripts: VecDeque<TranscriptEntry>,
     errors: VecDeque<UiError>,
     models: Vec<ModelEntry>,
+    catalog: Option<SharedCatalog>,
+    import: ImportState,
     devices: Vec<DeviceSummary>,
     probe: ProbeState,
     logs: VecDeque<LogEntry>,
@@ -719,6 +776,8 @@ impl UiSession {
             transcripts: VecDeque::new(),
             errors: VecDeque::new(),
             models: initial_model_entries(),
+            catalog: None,
+            import: ImportState::Idle,
             devices: Vec::new(),
             probe: ProbeState::Idle,
             logs: VecDeque::new(),
@@ -733,6 +792,53 @@ impl UiSession {
     pub fn with_secrets_store(mut self, secrets_store: SecretsStore) -> Self {
         self.secrets_store = secrets_store;
         self
+    }
+
+    /// Inject the shared imported-model catalog owned by the composition root.
+    pub fn with_catalog_store(mut self, catalog: SharedCatalog) -> Self {
+        self.catalog = Some(catalog);
+        self.sync_catalog_models();
+        self
+    }
+
+    /// Re-read imported records from the shared catalog, preserving the honest
+    /// state already tracked for each known id and adding new imports as
+    /// `Unknown` until an inventory or import completion reports them.
+    fn sync_catalog_models(&mut self) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        for record in catalog.records() {
+            if let Some(entry) = self.models.iter_mut().find(|entry| entry.id == record.id) {
+                entry.name = record.name;
+                entry.role = record.role;
+                entry.bytes = record.bytes;
+                entry.builtin = false;
+            } else {
+                self.models.push(ModelEntry {
+                    id: record.id,
+                    name: record.name,
+                    role: record.role,
+                    bytes: record.bytes,
+                    builtin: false,
+                    state: ModelState::Unknown,
+                });
+            }
+        }
+    }
+
+    fn model_for_role(&self, id: &str, role: ModelRole) -> Result<(), String> {
+        if let Some(definition) = ModelDefinition::by_id(id) {
+            if definition.role != role {
+                return Err(format!("{id} is not {} model", role.article_noun()));
+            }
+            return Ok(());
+        }
+        if let Some(catalog) = &self.catalog {
+            catalog.for_role(id, role).map(|_| ())
+        } else {
+            Err(format!("unknown model: {id}"))
+        }
     }
 
     /// Read-only access to the plaintext secrets store for composition roots
@@ -773,6 +879,8 @@ impl UiSession {
             transcripts: self.transcripts.iter().cloned().collect(),
             errors: self.errors.iter().cloned().collect(),
             models: self.models.clone(),
+            import: self.import.clone(),
+            catalog_warning: self.catalog.as_ref().and_then(|catalog| catalog.warning()),
             probe: self.probe.clone(),
             logs: self.logs.iter().cloned().collect(),
             manual_text: self.manual_text,
@@ -887,6 +995,7 @@ impl UiSession {
             UiIntent::Start => self.start(&intent),
             UiIntent::Stop => self.stop(&intent),
             UiIntent::PrepareModel { id } => self.prepare_model(id, &intent),
+            UiIntent::ImportGguf { role, name } => self.import_gguf(*role, name, &intent),
             UiIntent::RunProbe { kind } => self.run_probe(*kind, &intent),
             UiIntent::ClearTranscripts => {
                 self.transcripts.clear();
@@ -1009,8 +1118,8 @@ impl UiSession {
         let normalized = match model {
             // `None` resolves to the role's pinned default model.
             None => None,
-            Some(id) => match ModelDefinition::for_role(&id, role) {
-                Ok(definition) => Some(definition.id.as_str().to_owned()),
+            Some(id) => match self.model_for_role(&id, role) {
+                Ok(()) => Some(id),
                 Err(reason) => {
                     return IntentOutcome::Rejected {
                         intent: intent.clone(),
@@ -1184,7 +1293,20 @@ impl UiSession {
                     reason: format!("select a {name} source language before starting"),
                 };
             }
-            if enabled && let Err(reason) = channel.assignment.validate(ModelRole::Asr) {
+            if enabled
+                && let Err(reason) = channel
+                    .assignment
+                    .validate_with(ModelRole::Asr, |id, role| self.model_for_role(id, role))
+            {
+                return IntentOutcome::Rejected {
+                    intent: intent.clone(),
+                    reason: format!("invalid {name} ASR assignment: {reason}"),
+                };
+            }
+            if enabled
+                && let Some(id) = &channel.assignment.model
+                && let Err(reason) = self.installed_model_check(id, ModelRole::Asr)
+            {
                 return IntentOutcome::Rejected {
                     intent: intent.clone(),
                     reason: format!("invalid {name} ASR assignment: {reason}"),
@@ -1195,7 +1317,19 @@ impl UiSession {
             (self.self_enabled, &self.settings.vad.self_channel, "self"),
             (self.peer_enabled, &self.settings.vad.peer_channel, "peer"),
         ] {
-            if enabled && let Err(reason) = assignment.validate(ModelRole::Vad) {
+            if enabled
+                && let Err(reason) = assignment
+                    .validate_with(ModelRole::Vad, |id, role| self.model_for_role(id, role))
+            {
+                return IntentOutcome::Rejected {
+                    intent: intent.clone(),
+                    reason: format!("invalid {name} VAD assignment: {reason}"),
+                };
+            }
+            if enabled
+                && let Some(id) = &assignment.model
+                && let Err(reason) = self.installed_model_check(id, ModelRole::Vad)
+            {
                 return IntentOutcome::Rejected {
                     intent: intent.clone(),
                     reason: format!("invalid {name} VAD assignment: {reason}"),
@@ -1295,6 +1429,7 @@ impl UiSession {
             .models
             .iter()
             .any(|entry| entry.state == ModelState::Preparing)
+            || matches!(self.import, ImportState::Importing { .. })
         {
             return IntentOutcome::Rejected {
                 intent: intent.clone(),
@@ -1307,6 +1442,128 @@ impl UiSession {
         IntentOutcome::Applied {
             intent: intent.clone(),
         }
+    }
+
+    /// Reject a saved imported model whose file has gone missing before the
+    /// pipeline transitions to `Starting`, so capture never substitutes or
+    /// silently ignores the missing selection. Built-ins keep their existing
+    /// preparation behavior.
+    fn installed_model_check(&self, id: &str, role: ModelRole) -> Result<(), String> {
+        let Some(catalog) = &self.catalog else {
+            return Ok(());
+        };
+        let Some(record) = catalog.find(id) else {
+            return Ok(());
+        };
+        if record.role != role {
+            return Err(format!("{id} is not {} model", role.article_noun()));
+        }
+        let (path, _) = resolve_artifact(Some(catalog), catalog.models_dir(), id, role)?;
+        if path.is_file() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the imported {} model file is missing; re-import it in Model catalog",
+                role.label()
+            ))
+        }
+    }
+
+    /// Validate an explicit GGUF import request. The native file picker and
+    /// CPU role validation run on the composition root's single model worker;
+    /// at most one preparation or import may be in flight at a time.
+    fn import_gguf(&mut self, role: ModelRole, name: &str, intent: &UiIntent) -> IntentOutcome {
+        let Some(catalog) = &self.catalog else {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "the model catalog is not wired in this build".to_owned(),
+            };
+        };
+        if !catalog.is_writable() {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason:
+                    "the model catalog could not be read safely; refusing to overwrite the file"
+                        .to_owned(),
+            };
+        }
+        if self
+            .models
+            .iter()
+            .any(|entry| entry.state == ModelState::Preparing)
+            || matches!(self.import, ImportState::Importing { .. })
+        {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "a model preparation is already running".to_owned(),
+            };
+        }
+        let normalized = match validate_import_name(name) {
+            Ok(name) => name,
+            Err(reason) => {
+                return IntentOutcome::Rejected {
+                    intent: intent.clone(),
+                    reason,
+                };
+            }
+        };
+        self.import = ImportState::Importing {
+            role,
+            name: normalized,
+        };
+        IntentOutcome::Applied {
+            intent: intent.clone(),
+        }
+    }
+
+    /// Complete the running import with the worker's sanitized result and
+    /// refresh the catalog entries from the shared store. Stale completions
+    /// with no import in flight are ignored.
+    pub fn finish_model_import(&mut self, result: Result<ImportOutcome, String>) {
+        if !matches!(self.import, ImportState::Importing { .. }) {
+            return;
+        }
+        self.sync_catalog_models();
+        match result {
+            Ok(outcome) => {
+                if let Some(record) = outcome.record() {
+                    let id = record.id.clone();
+                    let already_exists = matches!(outcome, ImportOutcome::AlreadyExists(_));
+                    let present = record.installed_path(self.catalog_models_dir()).is_file();
+                    if let Some(entry) = self.models.iter_mut().find(|entry| entry.id == id) {
+                        match outcome {
+                            // A fresh import re-verified the destination bytes.
+                            ImportOutcome::Imported(_) => entry.state = ModelState::Verified,
+                            // A duplicate only hashed the source; never claim
+                            // the installed copy is verified from that alone.
+                            ImportOutcome::AlreadyExists(_)
+                                if entry.state == ModelState::Unknown =>
+                            {
+                                entry.state = if present {
+                                    ModelState::Unverified
+                                } else {
+                                    ModelState::NotInstalled
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.import = ImportState::Imported { id, already_exists };
+                } else {
+                    self.import = ImportState::Idle;
+                }
+            }
+            Err(reason) => {
+                self.import = ImportState::Failed(reason);
+            }
+        }
+        self.revision += 1;
+    }
+
+    fn catalog_models_dir(&self) -> &std::path::Path {
+        self.catalog
+            .as_ref()
+            .map_or_else(|| std::path::Path::new(""), |catalog| catalog.models_dir())
     }
 
     /// Publish the composition root's model inventory. The root inspects
@@ -3169,5 +3426,169 @@ mod tests {
                 std::fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
             }
         }
+    }
+
+    struct AllowAllRoles;
+
+    impl crate::model_import::GgufRoleValidator for AllowAllRoles {
+        fn validate_role(
+            &self,
+            _path: &Path,
+            _role: ModelRole,
+            _cancelled: &std::sync::atomic::AtomicBool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn imported_models_assign_in_settings_and_missing_files_fail_before_capture() {
+        let (directory, mut session) = session("imported-settings");
+        let secret_dir = directory.path().join("canary-secret-dir");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let source = secret_dir.join("canary-source.gguf");
+        std::fs::write(&source, b"GGUF-imported-settings").unwrap();
+        let catalog = crate::model_import::CatalogStore::load(
+            directory.path().join("model_catalog.json"),
+            directory.path().join("models"),
+        );
+        let imported = catalog
+            .import(
+                &crate::model_import::ImportRequest {
+                    source: &source,
+                    role: ModelRole::Asr,
+                    name: "Custom ASR",
+                    imported_at: "2026-12-11T00:00:00Z",
+                },
+                &AllowAllRoles,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        let id = imported.record().unwrap().id.clone();
+        session = session.with_catalog_store(catalog.clone());
+        session.publish_model_inventory(&catalog.inventory());
+
+        // Settings assignment accepts imported ids for the right role only.
+        assert!(
+            session
+                .apply(UiIntent::SetAsrModel {
+                    source: AudioSource::SelfSource,
+                    model: Some(id.clone()),
+                })
+                .is_applied()
+        );
+        assert!(
+            session
+                .apply(UiIntent::SetAsrModel {
+                    source: AudioSource::Peer,
+                    model: Some(id.clone()),
+                })
+                .is_applied()
+        );
+        assert!(
+            !session
+                .apply(UiIntent::SetVadModel {
+                    source: AudioSource::SelfSource,
+                    model: Some(id.clone()),
+                })
+                .is_applied()
+        );
+
+        // Starting with the verified installed file transitions to Starting.
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::SelfSource,
+            language: Some("en".into()),
+        });
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::Peer,
+            language: Some("ko".into()),
+        });
+        assert!(matches!(
+            session.apply(UiIntent::Start),
+            IntentOutcome::Applied { .. }
+        ));
+        session.apply(UiIntent::Stop);
+        session.apply_capture_event(CaptureEvent::Stopped);
+
+        // Deleting the imported file keeps it visible honestly but fails
+        // clearly before capture; no substitute model is chosen.
+        std::fs::remove_file(
+            catalog
+                .find(&id)
+                .unwrap()
+                .installed_path(catalog.models_dir()),
+        )
+        .unwrap();
+        session.publish_model_inventory(&catalog.inventory());
+        let outcome = session.apply(UiIntent::Start);
+        assert!(outcome.reason().unwrap().contains("missing"), "{outcome:?}");
+        assert_eq!(
+            session.snapshot().self_channel.model.as_deref(),
+            Some(id.as_str())
+        );
+        let models = &session.snapshot().models;
+        assert_eq!(
+            models.iter().find(|m| m.id == id).unwrap().state,
+            ModelState::NotInstalled
+        );
+
+        // The full source path never enters the snapshot or Debug output.
+        let serialized = serde_json::to_string(&session.snapshot()).unwrap();
+        assert!(!serialized.contains("canary-secret-dir"));
+        assert!(!format!("{:?}", session.snapshot()).contains("canary-secret-dir"));
+    }
+
+    #[test]
+    fn import_intent_validates_names_and_shares_the_one_job_bound() {
+        let (directory, session) = session("import-bound");
+        let catalog = crate::model_import::CatalogStore::load(
+            directory.path().join("catalog.json"),
+            directory.path().join("models"),
+        );
+        let mut session = session.with_catalog_store(catalog);
+        for bad in [
+            "",
+            "   ",
+            "bad\nname",
+            &"x".repeat(crate::model_import::MAX_IMPORT_NAME_CHARS + 1),
+        ] {
+            let outcome = session.apply(UiIntent::ImportGguf {
+                role: ModelRole::Asr,
+                name: bad.to_owned(),
+            });
+            assert!(matches!(outcome, IntentOutcome::Rejected { .. }), "{bad:?}");
+        }
+        assert!(
+            session
+                .apply(UiIntent::ImportGguf {
+                    role: ModelRole::Vad,
+                    name: "My VAD".into(),
+                })
+                .is_applied()
+        );
+        let outcome = session.apply(UiIntent::PrepareModel {
+            id: "whisper-large-v3-turbo".into(),
+        });
+        assert!(matches!(outcome, IntentOutcome::Rejected { .. }));
+        let outcome = session.apply(UiIntent::ImportGguf {
+            role: ModelRole::Asr,
+            name: "Other".into(),
+        });
+        assert!(matches!(outcome, IntentOutcome::Rejected { .. }));
+        session.finish_model_import(Err("model import was cancelled".into()));
+        assert!(matches!(
+            session.apply(UiIntent::PrepareModel {
+                id: "whisper-large-v3-turbo".into(),
+            }),
+            IntentOutcome::Applied { .. }
+        ));
+        assert!(
+            !session
+                .apply(UiIntent::ImportGguf {
+                    role: ModelRole::Asr,
+                    name: "Other".into(),
+                })
+                .is_applied()
+        );
     }
 }

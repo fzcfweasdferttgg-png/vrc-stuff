@@ -2,14 +2,17 @@
 
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use transcribe_cpp::{
-    Backend, BackendMask, CancelToken, DeviceType, Feature, Model, ModelOptions, RunOptions,
+    Backend, BackendMask, CancelToken, DeviceType, Feature, Model, ModelOptions, Role, RunOptions,
     Session, TimestampKind, devices, init_backends_with,
 };
 
 pub use crate::domain::DeviceSummary;
+use crate::model_catalog::ModelRole;
+use crate::model_import::GgufRoleValidator;
 use crate::resample::TARGET_SAMPLE_RATE;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -171,6 +174,58 @@ pub(crate) fn load_gguf_model(path: &Path, selection: &BackendSelection) -> Resu
         _ => {}
     }
     Ok(model)
+}
+
+/// Production role validator for explicit GGUF imports: loads the staged file
+/// on CPU through transcribe.cpp (mmap-backed, no capture or network) and
+/// checks the exact native role and session/vad facts. Native load errors are
+/// deliberately reduced to fixed messages because transcribe.cpp includes the
+/// file path in its error payload.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuGgufRoleValidator;
+
+impl GgufRoleValidator for CpuGgufRoleValidator {
+    fn validate_role(
+        &self,
+        path: &Path,
+        role: ModelRole,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("model import was cancelled".to_owned());
+        }
+        let model = load_gguf_model(path, &BackendSelection::Cpu).map_err(|_| {
+            "the selected file could not be loaded as a GGUF model on CPU".to_owned()
+        })?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("model import was cancelled".to_owned());
+        }
+        match role {
+            ModelRole::Asr => {
+                if !model.roles().contains(Role::Asr) {
+                    return Err("the selected GGUF does not serve the ASR role".to_owned());
+                }
+                model
+                    .session()
+                    .map_err(|_| "the selected GGUF could not create an ASR session".to_owned())?;
+            }
+            ModelRole::Vad => {
+                let info = model
+                    .vad_info()
+                    .map_err(|_| "the selected GGUF does not serve the VAD role".to_owned())?;
+                if info.sample_rate != TARGET_SAMPLE_RATE as i32 {
+                    return Err(format!(
+                        "VAD model requires {} Hz audio; hex-vrc normalizes to {TARGET_SAMPLE_RATE} Hz",
+                        info.sample_rate
+                    ));
+                }
+                if info.frame_samples <= 0 {
+                    return Err("the selected VAD model reported an invalid frame size".to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn ensure_backends() -> Result<(), String> {

@@ -55,7 +55,8 @@ use crate::application::{CaptureEvent, LogLevel, PipelineState, TranscriptEntry,
 use crate::asr_runtime::{AsrHandle, AsrRuntimes, backend_selection, model_key};
 use crate::cpal_input::{DEFAULT_QUEUE_CHUNKS as MIC_QUEUE_CHUNKS, MicCapture, MicFatalKind};
 use crate::domain::{AudioChunk, AudioSource, ComputeBackend, ModelKey};
-use crate::model_catalog::{ModelDefinition, ModelRole};
+use crate::model_catalog::{ModelDefinition, ModelRole, resolve_artifact};
+use crate::model_import::SharedCatalog;
 use crate::paths::AppPaths;
 use crate::peer_capture::{
     PeerCaptureAdapter, PeerCaptureHelperFactory, PeerCaptureTarget, PeerPoll, PeerRunEnd,
@@ -1151,11 +1152,12 @@ pub struct CaptureAdapters {
 }
 
 impl CaptureAdapters {
-    fn native(paths: &AppPaths) -> Self {
+    fn native(paths: &AppPaths, catalog: Option<SharedCatalog>) -> Self {
         let helper = peer_helper_path(&paths.native_dir);
         let peer_helper = helper.clone();
         let scene_helper = helper.clone();
         let models_dir = paths.models_dir.clone();
+        let vad_catalog = catalog.clone();
         let mut mic_epochs = MicEpochs::new();
         Self {
             open_microphone: Box::new(move || {
@@ -1175,12 +1177,16 @@ impl CaptureAdapters {
                 Ok(Box::new(adapter) as Box<dyn PeerSource>)
             }),
             load_vad: Box::new(move |key: &ModelKey| {
-                let definition = ModelDefinition::for_role(&key.artifact, ModelRole::Vad)
-                    .map_err(|error| format!("the VAD model could not be resolved: {error}"))?;
+                let (path, spec) = resolve_artifact(
+                    vad_catalog.as_deref(),
+                    &models_dir,
+                    &key.artifact,
+                    ModelRole::Vad,
+                )
+                .map_err(|error| format!("the VAD model could not be resolved: {error}"))?;
                 let backend = backend_selection(key)
                     .map_err(|error| format!("unsupported VAD backend: {error}"))?;
-                let path = definition.installed_path(&models_dir);
-                VadModel::load_verified_on(&path, &definition.spec(), &backend)
+                VadModel::load_verified_on(&path, &spec, &backend)
                     .map(|model| Box::new(ModelVadOpener(model)) as Box<dyn VadOpener>)
                     .map_err(|error| format!("the VAD model could not be loaded: {error}"))
             }),
@@ -1214,7 +1220,18 @@ pub fn native_capture_factory_with_history(
     runtimes: Arc<AsrRuntimes>,
     history: TranslationHistory,
 ) -> CaptureRunFactory {
-    let mut adapters = CaptureAdapters::native(&paths);
+    native_capture_factory_with_catalog(paths, runtimes, history, None)
+}
+
+/// Like [`native_capture_factory_with_history`], also resolving imported GGUF
+/// definitions from the injected shared catalog.
+pub fn native_capture_factory_with_catalog(
+    paths: AppPaths,
+    runtimes: Arc<AsrRuntimes>,
+    history: TranslationHistory,
+    catalog: Option<SharedCatalog>,
+) -> CaptureRunFactory {
+    let mut adapters = CaptureAdapters::native(&paths, catalog);
     Box::new(move |config| {
         build_native_run_with(&paths, &runtimes, &history, config, &mut adapters)
     })
@@ -4291,5 +4308,72 @@ mod tests {
         assert!(error.contains("session open failure"), "{error}");
         assert_eq!(mic_opens.load(Ordering::SeqCst), 0);
         runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn native_vad_loader_resolves_imported_models_and_verifies_exact_hash() {
+        struct Allow;
+        impl crate::model_import::GgufRoleValidator for Allow {
+            fn validate_role(&self, _: &Path, _: ModelRole, _: &AtomicBool) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("hex-vrc-vad-import-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = AppPaths::under_root(root.join("var"));
+        let secret_source = root.join("canary-vad-dir").join("secret-vad.gguf");
+        std::fs::create_dir_all(secret_source.parent().unwrap()).unwrap();
+        let bytes = b"GGUF-imported-vad-weights";
+        std::fs::write(&secret_source, bytes).unwrap();
+        let catalog =
+            crate::model_import::CatalogStore::load(&paths.catalog_file, &paths.models_dir);
+        let outcome = catalog
+            .import(
+                &crate::model_import::ImportRequest {
+                    source: &secret_source,
+                    role: ModelRole::Vad,
+                    name: "Imported VAD",
+                    imported_at: "2026-12-11T00:00:00Z",
+                },
+                &Allow,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let record = outcome.record().unwrap().clone();
+        let mut adapters = CaptureAdapters::native(&paths, Some(catalog.clone()));
+        let key = ModelKey {
+            artifact: record.id.clone(),
+            backend: "cpu".into(),
+            device: String::new(),
+        };
+
+        // Missing installed file fails clearly before any native load.
+        let missing = (adapters.load_vad)(&key).err().unwrap();
+        assert!(
+            missing.contains("VAD model could not be loaded"),
+            "{missing}"
+        );
+
+        // Restore the exact bytes: now size matches but a one-byte edit must
+        // fail the SHA-256 gate before transcribe.cpp ever loads the file.
+        let installed = record.installed_path(&paths.models_dir);
+        std::fs::write(&installed, bytes).unwrap();
+        let mut tampered = bytes.to_vec();
+        tampered[4] ^= 0xFF;
+        std::fs::write(&installed, &tampered).unwrap();
+        let corrupt = (adapters.load_vad)(&key).err().unwrap();
+        assert!(corrupt.contains("SHA-256 mismatch"), "{corrupt}");
+        assert!(!corrupt.contains("canary-vad-dir"));
+
+        // Wrong-role ids are rejected before touching the filesystem.
+        let wrong = ModelKey {
+            artifact: "whisper-large-v3-turbo".into(),
+            backend: "cpu".into(),
+            device: String::new(),
+        };
+        assert!((adapters.load_vad)(&wrong).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

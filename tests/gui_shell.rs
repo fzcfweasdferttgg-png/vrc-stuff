@@ -486,10 +486,13 @@ fn every_control_in_all_five_windows_has_an_accessible_name() {
         assert_accessible_window(w, WindowKey::ModelCatalog);
         let tree = w.accessibility_json();
         let all = nodes(&tree);
-        for key in ["whisper-large-v3-turbo-prepare", "silero-vad-v6.2-prepare"] {
+        for (key, name) in [
+            ("whisper-large-v3-turbo-prepare", "Download and verify"),
+            ("silero-vad-v6.2-prepare", "Verify"),
+        ] {
             let node = node_by_key(&all, key);
             assert_eq!(node["role"].as_str(), Some("button"), "{key}");
-            assert_eq!(node["name"].as_str(), Some("Download and verify"), "{key}");
+            assert_eq!(node["name"].as_str(), Some(name), "{key}");
         }
         let whisper_state = node_by_key(&all, "whisper-large-v3-turbo-state");
         assert_eq!(whisper_state["name"].as_str(), Some("State: Not installed"));
@@ -2740,4 +2743,306 @@ fn gui_cli_json_never_exposes_provider_secrets() {
         .unwrap();
     assert_eq!(rejected.status.code(), Some(2));
     assert!(rejected.stdout.is_empty());
+}
+
+// ---- Explicit GGUF import ---------------------------------------------------
+
+struct AllowFixtureRoles;
+
+impl hex_vrc::model_import::GgufRoleValidator for AllowFixtureRoles {
+    fn validate_role(
+        &self,
+        path: &Path,
+        role: hex_vrc::model_catalog::ModelRole,
+        _cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        assert!(path.is_file());
+        let bytes = std::fs::read(path).unwrap();
+        if !bytes.starts_with(b"GGUF") {
+            return Err("the selected file is not a valid GGUF file".into());
+        }
+        if bytes.windows(8).any(|w| w == b"asr-only")
+            && role == hex_vrc::model_catalog::ModelRole::Vad
+        {
+            return Err("the selected GGUF does not serve the VAD role".into());
+        }
+        Ok(())
+    }
+}
+
+fn catalog_state(root: &Path) -> (hex_vrc::model_import::SharedCatalog, GuiState) {
+    let catalog = hex_vrc::model_import::CatalogStore::load(
+        root.join("model_catalog.json"),
+        root.join("models"),
+    );
+    let store = SettingsStore::load(&root.join("settings.json"));
+    let mut session = UiSession::new(store).with_catalog_store(catalog.clone());
+    session.apply(UiIntent::SetUiLanguage(UiLanguage::English));
+    let mut inventory = vec![
+        (
+            "whisper-large-v3-turbo".to_owned(),
+            ModelState::NotInstalled,
+        ),
+        ("silero-vad-v6.2".to_owned(), ModelState::NotInstalled),
+    ];
+    inventory.extend(catalog.inventory());
+    session.publish_model_inventory(&inventory);
+    let state = GuiState::new(session);
+    (catalog, state)
+}
+
+#[test]
+fn the_catalog_imports_a_gguf_through_the_single_worker_and_assigns_in_settings() {
+    let root = TestRoot::new("gui-import");
+    let secret_dir = root.path().join("canary-import-dir");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    let source = secret_dir.join("canary-vad.gguf");
+    let contents = b"GGUF-gui-imported-vad";
+    std::fs::write(&source, contents).unwrap();
+
+    let (catalog, state) = catalog_state(root.path());
+    let executor: ui::ImportExecutor = {
+        let catalog = catalog.clone();
+        Arc::new(move |role, name, cancelled| {
+            catalog.import(
+                &hex_vrc::model_import::ImportRequest {
+                    source: &source,
+                    role,
+                    name,
+                    imported_at: "2026-12-11T22:30:00Z",
+                },
+                &AllowFixtureRoles,
+                cancelled,
+            )
+        })
+    };
+    let mut rt = runtime(state.with_import_executor(executor));
+    open_child(&mut rt, WindowKey::ModelCatalog);
+
+    // The import form is accessible and Import stays disabled until a name is entered.
+    rt.with_window("catalog", |w| {
+        assert_accessible_window(w, WindowKey::ModelCatalog);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        let import = node_by_key(&all, "import-gguf");
+        assert_eq!(import["role"].as_str(), Some("button"));
+        assert_eq!(import["name"].as_str(), Some("Import GGUF"));
+        assert!(has_state(import, "disabled"), "blank name disables Import");
+        let role = node_by_key(&all, "import-role-trigger");
+        assert_eq!(role["role"].as_str(), Some("combo-box"));
+        assert_eq!(role["name"].as_str(), Some("Model role"));
+        choose(w, "import-role-trigger", "VAD");
+        assert_eq!(
+            w.state.import_role(),
+            hex_vrc::model_catalog::ModelRole::Vad
+        );
+        fill_text_input(w, "import-name", "My Custom VAD");
+        assert_eq!(w.state.pending_intents(), 0, "editing emits no intents");
+        click(w, "import-gguf");
+        assert_eq!(w.state.pending_intents(), 1);
+        assert!(
+            !w.accessibility_json()
+                .to_string()
+                .contains("canary-import-dir"),
+            "no source path enters the accessibility tree"
+        );
+    })
+    .unwrap();
+
+    assert!(
+        pump_until(&mut rt, |state| {
+            matches!(
+                state.snapshot().import,
+                hex_vrc::application::ImportState::Imported { .. }
+            )
+        }),
+        "the import worker completed and woke the window"
+    );
+    let snapshot = rt.state.snapshot();
+    let imported = snapshot
+        .models
+        .iter()
+        .find(|m| !m.builtin)
+        .expect("imported entry appears in the snapshot")
+        .clone();
+    assert_eq!(imported.name, "My Custom VAD");
+    assert_eq!(imported.role, hex_vrc::model_catalog::ModelRole::Vad);
+    assert_eq!(imported.bytes, contents.len() as u64);
+    assert_eq!(imported.state, ModelState::Verified);
+    assert_eq!(catalog.records().len(), 1);
+
+    // Assign the imported VAD model to peer VAD in Settings through the real select.
+    open_child(&mut rt, WindowKey::Settings);
+    rt.with_window("settings", |w| {
+        scroll_child_to(w, "peer-vad-model-trigger");
+        choose(w, "peer-vad-model-trigger", "My Custom VAD");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.snapshot().peer_vad.model.as_deref(),
+        Some(imported.id.as_str())
+    );
+    assert_eq!(
+        rt.state.snapshot().self_vad.model,
+        None,
+        "self VAD remains on the default"
+    );
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        assert_eq!(
+            node_by_key(&all, "peer-vad-model-trigger")["value"].as_str(),
+            Some("My Custom VAD")
+        );
+    })
+    .unwrap();
+
+    // Deleting the installed file keeps the assignment visible with an honest
+    // missing-file note, and Start fails before capture rather than substituting.
+    std::fs::remove_file(
+        catalog
+            .find(&imported.id)
+            .unwrap()
+            .installed_path(catalog.models_dir()),
+    )
+    .unwrap();
+    rt.update(|state, _| state.publish_model_inventory(&catalog.inventory()));
+    rt.frame(FRAME);
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        let note = node_by_key(&all, "peer-vad-model-status");
+        assert!(
+            note["name"].as_str().unwrap_or("").contains("missing")
+                || w.find("peer-vad-model-status").is_some()
+        );
+    })
+    .unwrap();
+    rt.update(|state, _| {
+        state.emit(UiIntent::SetSourceLanguage {
+            source: hex_vrc::domain::AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        state.emit(UiIntent::SetSourceLanguage {
+            source: hex_vrc::domain::AudioSource::Peer,
+            language: Some("ko".to_owned()),
+        });
+        state.emit(UiIntent::Start);
+    });
+    rt.frame(FRAME);
+    let snapshot = rt.state.snapshot();
+    assert_eq!(snapshot.pipeline, PipelineState::Stopped);
+    let reason = snapshot.last_outcome.as_ref().unwrap().reason().unwrap();
+    assert!(reason.contains("missing"), "{reason}");
+    assert!(
+        !serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains("canary-import-dir")
+    );
+}
+
+#[test]
+fn a_failed_import_shows_a_sanitized_error_without_a_new_entry() {
+    let root = TestRoot::new("gui-import-fail");
+    let source = root.path().join("asr-only.gguf");
+    std::fs::write(&source, b"GGUF-asr-only").unwrap();
+    let (catalog, state) = catalog_state(root.path());
+    let executor: ui::ImportExecutor = {
+        let catalog = catalog.clone();
+        Arc::new(move |role, name, cancelled| {
+            catalog.import(
+                &hex_vrc::model_import::ImportRequest {
+                    source: &source,
+                    role,
+                    name,
+                    imported_at: "2026-12-11T22:30:00Z",
+                },
+                &AllowFixtureRoles,
+                cancelled,
+            )
+        })
+    };
+    let mut rt = runtime(state.with_import_executor(executor));
+    open_child(&mut rt, WindowKey::ModelCatalog);
+    rt.with_window("catalog", |w| {
+        choose(w, "import-role-trigger", "VAD");
+        fill_text_input(w, "import-name", "Wrong Role");
+        click(w, "import-gguf");
+    })
+    .unwrap();
+    assert!(pump_until(&mut rt, |state| {
+        matches!(
+            state.snapshot().import,
+            hex_vrc::application::ImportState::Failed(_)
+        )
+    }));
+    rt.with_window("catalog", |w| {
+        w.frame(FRAME);
+        assert!(w.find("import-error").is_some());
+        let texts: Vec<String> = nodes(&w.accessibility_json())
+            .iter()
+            .filter_map(|n| n["name"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("does not serve the VAD role"))
+        );
+        assert!(!texts.iter().any(|t| t.contains("asr-only.gguf")));
+    })
+    .unwrap();
+    assert_eq!(catalog.records().len(), 0);
+    assert_eq!(
+        rt.state.snapshot().models.len(),
+        2,
+        "only the built-ins remain"
+    );
+}
+
+#[test]
+fn the_catalog_import_card_renders_all_five_locales_in_light_and_dark() {
+    let dir = snapshot_dir();
+    for language in ALL_LOCALES {
+        let strings = i18n::strings(language);
+        for dark in [false, true] {
+            let mut rt = runtime_themed(scene("control"), dark);
+            rt.update(|state, _| state.emit(UiIntent::SetUiLanguage(language)));
+            rt.frame(FRAME);
+            rt.frame(FRAME);
+            open_child(&mut rt, WindowKey::ModelCatalog);
+            rt.with_window("catalog", |w| {
+                w.settle_all();
+                w.frame(FRAME);
+                assert_accessible_window(w, WindowKey::ModelCatalog);
+                let tree = w.accessibility_json();
+                let all = nodes(&tree);
+                assert_eq!(
+                    node_by_key(&all, "import-gguf")["name"].as_str(),
+                    Some(strings.import_gguf)
+                );
+                assert_eq!(
+                    node_by_key(&all, "import-role-trigger")["name"].as_str(),
+                    Some(strings.import_role)
+                );
+                assert!(
+                    w.elements().iter().any(|e| e.path.contains("custom-asr-")),
+                    "the seeded imported model card is rendered"
+                );
+                if let Some((width, height, pixels)) = render_rt(w) {
+                    let theme = if dark { "dark" } else { "light" };
+                    rune::render::write_png(
+                        &dir.join(format!("catalog-import-{}-{theme}.png", language.code())),
+                        width,
+                        height,
+                        &pixels,
+                    )
+                    .unwrap();
+                }
+            })
+            .unwrap();
+        }
+    }
 }

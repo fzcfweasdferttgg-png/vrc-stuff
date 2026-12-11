@@ -1,0 +1,1002 @@
+//! Explicit user-selected GGUF imports and the persisted imported-model catalog.
+//!
+//! Import is explicit only: no cache scanning, no bundled models, and no
+//! network access. A chosen file is streamed once into a unique `.partial`
+//! file under `var/models/<role>/` while its exact byte count and SHA-256 are
+//! computed, validated for the user-selected role on CPU through an injected
+//! [`GgufRoleValidator`], promoted by one atomic rename, re-verified in place,
+//! and recorded in an atomic JSON catalog. Source paths never enter the
+//! catalog or error messages.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::application::ModelState;
+use crate::artifact::{ArtifactSpec, verify_file};
+use crate::durable::{atomic_write, rename_atomic};
+use crate::model_catalog::ModelRole;
+
+/// Hard cap on one imported GGUF (16 GiB) so pathological streams stop early.
+pub const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Maximum display-name length in Unicode scalar values.
+pub const MAX_IMPORT_NAME_CHARS: usize = 128;
+/// Bound on `model_catalog.json` bytes read from disk.
+pub const MAX_CATALOG_FILE_BYTES: u64 = 1024 * 1024;
+/// Schema version written to `model_catalog.json`.
+pub const CATALOG_SCHEMA_VERSION: u32 = 1;
+
+const STREAM_BUFFER_BYTES: usize = 1024 * 1024;
+const MAX_STAGING_ATTEMPTS: usize = 16;
+
+/// Native open-dialog port injected by the composition root. The real GUI
+/// adapter shows Win32 `IFileOpenDialog` filtered to `*.gguf`; tests inject a
+/// fake returning a fixture path or `None`. Implementations never read files.
+pub trait GgufFilePicker: Send + Sync {
+    fn pick_gguf(&self, role: ModelRole) -> Result<Option<PathBuf>, String>;
+}
+
+/// Role validation port for a staged local GGUF. The production adapter loads
+/// on CPU through transcribe.cpp; tests inject deterministic fakes.
+pub trait GgufRoleValidator: Send + Sync {
+    /// Verify that `path` is a loadable GGUF serving `role`. Returned errors
+    /// must be sanitized (never quote `path` or file contents).
+    fn validate_role(
+        &self,
+        path: &Path,
+        role: ModelRole,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String>;
+}
+
+/// Provenance metadata persisted with an imported model. Deliberately has no
+/// source path or original filename.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImportedOrigin {
+    pub kind: String,
+    pub imported_at: String,
+}
+
+impl Default for ImportedOrigin {
+    fn default() -> Self {
+        Self {
+            kind: "user-import".to_owned(),
+            imported_at: String::new(),
+        }
+    }
+}
+
+/// One persisted imported GGUF definition.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ImportedModel {
+    pub id: String,
+    pub name: String,
+    pub role: ModelRole,
+    pub filename: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub origin: ImportedOrigin,
+}
+
+impl ImportedModel {
+    pub fn installed_path(&self, models_dir: &Path) -> PathBuf {
+        models_dir
+            .join(self.role.role_directory())
+            .join(&self.filename)
+    }
+
+    pub fn spec(&self) -> ArtifactSpec {
+        ArtifactSpec {
+            bytes: self.bytes,
+            sha256: self.sha256.clone(),
+        }
+    }
+}
+
+/// The stable content-derived id for an imported model of `role` and `sha256`.
+/// Never derived from the user's filename.
+pub fn imported_model_id(role: ModelRole, sha256: &str) -> String {
+    let short = sha256.get(..16).unwrap_or(sha256);
+    format!("custom-{}-{short}", role.role_directory())
+}
+
+/// Validate and normalize a user-entered display name.
+pub fn validate_import_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("enter a display name for the imported model".to_owned());
+    }
+    if trimmed.chars().count() > MAX_IMPORT_NAME_CHARS {
+        return Err(format!(
+            "the display name must be at most {MAX_IMPORT_NAME_CHARS} characters"
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("the display name must not contain control characters".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// One explicit import request. `source` stays inside the worker; it is never
+/// published in a snapshot or persisted.
+#[derive(Clone, Copy, Debug)]
+pub struct ImportRequest<'a> {
+    pub source: &'a Path,
+    pub role: ModelRole,
+    pub name: &'a str,
+    pub imported_at: &'a str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ImportOutcome {
+    Imported(ImportedModel),
+    AlreadyExists(ImportedModel),
+    Cancelled,
+}
+
+impl ImportOutcome {
+    pub fn record(&self) -> Option<&ImportedModel> {
+        match self {
+            Self::Imported(record) | Self::AlreadyExists(record) => Some(record),
+            Self::Cancelled => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct CatalogFile {
+    #[serde(default = "catalog_schema_version")]
+    version: u32,
+    models: Vec<ImportedModel>,
+}
+
+impl Default for CatalogFile {
+    fn default() -> Self {
+        Self {
+            version: CATALOG_SCHEMA_VERSION,
+            models: Vec::new(),
+        }
+    }
+}
+
+const fn catalog_schema_version() -> u32 {
+    CATALOG_SCHEMA_VERSION
+}
+
+struct CatalogState {
+    records: Vec<ImportedModel>,
+    writable: bool,
+    warning: Option<String>,
+}
+
+/// Shared imported-model catalog store (`var/data_user/model_catalog.json`).
+///
+/// The lock is only held for in-memory lookups and the fast atomic JSON save;
+/// streaming, hashing, and CPU role validation never hold the lock. If the
+/// on-disk catalog cannot be read or validated, the store becomes read-only so
+/// a later save never silently destroys the existing file.
+pub struct CatalogStore {
+    path: PathBuf,
+    models_dir: PathBuf,
+    state: Mutex<CatalogState>,
+}
+
+pub type SharedCatalog = Arc<CatalogStore>;
+
+impl CatalogStore {
+    pub fn load(path: impl Into<PathBuf>, models_dir: impl Into<PathBuf>) -> Arc<Self> {
+        let path = path.into();
+        let models_dir = models_dir.into();
+        let state = match read_bounded(&path) {
+            Ok(None) => CatalogState {
+                records: Vec::new(),
+                writable: true,
+                warning: None,
+            },
+            Ok(Some(bytes)) => match decode_catalog(&bytes) {
+                Ok(records) => CatalogState {
+                    records,
+                    writable: true,
+                    warning: None,
+                },
+                Err(warning) => CatalogState {
+                    records: Vec::new(),
+                    writable: false,
+                    warning: Some(format!("{warning}; refusing to overwrite the file")),
+                },
+            },
+            Err(warning) => CatalogState {
+                records: Vec::new(),
+                writable: false,
+                warning: Some(format!("{warning}; refusing to overwrite the file")),
+            },
+        };
+        Arc::new(Self {
+            path,
+            models_dir,
+            state: Mutex::new(state),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn models_dir(&self) -> &Path {
+        &self.models_dir
+    }
+
+    pub fn records(&self) -> Vec<ImportedModel> {
+        self.locked().records.clone()
+    }
+
+    pub fn find(&self, id: &str) -> Option<ImportedModel> {
+        self.locked().records.iter().find(|r| r.id == id).cloned()
+    }
+
+    pub fn find_by_sha256(&self, sha256: &str) -> Option<ImportedModel> {
+        self.locked()
+            .records
+            .iter()
+            .find(|r| r.sha256.eq_ignore_ascii_case(sha256))
+            .cloned()
+    }
+
+    pub fn for_role(&self, id: &str, role: ModelRole) -> Result<ImportedModel, String> {
+        let record = self
+            .find(id)
+            .ok_or_else(|| format!("unknown model: {id}"))?;
+        if record.role != role {
+            return Err(format!("{id} is not {} model", role.article_noun()));
+        }
+        Ok(record)
+    }
+
+    pub fn is_writable(&self) -> bool {
+        self.locked().writable
+    }
+
+    pub fn warning(&self) -> Option<String> {
+        self.locked().warning.clone()
+    }
+
+    /// Honest resting states from file presence only: missing is
+    /// `NotInstalled`, present is `Unverified` (never `Verified`).
+    pub fn inventory(&self) -> Vec<(String, ModelState)> {
+        let records = self.records();
+        records
+            .into_iter()
+            .map(|record| {
+                let state = if is_regular_file_no_symlink(&record.installed_path(&self.models_dir))
+                {
+                    ModelState::Unverified
+                } else {
+                    ModelState::NotInstalled
+                };
+                (record.id, state)
+            })
+            .collect()
+    }
+
+    /// Import one explicit user-selected GGUF into `var/models/<role>/` and
+    /// atomically persist its record. Never performs network or capture work.
+    pub fn import(
+        &self,
+        request: &ImportRequest<'_>,
+        validator: &dyn GgufRoleValidator,
+        cancelled: &AtomicBool,
+    ) -> Result<ImportOutcome, String> {
+        if !self.is_writable() {
+            return Err(
+                "the model catalog could not be read safely; refusing to overwrite the file"
+                    .to_owned(),
+            );
+        }
+        let name = validate_import_name(request.name)?;
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(ImportOutcome::Cancelled);
+        }
+
+        let mut staged =
+            match stage_and_hash(request.source, &self.models_dir, request.role, cancelled)? {
+                Some(staged) => staged,
+                None => return Ok(ImportOutcome::Cancelled),
+            };
+        if let Some(existing) = self.find_by_sha256(&staged.sha256) {
+            return Ok(ImportOutcome::AlreadyExists(existing));
+        }
+
+        validator.validate_role(staged.path(), request.role, cancelled)?;
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(ImportOutcome::Cancelled);
+        }
+
+        let id = imported_model_id(request.role, &staged.sha256);
+        let filename = format!("{id}.gguf");
+        let destination = staged.path().with_file_name(&filename);
+        if same_file(request.source, &destination) {
+            return Err("the selected file is already in the model catalog directory".to_owned());
+        }
+        validate_destination(&destination)?;
+
+        rename_atomic(staged.path(), &destination)
+            .map_err(|_| "the imported model could not be moved into place".to_owned())?;
+        staged.disarm();
+
+        let spec = ArtifactSpec {
+            bytes: staged.bytes,
+            sha256: staged.sha256.clone(),
+        };
+        if verify_file(&destination, &spec, cancelled).is_err() {
+            let _ = fs::remove_file(&destination);
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(ImportOutcome::Cancelled);
+            }
+            return Err(
+                "the copied model failed byte/hash verification and was removed".to_owned(),
+            );
+        }
+        if cancelled.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&destination);
+            return Ok(ImportOutcome::Cancelled);
+        }
+
+        let record = ImportedModel {
+            id,
+            name,
+            role: request.role,
+            filename,
+            bytes: staged.bytes,
+            sha256: staged.sha256.clone(),
+            origin: ImportedOrigin {
+                kind: "user-import".to_owned(),
+                imported_at: request.imported_at.to_owned(),
+            },
+        };
+        if let Err(error) = self.persist_record(&record) {
+            // Never delete a file that an already-persisted record owns.
+            if self.find_by_sha256(&staged.sha256).is_none() {
+                let _ = fs::remove_file(&destination);
+            }
+            return Err(error);
+        }
+        Ok(ImportOutcome::Imported(record))
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, CatalogState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn persist_record(&self, record: &ImportedModel) -> Result<(), String> {
+        let mut state = self.locked();
+        if !state.writable {
+            return Err(
+                "the model catalog could not be read safely; refusing to overwrite the file"
+                    .to_owned(),
+            );
+        }
+        if state.records.iter().any(|r| r.sha256 == record.sha256) {
+            return Err("the model catalog changed while importing; try again".to_owned());
+        }
+        let mut records = state.records.clone();
+        records.push(record.clone());
+        let bytes = serde_json::to_vec_pretty(&CatalogFile {
+            version: CATALOG_SCHEMA_VERSION,
+            models: records.clone(),
+        })
+        .map_err(|_| "the model catalog could not be encoded".to_owned())?;
+        atomic_write(&self.path, &bytes)
+            .map_err(|_| "the model catalog could not be saved".to_owned())?;
+        state.records = records;
+        Ok(())
+    }
+}
+
+fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("the model catalog could not be read".to_owned()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_CATALOG_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "the model catalog could not be read".to_owned())?;
+    if bytes.len() as u64 > MAX_CATALOG_FILE_BYTES {
+        return Err(format!(
+            "the model catalog exceeds the {MAX_CATALOG_FILE_BYTES}-byte limit"
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+fn decode_catalog(bytes: &[u8]) -> Result<Vec<ImportedModel>, String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| "the model catalog JSON is invalid".to_owned())?;
+    if !value.is_object() {
+        return Err("the model catalog root must be a JSON object".to_owned());
+    }
+    let catalog: CatalogFile = serde_json::from_value(value)
+        .map_err(|_| "the model catalog has invalid field types".to_owned())?;
+    if catalog.version != CATALOG_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported model catalog version {}",
+            catalog.version
+        ));
+    }
+    if catalog.models.len() > 256 {
+        return Err("the model catalog holds too many entries".to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    for record in &catalog.models {
+        validate_record(record)?;
+        if !seen.insert(&record.id) {
+            return Err("the model catalog contains duplicate model ids".to_owned());
+        }
+    }
+    Ok(catalog.models)
+}
+
+fn validate_record(record: &ImportedModel) -> Result<(), String> {
+    let normalized = validate_import_name(&record.name)?;
+    if normalized != record.name {
+        return Err("an imported model name has surrounding whitespace".to_owned());
+    }
+    let valid_hash = record.sha256.len() == 64
+        && record.sha256.chars().all(|c| c.is_ascii_hexdigit())
+        && record.sha256 == record.sha256.to_ascii_lowercase();
+    if !valid_hash {
+        return Err("an imported model has an invalid SHA-256".to_owned());
+    }
+    if record.bytes == 0 || record.bytes > MAX_IMPORT_BYTES {
+        return Err("an imported model has an out-of-range byte count".to_owned());
+    }
+    if record.id != imported_model_id(record.role, &record.sha256)
+        || record.filename != format!("{}.gguf", record.id)
+    {
+        return Err("an imported model id or filename is unsafe".to_owned());
+    }
+    if record.origin.kind != "user-import" || record.origin.imported_at.trim().is_empty() {
+        return Err("an imported model has invalid origin metadata".to_owned());
+    }
+    Ok(())
+}
+
+struct StagedImport {
+    path: PathBuf,
+    bytes: u64,
+    sha256: String,
+    armed: bool,
+}
+
+impl StagedImport {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedImport {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn stage_and_hash(
+    source: &Path,
+    models_dir: &Path,
+    role: ModelRole,
+    cancelled: &AtomicBool,
+) -> Result<Option<StagedImport>, String> {
+    let metadata = fs::metadata(source)
+        .map_err(|_| "the selected model file could not be opened".to_owned())?;
+    if !metadata.is_file() {
+        return Err("the selected path is not a regular file".to_owned());
+    }
+    if metadata.len() == 0 {
+        return Err("the selected file is empty".to_owned());
+    }
+    if metadata.len() > MAX_IMPORT_BYTES {
+        return Err(format!(
+            "the selected file exceeds the {MAX_IMPORT_BYTES}-byte import limit"
+        ));
+    }
+
+    ensure_safe_directory(models_dir)?;
+    let role_dir = models_dir.join(role.role_directory());
+    ensure_safe_directory(&role_dir)?;
+
+    let (partial, mut output) = create_partial(&role_dir)?;
+    let mut staged = StagedImport {
+        path: partial,
+        bytes: 0,
+        sha256: String::new(),
+        armed: true,
+    };
+    let mut input =
+        File::open(source).map_err(|_| "the selected model file could not be opened".to_owned())?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0_u8; STREAM_BUFFER_BYTES];
+    let mut header = [0_u8; 4];
+    let mut header_len = 0_usize;
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let read = input
+            .read(&mut buffer)
+            .map_err(|_| "the selected model file could not be read".to_owned())?;
+        if read == 0 {
+            break;
+        }
+        if header_len < 4 {
+            let take = (4 - header_len).min(read);
+            header[header_len..header_len + take].copy_from_slice(&buffer[..take]);
+            header_len += take;
+        }
+        let total = staged.bytes.checked_add(read as u64).ok_or_else(|| {
+            format!("the selected file exceeds the {MAX_IMPORT_BYTES}-byte import limit")
+        })?;
+        if total > MAX_IMPORT_BYTES {
+            return Err(format!(
+                "the selected file exceeds the {MAX_IMPORT_BYTES}-byte import limit"
+            ));
+        }
+        hash.update(&buffer[..read]);
+        output
+            .write_all(&buffer[..read])
+            .map_err(|_| "the imported model could not be staged".to_owned())?;
+        staged.bytes = total;
+    }
+    if staged.bytes == 0 || header_len < 4 || &header != b"GGUF" {
+        return Err("the selected file is not a valid GGUF file".to_owned());
+    }
+    output
+        .sync_all()
+        .map_err(|_| "the imported model could not be flushed to disk".to_owned())?;
+    drop(output);
+    drop(input);
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    staged.sha256 = format!("{:x}", hash.finalize());
+    Ok(Some(staged))
+}
+
+fn ensure_safe_directory(directory: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err("model catalog directories must not be symbolic links".to_owned());
+            }
+            if !metadata.is_dir() {
+                return Err("a model catalog path component is not a directory".to_owned());
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(directory)
+                .map_err(|_| "the model catalog directory could not be created".to_owned())?;
+            let metadata = fs::symlink_metadata(directory)
+                .map_err(|_| "the model catalog directory could not be checked".to_owned())?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err("model catalog directories must not be symbolic links".to_owned());
+            }
+            Ok(())
+        }
+        Err(_) => Err("the model catalog directory could not be checked".to_owned()),
+    }
+}
+
+fn validate_destination(destination: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err("destination symlinks are refused".to_owned())
+        }
+        Ok(metadata) if metadata.is_dir() => Err("the destination path is a directory".to_owned()),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("the destination path could not be checked".to_owned()),
+    }
+}
+
+fn is_regular_file_no_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+fn create_partial(role_dir: &Path) -> Result<(PathBuf, File), String> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..MAX_STAGING_ATTEMPTS {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = role_dir.join(format!(
+            ".import-{}.{}.partial",
+            std::process::id(),
+            sequence
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err("the imported model could not be staged".to_owned()),
+        }
+    }
+    Err("a unique staging file could not be allocated".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::atomic::AtomicU64;
+
+    use super::*;
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "hex-vrc-import-{label}-{}-{unique}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct FakeValidator {
+        allowed: bool,
+        expected: ModelRole,
+    }
+
+    impl GgufRoleValidator for FakeValidator {
+        fn validate_role(
+            &self,
+            path: &Path,
+            role: ModelRole,
+            _cancelled: &AtomicBool,
+        ) -> Result<(), String> {
+            assert!(path.is_file(), "validation runs on the staged file");
+            if !self.allowed || role != self.expected {
+                return Err(format!(
+                    "the selected GGUF does not serve the {} role",
+                    role.label()
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn gguf_bytes(tag: &[u8]) -> Vec<u8> {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(tag);
+        bytes
+    }
+
+    fn request<'a>(source: &'a Path, role: ModelRole, name: &'a str) -> ImportRequest<'a> {
+        ImportRequest {
+            source,
+            role,
+            name,
+            imported_at: "2026-12-11T22:00:00Z",
+        }
+    }
+
+    #[test]
+    fn imports_asr_and_vad_persist_and_reload_as_unverified() {
+        let dir = TestDirectory::new("roundtrip");
+        let source_asr = dir.path().join("my-secret-dir").join("whisper.gguf");
+        fs::create_dir_all(source_asr.parent().unwrap()).unwrap();
+        let asr_bytes = gguf_bytes(b"tiny-asr");
+        fs::write(&source_asr, &asr_bytes).unwrap();
+        let source_vad = dir.path().join("tiny-vad.gguf");
+        let vad_bytes = gguf_bytes(b"tiny-vad");
+        fs::write(&source_vad, &vad_bytes).unwrap();
+
+        let store = CatalogStore::load(
+            dir.path().join("data_user/model_catalog.json"),
+            dir.path().join("models"),
+        );
+        let asr = store
+            .import(
+                &request(&source_asr, ModelRole::Asr, "My ASR"),
+                &FakeValidator {
+                    allowed: true,
+                    expected: ModelRole::Asr,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let asr_record = asr.record().unwrap().clone();
+        assert!(asr_record.id.starts_with("custom-asr-"));
+        assert_eq!(asr_record.bytes, asr_bytes.len() as u64);
+        assert!(asr_record.installed_path(store.models_dir()).is_file());
+
+        let vad = store
+            .import(
+                &request(&source_vad, ModelRole::Vad, "My VAD"),
+                &FakeValidator {
+                    allowed: true,
+                    expected: ModelRole::Vad,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(vad.record().unwrap().id.starts_with("custom-vad-"));
+        assert_eq!(store.records().len(), 2);
+
+        // Reload from disk: present files start Unverified, never Verified.
+        let reloaded = CatalogStore::load(store.path(), store.models_dir());
+        assert!(reloaded.warning().is_none());
+        assert_eq!(reloaded.records(), store.records());
+        let inventory = reloaded.inventory();
+        assert!(
+            inventory
+                .iter()
+                .all(|(_, state)| *state == ModelState::Unverified)
+        );
+        let saved = fs::read_to_string(store.path()).unwrap();
+        assert!(!saved.contains("my-secret-dir"));
+        assert!(!saved.contains("whisper.gguf"));
+    }
+
+    #[test]
+    fn duplicate_content_returns_existing_record_without_duplicating() {
+        let dir = TestDirectory::new("duplicate");
+        let first = dir.path().join("a.gguf");
+        let second = dir.path().join("renamed.gguf");
+        fs::write(&first, gguf_bytes(b"same")).unwrap();
+        fs::write(&second, gguf_bytes(b"same")).unwrap();
+        let store = CatalogStore::load(dir.path().join("catalog.json"), dir.path().join("models"));
+        let validator = FakeValidator {
+            allowed: true,
+            expected: ModelRole::Vad,
+        };
+        let one = store
+            .import(
+                &request(&first, ModelRole::Vad, "One"),
+                &validator,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let two = store
+            .import(
+                &request(&second, ModelRole::Vad, "Two"),
+                &validator,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(matches!(two, ImportOutcome::AlreadyExists(_)));
+        assert_eq!(one.record().unwrap().id, two.record().unwrap().id);
+        assert_eq!(store.records().len(), 1);
+        let files: Vec<_> = fs::read_dir(store.models_dir().join("vad"))
+            .unwrap()
+            .collect();
+        assert_eq!(files.len(), 1, "no duplicate artifact or leftover partial");
+    }
+
+    #[test]
+    fn corrupt_and_wrong_role_files_are_rejected_without_leaving_partials() {
+        let dir = TestDirectory::new("reject");
+        let bad = dir.path().join("canary-name.gguf");
+        fs::write(&bad, b"NOT-A-GGUF").unwrap();
+        let asr_gguf = dir.path().join("asr.gguf");
+        fs::write(&asr_gguf, gguf_bytes(b"asr")).unwrap();
+        let store = CatalogStore::load(dir.path().join("catalog.json"), dir.path().join("models"));
+
+        let corrupt = store.import(
+            &request(&bad, ModelRole::Asr, "Bad"),
+            &FakeValidator {
+                allowed: true,
+                expected: ModelRole::Asr,
+            },
+            &AtomicBool::new(false),
+        );
+        assert!(corrupt.is_err());
+        assert!(!corrupt.unwrap_err().contains("canary-name"));
+
+        let wrong_role = store.import(
+            &request(&asr_gguf, ModelRole::Vad, "Wrong"),
+            &FakeValidator {
+                allowed: false,
+                expected: ModelRole::Asr,
+            },
+            &AtomicBool::new(false),
+        );
+        assert!(wrong_role.is_err());
+        assert!(store.records().is_empty());
+        assert!(
+            !store.models_dir().join("asr").exists()
+                || fs::read_dir(store.models_dir().join("asr"))
+                    .unwrap()
+                    .count()
+                    == 0
+        );
+    }
+
+    #[test]
+    fn cancellation_removes_partial_and_never_publishes() {
+        let dir = TestDirectory::new("cancel");
+        let source = dir.path().join("cancel.gguf");
+        fs::write(&source, gguf_bytes(b"cancel")).unwrap();
+        let store = CatalogStore::load(dir.path().join("catalog.json"), dir.path().join("models"));
+        let outcome = store
+            .import(
+                &request(&source, ModelRole::Asr, "Cancel"),
+                &FakeValidator {
+                    allowed: true,
+                    expected: ModelRole::Asr,
+                },
+                &AtomicBool::new(true),
+            )
+            .unwrap();
+        assert_eq!(outcome, ImportOutcome::Cancelled);
+        assert!(store.records().is_empty());
+        if store.models_dir().join("asr").exists() {
+            assert_eq!(
+                fs::read_dir(store.models_dir().join("asr"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_catalog_is_never_overwritten() {
+        let dir = TestDirectory::new("readonly");
+        let catalog = dir.path().join("catalog.json");
+        fs::write(&catalog, b"{broken").unwrap();
+        let store = CatalogStore::load(&catalog, dir.path().join("models"));
+        assert!(!store.is_writable());
+        assert!(store.warning().is_some());
+        let source = dir.path().join("m.gguf");
+        fs::write(&source, gguf_bytes(b"m")).unwrap();
+        assert!(
+            store
+                .import(
+                    &request(&source, ModelRole::Vad, "M"),
+                    &FakeValidator {
+                        allowed: true,
+                        expected: ModelRole::Vad
+                    },
+                    &AtomicBool::new(false)
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&catalog).unwrap(), b"{broken");
+    }
+
+    #[test]
+    fn missing_files_stay_listed_as_not_installed_on_reload() {
+        let dir = TestDirectory::new("missing");
+        let source = dir.path().join("m.gguf");
+        fs::write(&source, gguf_bytes(b"m")).unwrap();
+        let store = CatalogStore::load(dir.path().join("catalog.json"), dir.path().join("models"));
+        let outcome = store
+            .import(
+                &request(&source, ModelRole::Vad, "M"),
+                &FakeValidator {
+                    allowed: true,
+                    expected: ModelRole::Vad,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let record = outcome.record().unwrap().clone();
+        fs::remove_file(record.installed_path(store.models_dir())).unwrap();
+        let reloaded = CatalogStore::load(store.path(), store.models_dir());
+        assert_eq!(reloaded.records().len(), 1);
+        assert_eq!(reloaded.inventory()[0].1, ModelState::NotInstalled);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn symlink_model_directory_is_rejected() {
+        use std::os::windows::fs::symlink_dir;
+        let dir = TestDirectory::new("symlink");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let models = dir.path().join("models");
+        symlink_dir(&outside, &models).unwrap();
+        let source = dir.path().join("m.gguf");
+        fs::write(&source, gguf_bytes(b"m")).unwrap();
+        let store = CatalogStore::load(dir.path().join("catalog.json"), &models);
+        let error = store
+            .import(
+                &request(&source, ModelRole::Vad, "M"),
+                &FakeValidator {
+                    allowed: true,
+                    expected: ModelRole::Vad,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(error.contains("symbolic links"));
+        assert!(!outside.join("vad").exists());
+    }
+
+    #[test]
+    fn same_source_and_destination_is_rejected_without_deleting_the_file() {
+        let dir = TestDirectory::new("same-file");
+        let bytes = gguf_bytes(b"orphan");
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let store = CatalogStore::load(dir.path().join("catalog.json"), dir.path().join("models"));
+        let role_dir = store.models_dir().join("vad");
+        fs::create_dir_all(&role_dir).unwrap();
+        let orphan = role_dir.join(format!(
+            "{}.gguf",
+            imported_model_id(ModelRole::Vad, &sha256)
+        ));
+        fs::write(&orphan, &bytes).unwrap();
+        let error = store
+            .import(
+                &request(&orphan, ModelRole::Vad, "Orphan"),
+                &FakeValidator {
+                    allowed: true,
+                    expected: ModelRole::Vad,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(error.contains("already in the model catalog"), "{error}");
+        assert_eq!(fs::read(&orphan).unwrap(), bytes);
+        assert!(store.records().is_empty());
+    }
+
+    #[test]
+    fn oversized_sparse_input_is_rejected_before_staging() {
+        let dir = TestDirectory::new("oversized");
+        let source = dir.path().join("huge.gguf");
+        let file = File::create(&source).unwrap();
+        file.set_len(MAX_IMPORT_BYTES + 1).unwrap();
+        drop(file);
+        let store = CatalogStore::load(dir.path().join("catalog.json"), dir.path().join("models"));
+        let error = store
+            .import(
+                &request(&source, ModelRole::Asr, "Huge"),
+                &FakeValidator {
+                    allowed: true,
+                    expected: ModelRole::Asr,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(error.contains("import limit"), "{error}");
+        assert!(!store.models_dir().exists());
+    }
+}

@@ -18,7 +18,7 @@ use super::controls::{
 use super::i18n::Strings;
 use super::state::{GuiState, Menu, WindowKey};
 use crate::application::{
-    ModelRole, ProviderReadiness, ProviderSlotSnapshot, UiIntent, UiSnapshot,
+    ModelRole, ModelState, ProviderReadiness, ProviderSlotSnapshot, UiIntent, UiSnapshot,
 };
 use crate::domain::{AudioSource, ComputeBackend, DeviceSummary, ProviderSlot};
 use crate::locale::UiLanguage;
@@ -125,17 +125,29 @@ fn compute_card(
         label: default_label.clone(),
         value: None,
     }];
+    // Imported models with the same display name stay distinct in the select
+    // by appending their short content-derived id suffix.
+    let mut name_counts = std::collections::HashMap::new();
     for model in &models {
+        *name_counts.entry(model.name.as_str()).or_insert(0_usize) += 1;
+    }
+    for model in &models {
+        let base = if model.builtin {
+            model_display_name(&model.id).to_owned()
+        } else {
+            model.name.clone()
+        };
+        let label = if name_counts.get(model.name.as_str()).copied().unwrap_or(0) > 1 {
+            let short = model.id.rsplit('-').next().unwrap_or(&model.id);
+            format!("{base} ({short})")
+        } else {
+            base
+        };
         choices.push(Choice {
-            label: model_display_name(&model.id).to_owned(),
+            label,
             value: Some(model.id.clone()),
         });
     }
-    let current_model_label = |model: Option<&str>| match model {
-        Some(id) => model_display_name(id).to_owned(),
-        None => default_label.clone(),
-    };
-
     let (intents, self_channel, peer_channel) = match role {
         ModelRole::Asr => (
             ASR_INTENTS,
@@ -181,6 +193,41 @@ fn compute_card(
         ),
     };
 
+    // A saved id no longer present in the catalog remains visible honestly
+    // instead of being silently replaced by the default.
+    for saved in [self_channel.model, peer_channel.model]
+        .into_iter()
+        .flatten()
+    {
+        if !models.iter().any(|model| model.id == saved) {
+            choices.push(Choice {
+                label: format!("{saved} ({})", strings.model_unknown),
+                value: Some(saved.to_owned()),
+            });
+        }
+    }
+    let current_model_label = |model: Option<&str>| match model {
+        Some(id) => choices
+            .iter()
+            .find(|choice| choice.value.as_deref() == Some(id))
+            .map_or_else(|| id.to_owned(), |choice| choice.label.clone()),
+        None => default_label.clone(),
+    };
+    let model_note = |saved: Option<&str>| -> Option<&'static str> {
+        let entry = models
+            .iter()
+            .find(|entry| Some(entry.id.as_str()) == saved)?;
+        if entry.builtin {
+            return None;
+        }
+        match entry.state {
+            ModelState::NotInstalled => Some(strings.model_missing_note),
+            ModelState::Unverified | ModelState::Unknown => Some(strings.model_unverified_note),
+            ModelState::Failed(_) => Some(strings.model_failed_note),
+            ModelState::Verified | ModelState::Preparing => None,
+        }
+    };
+
     let mut rows = vec![note_row(
         kit,
         match role {
@@ -208,7 +255,9 @@ fn compute_card(
                 &choices,
                 Some(&current_model_label(channel.model)),
                 strings.not_selected,
-                false,
+                channel
+                    .model
+                    .is_some_and(|id| !models.iter().any(|model| model.id == id)),
                 open_menu == Some(channel.model_menu),
                 layer,
                 {
@@ -219,6 +268,13 @@ fn compute_card(
                 },
             ),
         ));
+        if let Some(note) = model_note(channel.model) {
+            rows.push(note_row(
+                kit,
+                &format!("{}-model-status", channel.prefix),
+                note,
+            ));
+        }
         rows.push(setting_row(
             kit,
             &format!("{}-backend-row", channel.prefix),

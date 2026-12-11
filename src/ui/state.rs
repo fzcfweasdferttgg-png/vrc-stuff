@@ -16,12 +16,14 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use rune::{TextEdit, Waker, WindowHandle};
 
 use crate::application::{
-    CaptureEvent, MAX_MANUAL_TEXT_CHARS, ModelState, ProbeKind, ProbeReport, ProbeState,
-    ProviderSlotSnapshot, ProviderSlotsSnapshot, UiIntent, UiSession, UiSnapshot,
+    CaptureEvent, ImportState, MAX_MANUAL_TEXT_CHARS, ModelState, ProbeKind, ProbeReport,
+    ProbeState, ProviderSlotSnapshot, ProviderSlotsSnapshot, UiIntent, UiSession, UiSnapshot,
 };
 use crate::capture_runtime::CaptureClient;
 use crate::domain::ProviderSlot;
 use crate::logging::LogMode;
+use crate::model_catalog::ModelRole;
+use crate::model_import::ImportOutcome;
 use crate::secret::SecretString;
 use crate::self_output::ManualTextRequest;
 use crate::settings::{ProviderProtocol, ProviderSettings};
@@ -36,6 +38,24 @@ pub type ProbeExecutor = Arc<dyn Fn(ProbeKind) -> Result<ProbeReport, String> + 
 /// size + SHA-256 verification, tests use an instant fake. No network is
 /// touched unless this executor does it.
 pub type PrepareExecutor = Arc<dyn Fn(&str, &AtomicBool) -> Result<(), String> + Send + Sync>;
+
+/// Runs one explicit GGUF import off the UI thread: the selected role and
+/// display name in, the catalog outcome out. The composition root's executor
+/// owns the injected native file-picker port and CPU role validator; views
+/// never open dialogs or touch the filesystem. Shares the preparation worker's
+/// one-job bound and cancellation flag.
+pub type ImportExecutor =
+    Arc<dyn Fn(ModelRole, &str, &AtomicBool) -> Result<ImportOutcome, String> + Send + Sync>;
+
+enum ModelJob {
+    Prepare(String),
+    Import { role: ModelRole, name: String },
+}
+
+enum ModelJobResult {
+    Prepared(Result<(), String>),
+    Imported(Result<ImportOutcome, String>),
+}
 
 /// Applies a persisted logging mode to the running process logger. Injected
 /// by the composition root, which owns the `Logging` adapter; views never see
@@ -161,6 +181,7 @@ pub enum Menu {
     PeerVadModel,
     PeerVadBackend,
     PeerVadDevice,
+    ImportRole,
     PrimaryProviderProtocol,
     BackupProviderProtocol,
     LogMode,
@@ -221,6 +242,21 @@ fn provider_drafts_from(providers: &ProviderSlotsSnapshot) -> [ProviderDraft; 2]
     ]
 }
 
+/// Role validator used only by the deterministic `fixture()` seed; real
+/// imports always use the composition root's CPU transcribe.cpp validator.
+struct FixtureRoleValidator;
+
+impl crate::model_import::GgufRoleValidator for FixtureRoleValidator {
+    fn validate_role(
+        &self,
+        _path: &std::path::Path,
+        _role: ModelRole,
+        _cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// The Rune app's state: an application session behind a one-way boundary,
 /// the last published snapshot, queued intents, and local visual state.
 pub struct GuiState {
@@ -238,14 +274,15 @@ pub struct GuiState {
     probe_executor: Option<ProbeExecutor>,
     probe_rx: Option<Receiver<Result<ProbeReport, String>>>,
     prepare_executor: Option<PrepareExecutor>,
-    /// The in-flight preparation's catalog id and result channel; the id
-    /// travels with the receiver so a result can only ever complete the job
-    /// that produced it.
-    prepare_rx: Option<(String, Receiver<Result<(), String>>)>,
-    /// Shared with the preparation worker: set on drop so an in-flight
-    /// download winds down promptly instead of running to completion after
-    /// the window is gone.
-    prepare_cancel: Arc<AtomicBool>,
+    import_executor: Option<ImportExecutor>,
+    /// The single in-flight model job (download/re-verify or import); both
+    /// share one slot and one cancellation flag so at most one worker runs.
+    model_job_rx: Option<(ModelJob, Receiver<ModelJobResult>)>,
+    model_job_cancel: Arc<AtomicBool>,
+    /// GUI-local import form draft (role + display name); never persisted or
+    /// logged, and the chosen file path never enters `GuiState`.
+    import_role: ModelRole,
+    import_name: TextEdit,
     log_mode_applier: Option<LogModeApplier>,
     capture: Option<CaptureClient>,
     waker: Option<Waker>,
@@ -266,6 +303,8 @@ impl GuiState {
         let mut manual_draft = TextEdit::new("");
         manual_draft.set_max_len(Some(MAX_MANUAL_TEXT_CHARS));
         let provider_drafts = provider_drafts_from(&snapshot.translation.providers);
+        let mut import_name = TextEdit::new("");
+        import_name.set_max_len(Some(crate::model_import::MAX_IMPORT_NAME_CHARS));
         Self {
             session,
             snapshot,
@@ -275,8 +314,11 @@ impl GuiState {
             probe_executor: None,
             probe_rx: None,
             prepare_executor: None,
-            prepare_rx: None,
-            prepare_cancel: Arc::new(AtomicBool::new(false)),
+            import_executor: None,
+            model_job_rx: None,
+            model_job_cancel: Arc::new(AtomicBool::new(false)),
+            import_role: ModelRole::Asr,
+            import_name,
             log_mode_applier: None,
             capture: None,
             waker: None,
@@ -379,6 +421,33 @@ impl GuiState {
             id: "silero-vad-v6.2".to_owned(),
         });
         session.finish_model_preparation("silero-vad-v6.2", Ok(()));
+        // Seed one imported ASR entry through the real catalog import path so
+        // headless snapshots and scripts exercise imported cards and Settings
+        // assignment without hardware, network, or a real model.
+        let catalog = crate::model_import::CatalogStore::load(
+            root.join("model_catalog.json"),
+            root.join("models"),
+        );
+        let source = root.join("fixture-custom-asr.gguf");
+        if let Ok(()) = std::fs::write(&source, b"GGUF-fixture-import")
+            && let Ok(imported) = catalog.import(
+                &crate::model_import::ImportRequest {
+                    source: &source,
+                    role: ModelRole::Asr,
+                    name: "Fixture Custom ASR",
+                    imported_at: "2026-12-11T00:00:00Z",
+                },
+                &FixtureRoleValidator,
+                &AtomicBool::new(false),
+            )
+        {
+            session = session.with_catalog_store(catalog);
+            session.finish_model_import(Ok(imported));
+            session.publish_model_inventory(&[(
+                "whisper-large-v3-turbo".to_owned(),
+                crate::application::ModelState::NotInstalled,
+            )]);
+        }
         // Deterministic fake enumerated Vulkan devices so headless snapshots
         // and scripts exercise multi-GPU choice without hardware or drivers.
         session.publish_devices(vec![
@@ -425,6 +494,41 @@ impl GuiState {
     pub fn with_prepare_executor(mut self, executor: PrepareExecutor) -> Self {
         self.prepare_executor = Some(executor);
         self
+    }
+
+    /// Inject the explicit GGUF import executor the composition root owns.
+    pub fn with_import_executor(mut self, executor: ImportExecutor) -> Self {
+        self.import_executor = Some(executor);
+        self
+    }
+
+    pub fn import_role(&self) -> ModelRole {
+        self.import_role
+    }
+
+    pub fn set_import_role(&mut self, role: ModelRole) {
+        self.import_role = role;
+    }
+
+    pub fn import_name(&self) -> &TextEdit {
+        &self.import_name
+    }
+
+    pub fn import_name_mut(&mut self) -> &mut TextEdit {
+        &mut self.import_name
+    }
+
+    /// Emit the explicit import intent for the current local draft; the
+    /// boundary validates and runs the single model worker.
+    pub fn request_import(&mut self) {
+        let name = self.import_name.text.trim().to_owned();
+        if name.is_empty() || self.snapshot.import_is_busy() {
+            return;
+        }
+        self.emit(UiIntent::ImportGguf {
+            role: self.import_role,
+            name,
+        });
     }
 
     /// Inject the logging-mode applier the composition root owns. The real
@@ -642,6 +746,12 @@ impl GuiState {
             .collect()
     }
 
+    /// Publish an updated file-presence inventory from the composition root.
+    pub fn publish_model_inventory(&mut self, inventory: &[(String, ModelState)]) {
+        self.session.publish_model_inventory(inventory);
+        self.snapshot = self.session.snapshot();
+    }
+
     /// Queue one intent for the application boundary. This is the only
     /// mutation a view handler can perform.
     pub fn emit(&mut self, intent: UiIntent) {
@@ -827,69 +937,126 @@ impl GuiState {
             }
             changed = true;
         }
-        if let Some((id, rx)) = self.prepare_rx.take() {
+        if let Some((job, rx)) = self.model_job_rx.take() {
             match rx.try_recv() {
                 Ok(result) => {
-                    self.session.finish_model_preparation(&id, result);
+                    match (job, result) {
+                        (ModelJob::Prepare(id), ModelJobResult::Prepared(result)) => {
+                            self.session.finish_model_preparation(&id, result);
+                        }
+                        (ModelJob::Import { .. }, ModelJobResult::Imported(result)) => {
+                            self.session.finish_model_import(result);
+                        }
+                        // A mismatched result kind can never complete a job.
+                        _ => {}
+                    }
                     changed = true;
                 }
                 Err(TryRecvError::Empty) => {
-                    self.prepare_rx = Some((id, rx));
+                    self.model_job_rx = Some((job, rx));
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.session.finish_model_preparation(
-                        &id,
-                        Err("the preparation worker exited without a result".to_owned()),
-                    );
+                    match job {
+                        ModelJob::Prepare(id) => self.session.finish_model_preparation(
+                            &id,
+                            Err("the preparation worker exited without a result".to_owned()),
+                        ),
+                        ModelJob::Import { .. } => self.session.finish_model_import(Err(
+                            "the import worker exited without a result".to_owned(),
+                        )),
+                    }
                     changed = true;
                 }
             }
         }
-        if self.prepare_rx.is_none()
-            && let Some(id) = self
+        if self.model_job_rx.is_none() {
+            let preparing = self
                 .session
                 .snapshot()
                 .models
                 .iter()
                 .find(|model| model.state == ModelState::Preparing)
-                .map(|model| model.id.clone())
-        {
-            match &self.prepare_executor {
-                Some(executor) => {
-                    let executor = Arc::clone(executor);
-                    let (tx, rx) = mpsc::channel();
-                    let waker = self.waker.clone();
-                    // A fresh job never inherits a stale cancellation.
-                    self.prepare_cancel.store(false, Ordering::SeqCst);
-                    let cancel = Arc::clone(&self.prepare_cancel);
-                    let worker_id = id.clone();
-                    let spawned = std::thread::Builder::new()
-                        .name("hex-vrc-gui-prepare".to_owned())
-                        .spawn(move || {
-                            let result = executor(&worker_id, &cancel);
-                            let _ = tx.send(result);
-                            if let Some(waker) = waker {
-                                waker();
+                .map(|model| ModelJob::Prepare(model.id.clone()));
+            let importing = match &self.session.snapshot().import {
+                ImportState::Importing { role, name } => Some(ModelJob::Import {
+                    role: *role,
+                    name: name.clone(),
+                }),
+                _ => None,
+            };
+            if let Some(job) = preparing.or(importing) {
+                match &job {
+                    ModelJob::Prepare(id) => match &self.prepare_executor {
+                        Some(executor) => {
+                            let executor = Arc::clone(executor);
+                            let (tx, rx) = mpsc::channel();
+                            let waker = self.waker.clone();
+                            // A fresh job never inherits a stale cancellation.
+                            self.model_job_cancel.store(false, Ordering::SeqCst);
+                            let cancel = Arc::clone(&self.model_job_cancel);
+                            let worker_id = id.clone();
+                            let spawned = std::thread::Builder::new()
+                                .name("hex-vrc-gui-prepare".to_owned())
+                                .spawn(move || {
+                                    let result =
+                                        ModelJobResult::Prepared(executor(&worker_id, &cancel));
+                                    let _ = tx.send(result);
+                                    if let Some(waker) = waker {
+                                        waker();
+                                    }
+                                });
+                            match spawned {
+                                Ok(_) => self.model_job_rx = Some((job, rx)),
+                                Err(error) => self.session.finish_model_preparation(
+                                    id,
+                                    Err(format!("the preparation worker could not start: {error}")),
+                                ),
                             }
-                        });
-                    match spawned {
-                        Ok(_) => self.prepare_rx = Some((id, rx)),
-                        Err(error) => self.session.finish_model_preparation(
-                            &id,
-                            Err(format!("the preparation worker could not start: {error}")),
-                        ),
-                    }
+                        }
+                        None => {
+                            self.session.finish_model_preparation(
+                                id,
+                                Err("model preparation is not wired in this build".to_owned()),
+                            );
+                        }
+                    },
+                    ModelJob::Import { role, name } => match &self.import_executor {
+                        Some(executor) => {
+                            let executor = Arc::clone(executor);
+                            let (tx, rx) = mpsc::channel();
+                            let waker = self.waker.clone();
+                            self.model_job_cancel.store(false, Ordering::SeqCst);
+                            let cancel = Arc::clone(&self.model_job_cancel);
+                            let (worker_role, worker_name) = (*role, name.clone());
+                            let spawned = std::thread::Builder::new()
+                                .name("hex-vrc-gui-import".to_owned())
+                                .spawn(move || {
+                                    let result = ModelJobResult::Imported(executor(
+                                        worker_role,
+                                        &worker_name,
+                                        &cancel,
+                                    ));
+                                    let _ = tx.send(result);
+                                    if let Some(waker) = waker {
+                                        waker();
+                                    }
+                                });
+                            match spawned {
+                                Ok(_) => self.model_job_rx = Some((job, rx)),
+                                Err(error) => self.session.finish_model_import(Err(format!(
+                                    "the import worker could not start: {error}"
+                                ))),
+                            }
+                        }
+                        None => {
+                            self.session.finish_model_import(Err(
+                                "GGUF import is not wired in this build".to_owned(),
+                            ));
+                        }
+                    },
                 }
-                None => {
-                    // No executor is wired (a pure view fixture): settle the
-                    // validated request instead of leaving it preparing.
-                    self.session.finish_model_preparation(
-                        &id,
-                        Err("model preparation is not wired in this build".to_owned()),
-                    );
-                }
+                changed = true;
             }
-            changed = true;
         }
         if changed {
             self.snapshot = self.session.snapshot();
@@ -917,7 +1084,7 @@ impl Drop for GuiState {
     /// here could block the UI on a stalled read, so teardown stays
     /// signal-only.
     fn drop(&mut self) {
-        self.prepare_cancel.store(true, Ordering::SeqCst);
+        self.model_job_cancel.store(true, Ordering::SeqCst);
         self.clear_provider_secrets();
     }
 }

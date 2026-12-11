@@ -359,14 +359,9 @@ pub fn choice_select<T: Clone + 'static>(
         .build(kit, layer)
 }
 
-/// The catalog's display name for a stable id; unknown future ids render
-/// their id rather than nothing.
+/// The technical display name for a pinned built-in catalog id.
 pub fn model_display_name(id: &str) -> &str {
-    match id {
-        "whisper-large-v3-turbo" => "Whisper large-v3-turbo",
-        "silero-vad-v6.2" => "Silero VAD 6.2",
-        _ => id,
-    }
+    crate::application::builtin_display_name(id)
 }
 
 /// The intent for choosing `code` as `source`'s target language. The select

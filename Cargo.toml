@@ -20,7 +20,7 @@ probe = ["dep:hex-vrc-peer-capture"]
 # Optional Rune GUI (`hex-vrc-gui`). Off by default so headless CLI builds and
 # core tests never compile the windowing/GPU stack. The GUI renders immutable
 # application snapshots and emits typed intents; see `docs/gui.md`.
-gui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode"]
+gui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode", "dep:windows"]
 
 [dependencies]
 cpal = "0.18"
@@ -54,6 +54,14 @@ socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-version = "0.101"
+# Native `IFileOpenDialog` picker for explicit GGUF imports in the GUI binary.
+# Only enabled by the `gui` feature; the same 0.62 release Rune already uses.
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+], optional = true }
 
 # The crates Rune patches in its own workspace (Rune's README, "Depending on
 # Rune"): a dependency's `[patch]` never reaches the workspace that depends on
@@ -89,7 +97,9 @@ path = "tests/gui_shell.rs"
 required-features = ["gui"]
 
 [lints.rust]
-unsafe_code = "forbid"
+# Denied everywhere except the audited Win32 `IFileOpenDialog` composition-root
+# adapter (`src/native_picker.rs`), which opts out explicitly per module.
+unsafe_code = "deny"
 unused_must_use = "deny"
 
 [lints.clippy]

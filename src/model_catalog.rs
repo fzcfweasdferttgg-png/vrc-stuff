@@ -36,7 +36,15 @@ impl ModelRole {
         }
     }
 
-    fn article_noun(self) -> &'static str {
+    /// Portable directory name under `var/models` for this role.
+    pub const fn role_directory(self) -> &'static str {
+        match self {
+            Self::Asr => "asr",
+            Self::Vad => "vad",
+        }
+    }
+
+    pub(crate) fn article_noun(self) -> &'static str {
         match self {
             Self::Asr => "an ASR",
             Self::Vad => "a VAD",
@@ -144,6 +152,28 @@ impl ModelDefinition {
             )),
         }
     }
+}
+
+/// Resolve a built-in or imported catalog id to its installed path and exact
+/// expected identity for `role`. Built-ins keep their static definitions;
+/// imported ids resolve through the injected shared catalog only.
+pub fn resolve_artifact(
+    catalog: Option<&crate::model_import::CatalogStore>,
+    models_dir: &Path,
+    id: &str,
+    role: ModelRole,
+) -> Result<(PathBuf, ArtifactSpec), String> {
+    if let Some(definition) = ModelDefinition::by_id(id) {
+        if definition.role != role {
+            return Err(format!("{id} is not {} model", role.article_noun()));
+        }
+        return Ok((definition.installed_path(models_dir), definition.spec()));
+    }
+    if let Some(catalog) = catalog {
+        let record = catalog.for_role(id, role)?;
+        return Ok((record.installed_path(models_dir), record.spec()));
+    }
+    Err(format!("unknown model: {id}"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

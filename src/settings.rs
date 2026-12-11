@@ -240,8 +240,20 @@ impl ModelAssignment {
     /// Validate the model's role, the backend/device combination, and any
     /// explicit persistent device identifier.
     pub fn validate(&self, role: ModelRole) -> Result<(), String> {
+        self.validate_with(role, |id, role| {
+            ModelDefinition::for_role(id, role).map(|_| ())
+        })
+    }
+
+    /// Like [`Self::validate`], resolving model ids through an injected
+    /// catalog resolver so imported models validate alongside built-ins.
+    pub fn validate_with(
+        &self,
+        role: ModelRole,
+        resolve: impl FnOnce(&str, ModelRole) -> Result<(), String>,
+    ) -> Result<(), String> {
         if let Some(id) = &self.model {
-            ModelDefinition::for_role(id, role)?;
+            resolve(id, role)?;
         }
         match self.backend {
             ComputeBackend::Cpu if self.device_id.is_some() => {

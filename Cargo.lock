@@ -1500,6 +1500,7 @@ dependencies = [
  "transcribe-cpp",
  "tungstenite",
  "ureq",
+ "windows",
  "windows-version",
 ]
 
