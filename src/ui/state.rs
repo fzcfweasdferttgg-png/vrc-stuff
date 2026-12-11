@@ -110,7 +110,7 @@ impl WindowKey {
         match self {
             Self::Control => (480.0, 780.0),
             Self::Transcription => (720.0, 520.0),
-            Self::Settings => (640.0, 520.0),
+            Self::Settings => (640.0, 640.0),
             Self::ModelCatalog => (760.0, 600.0),
             Self::Diagnostics => (680.0, 520.0),
         }
@@ -148,6 +148,16 @@ pub enum Menu {
     PeerTarget,
     SelfModel,
     PeerModel,
+    SelfBackend,
+    SelfDevice,
+    PeerBackend,
+    PeerDevice,
+    SelfVadModel,
+    SelfVadBackend,
+    SelfVadDevice,
+    PeerVadModel,
+    PeerVadBackend,
+    PeerVadDevice,
     LogMode,
     UiLocale,
 }
@@ -303,6 +313,28 @@ impl GuiState {
             id: "silero-vad-v6.2".to_owned(),
         });
         session.finish_model_preparation("silero-vad-v6.2", Ok(()));
+        // Deterministic fake enumerated Vulkan devices so headless snapshots
+        // and scripts exercise multi-GPU choice without hardware or drivers.
+        session.publish_devices(vec![
+            crate::domain::DeviceSummary {
+                name: "Fake GPU 0".to_owned(),
+                description: "Fixture Radeon RX 7900 XTX".to_owned(),
+                kind: "vulkan".to_owned(),
+                device_type: "gpu".to_owned(),
+                device_id: Some("0000:03:00.0".to_owned()),
+                memory_total: 24 * 1024 * 1024 * 1024,
+                memory_free: 22 * 1024 * 1024 * 1024,
+            },
+            crate::domain::DeviceSummary {
+                name: "Fake GPU 1".to_owned(),
+                description: "Fixture GeForce RTX 4090".to_owned(),
+                kind: "vulkan".to_owned(),
+                device_type: "gpu".to_owned(),
+                device_id: Some("0000:09:00.0".to_owned()),
+                memory_total: 24 * 1024 * 1024 * 1024,
+                memory_free: 20 * 1024 * 1024 * 1024,
+            },
+        ]);
         Self::new(session)
     }
 

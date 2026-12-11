@@ -9,27 +9,13 @@ use transcribe_cpp::{
     Session, TimestampKind, devices, init_backends_with,
 };
 
+pub use crate::domain::DeviceSummary;
 use crate::resample::TARGET_SAMPLE_RATE;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BackendSelection {
     Cpu,
     Vulkan { device_id: Option<String> },
-}
-
-/// One enumerated compute device, for diagnostics and status reporting.
-/// Registry indices are deliberately omitted: they are not stable across
-/// processes, and [`DeviceSummary::device_id`] is the persistent identity.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceSummary {
-    pub name: String,
-    pub description: String,
-    pub kind: String,
-    pub device_type: String,
-    pub device_id: Option<String>,
-    pub memory_total: u64,
-    pub memory_free: u64,
 }
 
 /// Enumerate the registered compute devices (CPU and, when a driver is

@@ -7,6 +7,31 @@ pub struct ModelKey {
     pub device: String,
 }
 
+/// Compute backend selectable for an ASR or VAD channel assignment.
+/// Only CPU and Vulkan exist; CUDA/ONNX are intentionally unsupported.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ComputeBackend {
+    #[default]
+    Cpu,
+    Vulkan,
+}
+
+/// One enumerated compute device, for diagnostics and settings snapshots.
+/// Registry indices are deliberately omitted: they are not stable across
+/// processes, and [`DeviceSummary::device_id`] is the persistent identity.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSummary {
+    pub name: String,
+    pub description: String,
+    pub kind: String,
+    pub device_type: String,
+    pub device_id: Option<String>,
+    pub memory_total: u64,
+    pub memory_free: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeSharing {
     Shared,

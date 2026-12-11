@@ -507,6 +507,12 @@ fn every_control_in_all_five_windows_has_an_accessible_name() {
         for (key, value) in [
             ("self-model-trigger", "Default (Whisper large-v3-turbo)"),
             ("peer-model-trigger", "Default (Whisper large-v3-turbo)"),
+            ("self-backend-trigger", "CPU"),
+            ("peer-backend-trigger", "CPU"),
+            ("self-vad-model-trigger", "Default (Silero VAD 6.2)"),
+            ("peer-vad-model-trigger", "Default (Silero VAD 6.2)"),
+            ("self-vad-backend-trigger", "CPU"),
+            ("peer-vad-backend-trigger", "CPU"),
             ("log-mode-trigger", "Normal"),
             ("ui-language-trigger", "English"),
         ] {
@@ -517,6 +523,10 @@ fn every_control_in_all_five_windows_has_an_accessible_name() {
                 "{key} shows {value}: {node}"
             );
         }
+        // Device selects are only mounted for Vulkan assignments; CPU never
+        // carries a device id or a dead device picker.
+        assert!(w.find("self-device-trigger").is_none());
+        assert!(w.find("self-vad-device-trigger").is_none());
     })
     .unwrap();
 }
@@ -1710,6 +1720,7 @@ fn the_logging_mode_applies_through_the_injected_applier() {
     open_child(&mut rt, WindowKey::Settings);
 
     rt.with_window("settings", |w| {
+        scroll_child_to(w, "log-mode-trigger");
         choose(w, "log-mode-trigger", "Debug");
     })
     .unwrap();
@@ -1745,8 +1756,11 @@ fn a_logging_mode_application_failure_is_an_honest_error_without_rollback() {
     let mut rt = runtime(state);
     open_child(&mut rt, WindowKey::Settings);
 
-    rt.with_window("settings", |w| choose(w, "log-mode-trigger", "Quiet"))
-        .unwrap();
+    rt.with_window("settings", |w| {
+        scroll_child_to(w, "log-mode-trigger");
+        choose(w, "log-mode-trigger", "Quiet")
+    })
+    .unwrap();
     rt.frame(FRAME);
     let snapshot = rt.state.snapshot();
     // The settings transaction succeeded and stays; nothing claims a rollback.
@@ -1768,11 +1782,31 @@ fn a_logging_mode_application_failure_is_an_honest_error_without_rollback() {
     assert!(rt.find("error-0").is_some());
 }
 
+/// Scroll a child window's scroll view until `key` is inside the visible
+/// viewport, so pointer clicks hit the drawn control rather than a clipped
+/// row below the fold.
+fn scroll_child_to(w: &mut Runtime<GuiState>, key: &str) {
+    let bottom = w.viewport.1 - 36.0;
+    for _ in 0..16 {
+        if let Some((_, y)) = w.find(key)
+            && y > 72.0
+            && y < bottom
+        {
+            return;
+        }
+        w.pointer_move(320.0, 300.0);
+        w.wheel(320.0, 300.0, -240.0);
+        w.frame(FRAME);
+    }
+    panic!("could not scroll {key} into view");
+}
+
 #[test]
 fn choosing_a_locale_in_settings_localizes_all_open_windows_immediately() {
     let mut rt = runtime(scene("control"));
     open_child(&mut rt, WindowKey::Settings);
     rt.with_window("settings", |w| {
+        scroll_child_to(w, "ui-language-trigger");
         choose(w, "ui-language-trigger", "한국어");
     })
     .unwrap();
@@ -1813,6 +1847,206 @@ fn choosing_a_locale_in_settings_localizes_all_open_windows_immediately() {
         );
     })
     .unwrap();
+}
+
+#[test]
+fn settings_configures_asr_and_vad_backends_and_persistent_devices() {
+    use hex_vrc::domain::ComputeBackend;
+
+    let mut rt = runtime(scene("control"));
+    open_child(&mut rt, WindowKey::Settings);
+
+    // Self ASR -> Vulkan exposes the injected fake devices; choosing one
+    // persists its PCI id, and switching back to CPU clears it.
+    rt.with_window("settings", |w| {
+        choose(w, "self-backend-trigger", "Vulkan");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.snapshot().self_channel.backend,
+        ComputeBackend::Vulkan
+    );
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        assert_eq!(
+            node_by_key(&all, "self-device-trigger")["value"].as_str(),
+            Some("Automatic (default GPU)")
+        );
+        choose(
+            w,
+            "self-device-trigger",
+            "Fixture Radeon RX 7900 XTX (0000:03:00.0)",
+        );
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.snapshot().self_channel.device_id.as_deref(),
+        Some("0000:03:00.0")
+    );
+    rt.with_window("settings", |w| {
+        choose(w, "self-backend-trigger", "CPU");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.snapshot().self_channel.backend,
+        ComputeBackend::Cpu
+    );
+    assert_eq!(rt.state.snapshot().self_channel.device_id, None);
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        assert!(w.find("self-device-trigger").is_none());
+    })
+    .unwrap();
+
+    // Peer VAD has an independent model/backend/device assignment.
+    rt.with_window("settings", |w| {
+        scroll_child_to(w, "peer-vad-model-trigger");
+        choose(w, "peer-vad-model-trigger", "Silero VAD 6.2");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    rt.with_window("settings", |w| {
+        choose(w, "peer-vad-backend-trigger", "Vulkan");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        choose(
+            w,
+            "peer-vad-device-trigger",
+            "Fixture GeForce RTX 4090 (0000:09:00.0)",
+        );
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.snapshot().peer_vad.effective_model(),
+        "silero-vad-v6.2"
+    );
+    assert_eq!(rt.state.snapshot().peer_vad.backend, ComputeBackend::Vulkan);
+    assert_eq!(
+        rt.state.snapshot().peer_vad.device_id.as_deref(),
+        Some("0000:09:00.0")
+    );
+    assert_eq!(rt.state.snapshot().self_vad.backend, ComputeBackend::Cpu);
+}
+
+#[test]
+fn settings_shows_a_saved_unavailable_vulkan_device_honestly() {
+    use hex_vrc::domain::ComputeBackend;
+
+    let root = std::env::temp_dir().join(format!(
+        "hex-vrc-gui-unavailable-device-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let store = SettingsStore::load(&root.join("settings.json"));
+    let mut session = UiSession::new(store);
+    session.apply(UiIntent::SetUiLanguage(UiLanguage::English));
+    session.apply(UiIntent::SetVadBackend {
+        source: hex_vrc::domain::AudioSource::SelfSource,
+        backend: ComputeBackend::Vulkan,
+    });
+    session.apply(UiIntent::SetVadDevice {
+        source: hex_vrc::domain::AudioSource::SelfSource,
+        device_id: Some("0000:99:00.0".to_owned()),
+    });
+    // Only one enumerated GPU is injected; the saved 0000:99:00.0 is absent.
+    session.publish_devices(vec![hex_vrc::domain::DeviceSummary {
+        name: "gpu0".into(),
+        description: "Present GPU".into(),
+        kind: "vulkan".into(),
+        device_type: "gpu".into(),
+        device_id: Some("0000:03:00.0".into()),
+        memory_total: 16,
+        memory_free: 12,
+    }]);
+    let mut rt = runtime(GuiState::new(session));
+    open_child(&mut rt, WindowKey::Settings);
+
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        assert_eq!(
+            node_by_key(&all, "self-vad-device-trigger")["value"].as_str(),
+            Some("0000:99:00.0 (Unavailable)")
+        );
+        assert!(w.find("self-vad-device-unavailable").is_some());
+        click(w, "self-vad-device-trigger");
+        let tree = w.accessibility_json();
+        let names: Vec<&str> = option_nodes(&nodes(&tree))
+            .iter()
+            .filter_map(|node| node["name"].as_str())
+            .collect();
+        assert!(names.contains(&"Automatic (default GPU)"));
+        assert!(names.contains(&"Present GPU (0000:03:00.0)"));
+        assert!(names.contains(&"0000:99:00.0 (Unavailable)"));
+        assert!(!names.iter().any(|name| name.contains("#0")));
+        // Choosing automatic recovers cleanly and clears the unavailable note.
+        click_option(w, "Automatic (default GPU)");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    assert_eq!(rt.state.snapshot().self_vad.device_id, None);
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        assert!(w.find("self-vad-device-unavailable").is_none());
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn settings_window_scrolls_and_renders_every_locale_in_light_and_dark() {
+    let dir = snapshot_dir();
+    for language in ALL_LOCALES {
+        for dark in [false, true] {
+            let mut rt = runtime_themed(scene("control"), dark);
+            rt.update(|state, _| {
+                state.emit(UiIntent::SetUiLanguage(language));
+                state.emit(UiIntent::SetVadBackend {
+                    source: hex_vrc::domain::AudioSource::SelfSource,
+                    backend: hex_vrc::domain::ComputeBackend::Vulkan,
+                });
+            });
+            rt.frame(FRAME);
+            rt.frame(FRAME);
+            open_child(&mut rt, WindowKey::Settings);
+            rt.with_window("settings", |w| {
+                w.settle_all();
+                w.frame(FRAME);
+                assert_accessible_window(w, WindowKey::Settings);
+                if let Some((width, height, pixels)) = render_rt(w) {
+                    let theme = if dark { "dark" } else { "light" };
+                    rune::render::write_png(
+                        &dir.join(format!("settings-{}-{theme}.png", language.code())),
+                        width,
+                        height,
+                        &pixels,
+                    )
+                    .unwrap();
+                }
+                // The bottom language card is reachable by scrolling even at
+                // the 520pt default height with both compute cards expanded.
+                scroll_child_to(w, "ui-language-trigger");
+                let tree = w.accessibility_json();
+                let all = nodes(&tree);
+                let strings = i18n::strings(language);
+                assert_eq!(
+                    node_by_key(&all, "ui-language-trigger")["name"].as_str(),
+                    Some(strings.ui_language)
+                );
+            })
+            .unwrap();
+        }
+    }
 }
 
 /// A quiet fake run for the wake regression: it publishes nothing on its

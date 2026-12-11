@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::domain::{ComputeBackend, ModelKey};
 use crate::durable::atomic_write;
 use crate::locale::{DefaultTargets, UiLanguage};
 use crate::logging::LogMode;
-use crate::vad::PURIPULY_VAD_MODEL_ID;
+use crate::model_catalog::{ModelDefinition, ModelRole};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -63,24 +64,109 @@ pub struct TranscriptionSettings {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChannelTranscriptionSettings {
-    pub model: Option<String>,
+    #[serde(flatten)]
+    pub assignment: ModelAssignment,
     pub language: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VadSettings {
-    pub self_model: Option<String>,
-    pub peer_model: Option<String>,
+    pub self_channel: ModelAssignment,
+    pub peer_channel: ModelAssignment,
 }
 
-impl Default for VadSettings {
-    fn default() -> Self {
-        Self {
-            self_model: Some(PURIPULY_VAD_MODEL_ID.into()),
-            peer_model: Some(PURIPULY_VAD_MODEL_ID.into()),
+/// One channel's model, backend, and optional persistent Vulkan device choice.
+/// `model: None` resolves to the role's pinned default; `device_id: None` on
+/// Vulkan means automatic device selection, while on CPU it must be `None`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelAssignment {
+    pub model: Option<String>,
+    pub backend: ComputeBackend,
+    pub device_id: Option<String>,
+}
+
+impl ModelAssignment {
+    /// The effective catalog model id for `role`.
+    pub fn effective_model(&self, role: ModelRole) -> &str {
+        self.model
+            .as_deref()
+            .unwrap_or_else(|| role.default_model())
+    }
+
+    /// The canonical runtime key shared by equal `{artifact, backend, device}`
+    /// assignments. CPU never carries a device string; Vulkan `None` is empty.
+    pub fn model_key(&self, role: ModelRole) -> ModelKey {
+        ModelKey {
+            artifact: self.effective_model(role).to_owned(),
+            backend: match self.backend {
+                ComputeBackend::Cpu => "cpu".into(),
+                ComputeBackend::Vulkan => "vulkan".into(),
+            },
+            device: match self.backend {
+                ComputeBackend::Cpu => String::new(),
+                ComputeBackend::Vulkan => self.device_id.clone().unwrap_or_default(),
+            },
         }
     }
+
+    /// Validate the model's role, the backend/device combination, and any
+    /// explicit persistent device identifier.
+    pub fn validate(&self, role: ModelRole) -> Result<(), String> {
+        if let Some(id) = &self.model {
+            ModelDefinition::for_role(id, role)?;
+        }
+        match self.backend {
+            ComputeBackend::Cpu if self.device_id.is_some() => {
+                Err("CPU model assignments cannot carry a Vulkan device id".into())
+            }
+            ComputeBackend::Vulkan => {
+                if let Some(device_id) = &self.device_id {
+                    validate_device_id(device_id)?;
+                }
+                Ok(())
+            }
+            ComputeBackend::Cpu => Ok(()),
+        }
+    }
+
+    /// Restore invariants on a decoded settings file: CPU never retains a
+    /// device id and an empty device id means automatic selection.
+    fn sanitize(&mut self) -> bool {
+        let mut repaired = false;
+        if self.backend == ComputeBackend::Cpu && self.device_id.is_some() {
+            self.device_id = None;
+            repaired = true;
+        }
+        if self.device_id.as_deref() == Some("") {
+            self.device_id = None;
+            repaired = true;
+        }
+        repaired
+    }
+}
+
+/// Validate a persistent Vulkan device identifier (`domain:bus:device.function`
+/// from `VK_EXT_pci_bus_info`, or another non-empty hardware identifier).
+/// Availability is deliberately not checked here: a saved GPU may be
+/// temporarily disconnected and must remain representable in settings.
+pub fn validate_device_id(device_id: &str) -> Result<(), String> {
+    if device_id.is_empty() || device_id.trim() != device_id {
+        return Err(
+            "a Vulkan device id must be non-empty and have no surrounding whitespace".into(),
+        );
+    }
+    if device_id.chars().count() > 128 {
+        return Err("a Vulkan device id must be at most 128 characters".into());
+    }
+    if device_id
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("a Vulkan device id must not contain whitespace or control characters".into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -160,7 +246,8 @@ impl SettingsStore {
                 return Self::invalid(path, &format!("settings JSON is invalid: {error}"));
             }
         };
-        let (settings, repaired) = decode_with_repair(value);
+        let (mut settings, mut repaired) = decode_with_repair(value);
+        repaired |= sanitize_assignments(&mut settings);
         if !repaired {
             return Self::new(path, settings, true, None);
         }
@@ -229,6 +316,21 @@ impl SettingsStore {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         atomic_write(&self.path, &bytes)
     }
+}
+
+fn sanitize_assignments(settings: &mut Settings) -> bool {
+    let mut repaired = false;
+    for assignment in [
+        &mut settings.transcription.self_channel.assignment,
+        &mut settings.transcription.peer_channel.assignment,
+        &mut settings.vad.self_channel,
+        &mut settings.vad.peer_channel,
+    ] {
+        if assignment.sanitize() {
+            repaired = true;
+        }
+    }
+    repaired
 }
 
 fn decode_with_repair<T>(value: Value) -> (T, bool)
@@ -386,13 +488,93 @@ mod tests {
     #[test]
     fn self_and_peer_models_are_independent_settings() {
         let mut settings = Settings::default();
-        settings.transcription.self_channel.model = Some("whisper".into());
-        settings.transcription.peer_channel.model = Some("parakeet".into());
+        settings.transcription.self_channel.assignment.model = Some("whisper".into());
+        settings.transcription.peer_channel.assignment.model = Some("parakeet".into());
         assert_ne!(
-            settings.transcription.self_channel.model,
-            settings.transcription.peer_channel.model
+            settings.transcription.self_channel.assignment.model,
+            settings.transcription.peer_channel.assignment.model
         );
-        assert_eq!(settings.vad.self_model, settings.vad.peer_model);
+        assert_eq!(settings.vad.self_channel, settings.vad.peer_channel);
+        assert_eq!(
+            settings.vad.self_channel.effective_model(ModelRole::Vad),
+            "silero-vad-v6.2"
+        );
+        assert_eq!(
+            settings.transcription.self_channel.assignment.backend,
+            ComputeBackend::Cpu
+        );
+        assert_eq!(settings.vad.self_channel.device_id, None);
+    }
+
+    #[test]
+    fn model_assignments_round_trip_and_enforce_role_and_device_rules() {
+        let assignment = ModelAssignment {
+            model: Some("silero-vad-v6.2".into()),
+            backend: ComputeBackend::Vulkan,
+            device_id: Some("0000:03:00.0".into()),
+        };
+        assert!(assignment.validate(ModelRole::Vad).is_ok());
+        assert!(assignment.validate(ModelRole::Asr).is_err());
+        assert_eq!(
+            assignment.model_key(ModelRole::Vad),
+            ModelKey {
+                artifact: "silero-vad-v6.2".into(),
+                backend: "vulkan".into(),
+                device: "0000:03:00.0".into(),
+            }
+        );
+        assert_eq!(
+            ModelAssignment::default().model_key(ModelRole::Asr),
+            ModelKey {
+                artifact: "whisper-large-v3-turbo".into(),
+                backend: "cpu".into(),
+                device: String::new(),
+            }
+        );
+        let cpu_with_device = ModelAssignment {
+            backend: ComputeBackend::Cpu,
+            device_id: Some("0000:03:00.0".into()),
+            ..ModelAssignment::default()
+        };
+        assert!(cpu_with_device.validate(ModelRole::Asr).is_err());
+        for bad in ["", " 0000:01:00.0", "0000:01:00.0 ", "has space", "bad\nid"] {
+            assert!(validate_device_id(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_device_id(&"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn loading_repairs_invalid_backends_and_strips_cpu_device_ids() {
+        let directory = TestDirectory::new("repair-compute");
+        let path = directory.path().join("settings.json");
+        fs::write(
+            &path,
+            br#"{
+                "transcription": {"self_channel": {"backend": "cuda"}},
+                "vad": {"peer_channel": {"backend": "cpu", "device_id": "0000:01:00.0"}}
+            }"#,
+        )
+        .unwrap();
+        let store = SettingsStore::load(&path);
+        assert!(store.warning().is_some());
+        assert_eq!(
+            store
+                .settings()
+                .transcription
+                .self_channel
+                .assignment
+                .backend,
+            ComputeBackend::Cpu
+        );
+        assert_eq!(store.settings().vad.peer_channel.device_id, None);
+        assert_eq!(
+            store.settings().vad.peer_channel.backend,
+            ComputeBackend::Cpu
+        );
+        store.save().unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["transcription"]["self_channel"]["backend"], "cpu");
+        assert_eq!(saved["vad"]["peer_channel"]["device_id"], Value::Null);
     }
 
     #[test]

@@ -30,6 +30,7 @@ use hex_vrc::paths::AppPaths;
 use hex_vrc::probe_client::{self, ProbeMode, ProbeRequest};
 use hex_vrc::self_output::{ManualTextProcessor, ProductionSelfOutput};
 use hex_vrc::settings::SettingsStore;
+use hex_vrc::transcribe::enumerate_devices;
 use hex_vrc::translation_history::TranslationHistory;
 use hex_vrc::ui::{self, GuiState, PrepareExecutor, ProbeExecutor};
 
@@ -70,6 +71,13 @@ fn main() -> ExitCode {
     // `Unverified`, never `Verified` — verification happens only through an
     // explicit preparation.
     session.publish_model_inventory(&model_inventory(&paths));
+    // Native CPU/Vulkan enumeration belongs to the composition root only;
+    // the session and views receive the immutable device snapshot list.
+    let devices = enumerate_devices().unwrap_or_else(|error| {
+        eprintln!("hex-vrc-gui: compute device enumeration failed: {error}");
+        Vec::new()
+    });
+    session.publish_devices(devices);
 
     if !commands.is_empty() {
         return run_commands(session, &commands);

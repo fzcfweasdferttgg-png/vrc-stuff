@@ -18,10 +18,12 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::AudioSource;
+use crate::domain::{AudioSource, ComputeBackend, DeviceSummary};
 use crate::locale::UiLanguage;
 use crate::logging::LogMode;
-use crate::settings::{Settings, SettingsStore};
+use crate::model_catalog::ModelDefinition;
+pub use crate::model_catalog::ModelRole;
+use crate::settings::{ModelAssignment, Settings, SettingsStore, validate_device_id};
 
 /// Newest transcript entries kept for the Control view; older ones drop off.
 pub const MAX_TRANSCRIPTS: usize = 50;
@@ -298,14 +300,43 @@ impl ManualTextState {
     }
 }
 
-/// One speech channel as the Control view renders it.
+/// One speech channel as the Control and Settings views render it.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChannelSnapshot {
     pub enabled: bool,
     /// Manually selected source language; `None` until one is chosen.
     pub source_language: Option<String>,
-    /// Selected ASR model id, when one is configured.
+    /// Selected ASR model id; `None` resolves to the default Whisper model.
     pub model: Option<String>,
+    pub backend: ComputeBackend,
+    /// Persistent Vulkan PCI device id; `None` is automatic (and always
+    /// `None` when `backend` is `Cpu`).
+    pub device_id: Option<String>,
+}
+
+impl ChannelSnapshot {
+    /// The resolved ASR model id for this channel.
+    pub fn effective_model(&self) -> &str {
+        self.model.as_deref().unwrap_or("whisper-large-v3-turbo")
+    }
+}
+
+/// One VAD channel assignment as the Settings view renders it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VadChannelSnapshot {
+    /// Selected VAD model id; `None` resolves to the default Silero 6.2 model.
+    pub model: Option<String>,
+    pub backend: ComputeBackend,
+    /// Persistent Vulkan PCI device id; `None` is automatic (and always
+    /// `None` when `backend` is `Cpu`).
+    pub device_id: Option<String>,
+}
+
+impl VadChannelSnapshot {
+    /// The resolved VAD model id for this channel.
+    pub fn effective_model(&self) -> &str {
+        self.model.as_deref().unwrap_or("silero-vad-v6.2")
+    }
 }
 
 /// Translation stage as the Control view renders it.
@@ -387,16 +418,6 @@ pub struct LogEntry {
     pub message: String,
 }
 
-/// The pipeline role of one catalog model.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ModelRole {
-    /// Speech recognition (Whisper large-v3-turbo).
-    Asr,
-    /// Voice activity detection (Silero VAD 6.2).
-    Vad,
-}
-
 /// The honest state of one catalog model. `Verified` is only ever published
 /// after the exact byte count and SHA-256 passed; a file merely existing at
 /// the install path is `Unverified`, never `Verified`.
@@ -433,14 +454,6 @@ pub struct ModelEntry {
     pub state: ModelState,
 }
 
-/// The pipeline role of one catalog model id.
-fn role_of(id: crate::model_catalog::ModelId) -> ModelRole {
-    match id {
-        crate::model_catalog::ModelId::WhisperLargeV3Turbo => ModelRole::Asr,
-        crate::model_catalog::ModelId::SileroVad62 => ModelRole::Vad,
-    }
-}
-
 /// The catalog definitions as fresh snapshot entries, all `Unknown` until the
 /// composition root injects an inventory or a preparation completes.
 fn initial_model_entries() -> Vec<ModelEntry> {
@@ -448,7 +461,7 @@ fn initial_model_entries() -> Vec<ModelEntry> {
         .iter()
         .map(|definition| ModelEntry {
             id: definition.id.as_str().to_owned(),
-            role: role_of(definition.id),
+            role: definition.role,
             bytes: definition.bytes,
             state: ModelState::Unknown,
         })
@@ -494,6 +507,11 @@ pub struct UiSnapshot {
     pub pipeline: PipelineState,
     pub self_channel: ChannelSnapshot,
     pub peer_channel: ChannelSnapshot,
+    pub self_vad: VadChannelSnapshot,
+    pub peer_vad: VadChannelSnapshot,
+    /// Compute devices enumerated by the composition root and injected into
+    /// the session. Application and views never enumerate native devices.
+    pub devices: Vec<DeviceSummary>,
     pub translation: TranslationSnapshot,
     pub overlay_enabled: bool,
     pub ui_language: UiLanguage,
@@ -539,6 +557,37 @@ pub enum UiIntent {
         source: AudioSource,
         model: Option<String>,
     },
+    /// Set a channel's ASR compute backend. Switching to CPU clears any
+    /// Vulkan device id; switching to Vulkan defaults to automatic selection
+    /// unless a device is already saved. Locked while the pipeline is active.
+    SetAsrBackend {
+        source: AudioSource,
+        backend: ComputeBackend,
+    },
+    /// Set a channel's persistent Vulkan device id (`None` = automatic).
+    /// Rejected on CPU and while the pipeline is active.
+    SetAsrDevice {
+        source: AudioSource,
+        device_id: Option<String>,
+    },
+    /// Select a channel's VAD model (`None` = pinned Silero VAD 6.2).
+    /// Only catalog VAD models are accepted; locked while active.
+    SetVadModel {
+        source: AudioSource,
+        model: Option<String>,
+    },
+    /// Set a channel's independent VAD compute backend. Switching to CPU
+    /// clears any Vulkan device id. Locked while the pipeline is active.
+    SetVadBackend {
+        source: AudioSource,
+        backend: ComputeBackend,
+    },
+    /// Set a channel's persistent Vulkan VAD device id (`None` = automatic).
+    /// Rejected on CPU and while the pipeline is active.
+    SetVadDevice {
+        source: AudioSource,
+        device_id: Option<String>,
+    },
     /// Persist a logging mode. The composition root applies the change to the
     /// process logger after the transaction succeeds; a runtime application
     /// failure is published as an error without rolling the setting back.
@@ -575,6 +624,7 @@ pub struct UiSession {
     transcripts: VecDeque<TranscriptEntry>,
     errors: VecDeque<UiError>,
     models: Vec<ModelEntry>,
+    devices: Vec<DeviceSummary>,
     probe: ProbeState,
     logs: VecDeque<LogEntry>,
     manual_text: ManualTextState,
@@ -597,6 +647,7 @@ impl UiSession {
             transcripts: VecDeque::new(),
             errors: VecDeque::new(),
             models: initial_model_entries(),
+            devices: Vec::new(),
             probe: ProbeState::Idle,
             logs: VecDeque::new(),
             manual_text: ManualTextState::Idle,
@@ -618,6 +669,9 @@ impl UiSession {
                 &self.settings.transcription.peer_channel,
                 self.peer_enabled,
             ),
+            self_vad: vad_snapshot(&self.settings.vad.self_channel),
+            peer_vad: vad_snapshot(&self.settings.vad.peer_channel),
+            devices: self.devices.clone(),
             translation: TranslationSnapshot {
                 enabled: self.settings.translation.enabled,
                 self_target: self.settings.translation.self_target_language.clone(),
@@ -640,6 +694,24 @@ impl UiSession {
     /// The settings this session would persist; read-only for frontends.
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Inject the composition root's enumerated compute devices. Application
+    /// and views never enumerate native devices themselves; devices without a
+    /// persistent `device_id` stay informational and are never indexed.
+    pub fn publish_devices(&mut self, mut devices: Vec<DeviceSummary>) {
+        devices.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| b.device_id.is_some().cmp(&a.device_id.is_some()))
+                .then_with(|| a.device_id.cmp(&b.device_id))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        devices.dedup_by(|a, b| {
+            a.kind == b.kind && a.device_id.is_some() && a.device_id == b.device_id
+        });
+        self.devices = devices;
+        self.revision += 1;
     }
 
     /// Validate one intent, perform its transaction, and record the typed
@@ -667,7 +739,22 @@ impl UiSession {
                 self.persist(intent.clone())
             }
             UiIntent::SetAsrModel { source, model } => {
-                self.set_asr_model(*source, model.clone(), &intent)
+                self.set_model(ModelRole::Asr, *source, model.clone(), &intent)
+            }
+            UiIntent::SetAsrBackend { source, backend } => {
+                self.set_backend(ModelRole::Asr, *source, *backend, &intent)
+            }
+            UiIntent::SetAsrDevice { source, device_id } => {
+                self.set_device(ModelRole::Asr, *source, device_id.clone(), &intent)
+            }
+            UiIntent::SetVadModel { source, model } => {
+                self.set_model(ModelRole::Vad, *source, model.clone(), &intent)
+            }
+            UiIntent::SetVadBackend { source, backend } => {
+                self.set_backend(ModelRole::Vad, *source, *backend, &intent)
+            }
+            UiIntent::SetVadDevice { source, device_id } => {
+                self.set_device(ModelRole::Vad, *source, device_id.clone(), &intent)
             }
             UiIntent::SetLogMode(mode) => {
                 self.settings.logging.mode = *mode;
@@ -769,8 +856,22 @@ impl UiSession {
         self.persist(intent.clone())
     }
 
-    fn set_asr_model(
+    fn assignment_for(&mut self, role: ModelRole, source: AudioSource) -> &mut ModelAssignment {
+        match (role, source) {
+            (ModelRole::Asr, AudioSource::SelfSource) => {
+                &mut self.settings.transcription.self_channel.assignment
+            }
+            (ModelRole::Asr, AudioSource::Peer) => {
+                &mut self.settings.transcription.peer_channel.assignment
+            }
+            (ModelRole::Vad, AudioSource::SelfSource) => &mut self.settings.vad.self_channel,
+            (ModelRole::Vad, AudioSource::Peer) => &mut self.settings.vad.peer_channel,
+        }
+    }
+
+    fn set_model(
         &mut self,
+        role: ModelRole,
         source: AudioSource,
         model: Option<String>,
         intent: &UiIntent,
@@ -778,37 +879,75 @@ impl UiSession {
         if self.pipeline.is_active() {
             return IntentOutcome::Rejected {
                 intent: intent.clone(),
-                reason: "stop the pipeline before changing models".to_owned(),
+                reason: format!("stop the pipeline before changing {} models", role.label()),
             };
         }
         let normalized = match model {
-            // `None` is the documented default: the pinned Whisper
-            // large-v3-turbo the capture runtime resolves an absent selection
-            // to. It is always a valid choice.
+            // `None` resolves to the role's pinned default model.
             None => None,
-            Some(id) => match crate::model_catalog::ModelDefinition::by_id(&id) {
-                Some(definition) if role_of(definition.id) == ModelRole::Asr => {
-                    Some(definition.id.as_str().to_owned())
-                }
-                Some(_) => {
+            Some(id) => match ModelDefinition::for_role(&id, role) {
+                Ok(definition) => Some(definition.id.as_str().to_owned()),
+                Err(reason) => {
                     return IntentOutcome::Rejected {
                         intent: intent.clone(),
-                        reason: format!("{id} is not an ASR model"),
-                    };
-                }
-                None => {
-                    return IntentOutcome::Rejected {
-                        intent: intent.clone(),
-                        reason: format!("unknown model: {id}"),
+                        reason,
                     };
                 }
             },
         };
-        let channel = match source {
-            AudioSource::SelfSource => &mut self.settings.transcription.self_channel,
-            AudioSource::Peer => &mut self.settings.transcription.peer_channel,
-        };
-        channel.model = normalized;
+        self.assignment_for(role, source).model = normalized;
+        self.persist(intent.clone())
+    }
+
+    fn set_backend(
+        &mut self,
+        role: ModelRole,
+        source: AudioSource,
+        backend: ComputeBackend,
+        intent: &UiIntent,
+    ) -> IntentOutcome {
+        if self.pipeline.is_active() {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "stop the pipeline before changing compute backends".to_owned(),
+            };
+        }
+        let assignment = self.assignment_for(role, source);
+        assignment.backend = backend;
+        if backend == ComputeBackend::Cpu {
+            assignment.device_id = None;
+        }
+        self.persist(intent.clone())
+    }
+
+    fn set_device(
+        &mut self,
+        role: ModelRole,
+        source: AudioSource,
+        device_id: Option<String>,
+        intent: &UiIntent,
+    ) -> IntentOutcome {
+        if self.pipeline.is_active() {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "stop the pipeline before changing compute devices".to_owned(),
+            };
+        }
+        if self.assignment_for(role, source).backend != ComputeBackend::Vulkan {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "select the Vulkan backend before choosing a Vulkan device".to_owned(),
+            };
+        }
+        if let Some(device_id) = &device_id
+            && let Err(reason) = validate_device_id(device_id)
+        {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason,
+            };
+        }
+        self.assignment_for(role, source).device_id = device_id;
         self.persist(intent.clone())
     }
 
@@ -850,6 +989,23 @@ impl UiSession {
                 return IntentOutcome::Rejected {
                     intent: intent.clone(),
                     reason: format!("select a {name} source language before starting"),
+                };
+            }
+            if enabled && let Err(reason) = channel.assignment.validate(ModelRole::Asr) {
+                return IntentOutcome::Rejected {
+                    intent: intent.clone(),
+                    reason: format!("invalid {name} ASR assignment: {reason}"),
+                };
+            }
+        }
+        for (enabled, assignment, name) in [
+            (self.self_enabled, &self.settings.vad.self_channel, "self"),
+            (self.peer_enabled, &self.settings.vad.peer_channel, "peer"),
+        ] {
+            if enabled && let Err(reason) = assignment.validate(ModelRole::Vad) {
+                return IntentOutcome::Rejected {
+                    intent: intent.clone(),
+                    reason: format!("invalid {name} VAD assignment: {reason}"),
                 };
             }
         }
@@ -1168,7 +1324,17 @@ fn channel_snapshot(
     ChannelSnapshot {
         enabled,
         source_language: channel.language.clone(),
-        model: channel.model.clone(),
+        model: channel.assignment.model.clone(),
+        backend: channel.assignment.backend,
+        device_id: channel.assignment.device_id.clone(),
+    }
+}
+
+fn vad_snapshot(assignment: &ModelAssignment) -> VadChannelSnapshot {
+    VadChannelSnapshot {
+        model: assignment.model.clone(),
+        backend: assignment.backend,
+        device_id: assignment.device_id.clone(),
     }
 }
 
@@ -1185,8 +1351,10 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, max: usize) {
 /// Grammar: `start`, `stop`, `self on|off`, `peer on|off`, `translation
 /// on|off`, `overlay on|off`, `source-language self|peer CODE|none`,
 /// `target-language self|peer CODE`, `ui-language CODE`, `asr-model self|peer
-/// ID|none`, `log-mode quiet|normal|debug`, `prepare-model ID`, `probe
-/// system|capture`, `clear-transcripts`.
+/// ID|none`, `asr-backend self|peer cpu|vulkan`, `asr-device self|peer ID|auto`,
+/// `vad-model self|peer ID|none`, `vad-backend self|peer cpu|vulkan`,
+/// `vad-device self|peer ID|auto`, `log-mode quiet|normal|debug`,
+/// `prepare-model ID`, `probe system|capture`, `clear-transcripts`.
 pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
     let on_off = |value: Option<&&str>| -> Result<bool, String> {
         match value.map(|v| v.to_ascii_lowercase()) {
@@ -1246,6 +1414,33 @@ pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
                 model,
             })
         }
+        ["asr-backend", which, backend] => Ok(UiIntent::SetAsrBackend {
+            source: source(Some(&which))?,
+            backend: parse_backend(backend)?,
+        }),
+        ["asr-device", which, id] => Ok(UiIntent::SetAsrDevice {
+            source: source(Some(&which))?,
+            device_id: parse_device_arg(id),
+        }),
+        ["vad-model", which, id] => {
+            let model = if id.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some((*id).to_owned())
+            };
+            Ok(UiIntent::SetVadModel {
+                source: source(Some(&which))?,
+                model,
+            })
+        }
+        ["vad-backend", which, backend] => Ok(UiIntent::SetVadBackend {
+            source: source(Some(&which))?,
+            backend: parse_backend(backend)?,
+        }),
+        ["vad-device", which, id] => Ok(UiIntent::SetVadDevice {
+            source: source(Some(&which))?,
+            device_id: parse_device_arg(id),
+        }),
         ["log-mode", mode] => {
             let mode = mode.parse::<LogMode>()?;
             Ok(UiIntent::SetLogMode(mode))
@@ -1266,10 +1461,30 @@ pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
             "unsupported command: {} (expected start, stop, self on|off, peer on|off, \
              translation on|off, overlay on|off, source-language self|peer CODE|none, \
              target-language self|peer CODE, ui-language CODE, asr-model self|peer ID|none, \
-             log-mode quiet|normal|debug, prepare-model ID, \
+             asr-backend self|peer cpu|vulkan, asr-device self|peer ID|auto, \
+             vad-model self|peer ID|none, vad-backend self|peer cpu|vulkan, \
+             vad-device self|peer ID|auto, log-mode quiet|normal|debug, prepare-model ID, \
              probe system|capture, clear-transcripts)",
             arguments.join(" ")
         )),
+    }
+}
+
+fn parse_backend(value: &str) -> Result<ComputeBackend, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "cpu" => Ok(ComputeBackend::Cpu),
+        "vulkan" => Ok(ComputeBackend::Vulkan),
+        other => Err(format!(
+            "unsupported compute backend: {other} (expected cpu or vulkan)"
+        )),
+    }
+}
+
+fn parse_device_arg(value: &str) -> Option<String> {
+    if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(value.to_owned())
     }
 }
 
@@ -1788,6 +2003,41 @@ mod tests {
                 },
             ),
             (
+                &["asr-backend", "peer", "vulkan"],
+                UiIntent::SetAsrBackend {
+                    source: AudioSource::Peer,
+                    backend: ComputeBackend::Vulkan,
+                },
+            ),
+            (
+                &["asr-device", "peer", "0000:03:00.0"],
+                UiIntent::SetAsrDevice {
+                    source: AudioSource::Peer,
+                    device_id: Some("0000:03:00.0".to_owned()),
+                },
+            ),
+            (
+                &["vad-model", "self", "silero-vad-v6.2"],
+                UiIntent::SetVadModel {
+                    source: AudioSource::SelfSource,
+                    model: Some("silero-vad-v6.2".to_owned()),
+                },
+            ),
+            (
+                &["vad-backend", "self", "vulkan"],
+                UiIntent::SetVadBackend {
+                    source: AudioSource::SelfSource,
+                    backend: ComputeBackend::Vulkan,
+                },
+            ),
+            (
+                &["vad-device", "self", "auto"],
+                UiIntent::SetVadDevice {
+                    source: AudioSource::SelfSource,
+                    device_id: None,
+                },
+            ),
+            (
                 &["log-mode", "debug"],
                 UiIntent::SetLogMode(crate::logging::LogMode::Debug),
             ),
@@ -1825,6 +2075,9 @@ mod tests {
         assert!(parse_command(&["prepare-model"]).is_err());
         assert!(parse_command(&["ui-language", "koo"]).is_err());
         assert!(parse_command(&["log-mode", "everything"]).is_err());
+        assert!(parse_command(&["asr-backend", "self", "cuda"]).is_err());
+        assert!(parse_command(&["vad-backend", "peer", "onnx"]).is_err());
+        assert!(parse_command(&["vad-device", "peer"]).is_err());
         assert_eq!(
             parse_command(&["ui-language", "ru-RU"]).unwrap(),
             UiIntent::SetUiLanguage(UiLanguage::Russian)
@@ -1969,6 +2222,7 @@ mod tests {
                 .settings()
                 .transcription
                 .peer_channel
+                .assignment
                 .model
                 .as_deref(),
             Some("whisper-large-v3-turbo")
@@ -2049,6 +2303,292 @@ mod tests {
         assert!(reason.contains("could not be saved"));
         assert_eq!(session.snapshot().self_channel.model, None);
         assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+    }
+
+    #[test]
+    fn vad_backend_and_device_intents_validate_roles_devices_and_independence() {
+        let (directory, mut session) = session("vad-compute");
+        // Default VAD is Silero 6.2 on CPU with no device id.
+        assert_eq!(
+            session.snapshot().self_vad.effective_model(),
+            "silero-vad-v6.2"
+        );
+        assert_eq!(session.snapshot().self_vad.backend, ComputeBackend::Cpu);
+        assert_eq!(session.snapshot().self_vad.device_id, None);
+
+        // Wrong-role and unknown models are rejected without changing state.
+        for (model, expected) in [
+            ("whisper-large-v3-turbo", "not a VAD model"),
+            ("missing-vad", "unknown model"),
+        ] {
+            let outcome = session.apply(UiIntent::SetVadModel {
+                source: AudioSource::SelfSource,
+                model: Some(model.to_owned()),
+            });
+            let IntentOutcome::Rejected { reason, .. } = outcome else {
+                panic!("expected rejection for {model}");
+            };
+            assert!(reason.contains(expected), "{reason}");
+        }
+
+        // Choosing a device while on CPU is rejected.
+        let outcome = session.apply(UiIntent::SetVadDevice {
+            source: AudioSource::SelfSource,
+            device_id: Some("0000:03:00.0".to_owned()),
+        });
+        assert!(matches!(outcome, IntentOutcome::Rejected { .. }));
+
+        // Self VAD can use an explicit Vulkan PCI device independently of peer.
+        assert!(matches!(
+            session.apply(UiIntent::SetVadBackend {
+                source: AudioSource::SelfSource,
+                backend: ComputeBackend::Vulkan,
+            }),
+            IntentOutcome::Saved { .. }
+        ));
+        assert!(matches!(
+            session.apply(UiIntent::SetVadDevice {
+                source: AudioSource::SelfSource,
+                device_id: Some("0000:03:00.0".to_owned()),
+            }),
+            IntentOutcome::Saved { .. }
+        ));
+        // Peer VAD can select Vulkan automatic (None device id).
+        session.apply(UiIntent::SetVadBackend {
+            source: AudioSource::Peer,
+            backend: ComputeBackend::Vulkan,
+        });
+        assert_eq!(
+            session.snapshot().self_vad.device_id.as_deref(),
+            Some("0000:03:00.0")
+        );
+        assert_eq!(session.snapshot().peer_vad.device_id, None);
+
+        // Invalid device ids are rejected.
+        for bad in ["", " 0000:01:00.0", "has space", "ctrl\u{7}id"] {
+            let outcome = session.apply(UiIntent::SetVadDevice {
+                source: AudioSource::Peer,
+                device_id: Some(bad.to_owned()),
+            });
+            assert!(
+                matches!(outcome, IntentOutcome::Rejected { .. }),
+                "{bad:?} must be rejected"
+            );
+        }
+
+        // Switching back to CPU clears the persistent device id.
+        session.apply(UiIntent::SetVadBackend {
+            source: AudioSource::SelfSource,
+            backend: ComputeBackend::Cpu,
+        });
+        assert_eq!(session.snapshot().self_vad.device_id, None);
+
+        let reloaded = SettingsStore::load(&directory.path().join("settings.json"));
+        assert_eq!(
+            reloaded.settings().vad.self_channel.backend,
+            ComputeBackend::Cpu
+        );
+        assert_eq!(reloaded.settings().vad.self_channel.device_id, None);
+        assert_eq!(
+            reloaded.settings().vad.peer_channel.backend,
+            ComputeBackend::Vulkan
+        );
+        assert_eq!(reloaded.settings().vad.peer_channel.device_id, None);
+    }
+
+    #[test]
+    fn asr_backend_and_device_intents_persist_and_clear_on_cpu() {
+        let (directory, mut session) = session("asr-compute");
+        session.apply(UiIntent::SetAsrBackend {
+            source: AudioSource::Peer,
+            backend: ComputeBackend::Vulkan,
+        });
+        session.apply(UiIntent::SetAsrDevice {
+            source: AudioSource::Peer,
+            device_id: Some("0000:09:00.0".to_owned()),
+        });
+        assert_eq!(
+            session.snapshot().peer_channel.device_id.as_deref(),
+            Some("0000:09:00.0")
+        );
+        session.apply(UiIntent::SetAsrBackend {
+            source: AudioSource::Peer,
+            backend: ComputeBackend::Cpu,
+        });
+        assert_eq!(session.snapshot().peer_channel.device_id, None);
+        assert_eq!(
+            session
+                .settings()
+                .transcription
+                .peer_channel
+                .assignment
+                .device_id,
+            None
+        );
+
+        let reloaded = SettingsStore::load(&directory.path().join("settings.json"));
+        assert_eq!(
+            reloaded
+                .settings()
+                .transcription
+                .peer_channel
+                .assignment
+                .backend,
+            ComputeBackend::Cpu
+        );
+    }
+
+    #[test]
+    fn all_model_backend_and_device_changes_lock_while_pipeline_is_active() {
+        let (_directory, mut session) = session("compute-locked");
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::SelfSource,
+            language: Some("en".to_owned()),
+        });
+        session.apply(UiIntent::SetPeerEnabled(false));
+        session.apply(UiIntent::Start);
+        session.apply_capture_event(CaptureEvent::Started);
+        assert_eq!(session.snapshot().pipeline, PipelineState::Running);
+
+        let intents = [
+            UiIntent::SetAsrModel {
+                source: AudioSource::SelfSource,
+                model: None,
+            },
+            UiIntent::SetAsrBackend {
+                source: AudioSource::SelfSource,
+                backend: ComputeBackend::Vulkan,
+            },
+            UiIntent::SetAsrDevice {
+                source: AudioSource::SelfSource,
+                device_id: Some("0000:01:00.0".into()),
+            },
+            UiIntent::SetVadModel {
+                source: AudioSource::SelfSource,
+                model: None,
+            },
+            UiIntent::SetVadBackend {
+                source: AudioSource::SelfSource,
+                backend: ComputeBackend::Vulkan,
+            },
+            UiIntent::SetVadDevice {
+                source: AudioSource::SelfSource,
+                device_id: Some("0000:01:00.0".into()),
+            },
+        ];
+        for intent in intents {
+            let outcome = session.apply(intent.clone());
+            let IntentOutcome::Rejected { reason, .. } = outcome else {
+                panic!("{intent:?} must be rejected while running");
+            };
+            assert!(reason.contains("stop the pipeline"), "{reason}");
+        }
+        session.apply(UiIntent::Stop);
+        assert_eq!(session.snapshot().pipeline, PipelineState::Stopping);
+        assert!(matches!(
+            session.apply(UiIntent::SetVadBackend {
+                source: AudioSource::SelfSource,
+                backend: ComputeBackend::Vulkan,
+            }),
+            IntentOutcome::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn failed_backend_and_vad_saves_roll_back_to_the_previous_state() {
+        let directory = TestDirectory::new("compute-revert");
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, b"not json").unwrap();
+        let mut session = UiSession::new(SettingsStore::load(&path));
+        for intent in [
+            UiIntent::SetAsrBackend {
+                source: AudioSource::SelfSource,
+                backend: ComputeBackend::Vulkan,
+            },
+            UiIntent::SetVadModel {
+                source: AudioSource::SelfSource,
+                model: Some("silero-vad-v6.2".into()),
+            },
+            UiIntent::SetVadBackend {
+                source: AudioSource::SelfSource,
+                backend: ComputeBackend::Vulkan,
+            },
+        ] {
+            let outcome = session.apply(intent);
+            assert!(matches!(outcome, IntentOutcome::Reverted { .. }));
+        }
+        assert_eq!(session.snapshot().self_channel.backend, ComputeBackend::Cpu);
+        assert_eq!(session.snapshot().self_vad.model, None);
+        assert_eq!(session.snapshot().self_vad.backend, ComputeBackend::Cpu);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+    }
+
+    #[test]
+    fn injected_devices_appear_in_the_snapshot_without_indexing_unidentified_gpus() {
+        let (_directory, mut session) = session("devices");
+        session.publish_devices(vec![
+            DeviceSummary {
+                name: "gpu-b".into(),
+                description: "GPU B".into(),
+                kind: "vulkan".into(),
+                device_type: "gpu".into(),
+                device_id: Some("0000:09:00.0".into()),
+                memory_total: 16,
+                memory_free: 15,
+            },
+            DeviceSummary {
+                name: "no-pci-id".into(),
+                description: "GPU without PCI id".into(),
+                kind: "vulkan".into(),
+                device_type: "gpu".into(),
+                device_id: None,
+                memory_total: 8,
+                memory_free: 8,
+            },
+            DeviceSummary {
+                name: "gpu-a".into(),
+                description: "GPU A".into(),
+                kind: "vulkan".into(),
+                device_type: "gpu".into(),
+                device_id: Some("0000:03:00.0".into()),
+                memory_total: 24,
+                memory_free: 20,
+            },
+        ]);
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.devices.len(), 3);
+        assert_eq!(
+            snapshot.devices[0].device_id.as_deref(),
+            Some("0000:03:00.0")
+        );
+        assert_eq!(
+            snapshot.devices[1].device_id.as_deref(),
+            Some("0000:09:00.0")
+        );
+        assert_eq!(snapshot.devices[2].device_id, None);
+    }
+
+    #[test]
+    fn start_rejects_invalid_hand_edited_assignments_before_transition() {
+        let directory = TestDirectory::new("start-invalid-assignment");
+        let path = directory.path().join("settings.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "transcription": {
+                    "self_channel": { "language": "en", "model": "silero-vad-v6.2" }
+                },
+                "vad": {
+                    "self_channel": { "backend": "vulkan", "device_id": "bad device" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut session = UiSession::new(SettingsStore::load(&path));
+        let outcome = session.apply(UiIntent::Start);
+        assert!(matches!(outcome, IntentOutcome::Rejected { .. }));
+        assert_eq!(session.snapshot().pipeline, PipelineState::Stopped);
     }
 
     #[test]

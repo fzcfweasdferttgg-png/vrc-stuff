@@ -52,9 +52,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::application::{CaptureEvent, LogLevel, PipelineState, TranscriptEntry, UiSnapshot};
-use crate::asr_runtime::{AsrHandle, AsrRuntimes, model_key};
+use crate::asr_runtime::{AsrHandle, AsrRuntimes, backend_selection, model_key};
 use crate::cpal_input::{DEFAULT_QUEUE_CHUNKS as MIC_QUEUE_CHUNKS, MicCapture, MicFatalKind};
-use crate::domain::{AudioChunk, AudioSource, ModelKey};
+use crate::domain::{AudioChunk, AudioSource, ComputeBackend, ModelKey};
+use crate::model_catalog::{ModelDefinition, ModelRole};
 use crate::paths::AppPaths;
 use crate::peer_capture::{
     PeerCaptureAdapter, PeerCaptureHelperFactory, PeerCaptureTarget, PeerPoll, PeerRunEnd,
@@ -72,7 +73,6 @@ use crate::self_output::{
 };
 use crate::self_pipeline::{
     PipelineError, SelfPipeline, TranslationStage, TypingCallback, UtteranceTranscript,
-    default_vad_path,
 };
 use crate::transcribe::BackendSelection;
 use crate::translation_history::TranslationHistory;
@@ -107,12 +107,17 @@ pub const DEFAULT_ASR_MODEL: &str = "whisper-large-v3-turbo";
 
 /// One enabled channel's configuration, read from the published snapshot.
 /// Source language stays manually selected; `translation_target` is `Some`
-/// only when translation is enabled in the snapshot.
+/// only when translation is enabled in the snapshot. ASR and VAD model and
+/// compute selections are independent per channel.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChannelRunConfig {
     pub source_language: String,
-    /// Catalog artifact id; `None` resolves to [`DEFAULT_ASR_MODEL`].
+    /// Catalog ASR artifact id; `None` resolves to [`DEFAULT_ASR_MODEL`].
     pub model: Option<String>,
+    pub backend: BackendSelection,
+    /// Catalog VAD artifact id; `None` resolves to Silero VAD 6.2.
+    pub vad_model: Option<String>,
+    pub vad_backend: BackendSelection,
     pub translation_target: Option<String>,
 }
 
@@ -129,26 +134,42 @@ pub struct CaptureRunConfig {
 impl CaptureRunConfig {
     pub fn from_snapshot(snapshot: &UiSnapshot) -> Self {
         let translation = snapshot.translation.enabled;
-        let channel =
-            |enabled: bool, source: &crate::application::ChannelSnapshot, target: &str| {
-                enabled.then(|| ChannelRunConfig {
-                    source_language: source.source_language.clone().unwrap_or_default(),
-                    model: source.model.clone(),
-                    translation_target: translation.then(|| target.to_owned()),
-                })
-            };
+        let channel = |enabled: bool,
+                       source: &crate::application::ChannelSnapshot,
+                       vad: &crate::application::VadChannelSnapshot,
+                       target: &str| {
+            enabled.then(|| ChannelRunConfig {
+                source_language: source.source_language.clone().unwrap_or_default(),
+                model: source.model.clone(),
+                backend: to_backend_selection(source.backend, source.device_id.as_deref()),
+                vad_model: vad.model.clone(),
+                vad_backend: to_backend_selection(vad.backend, vad.device_id.as_deref()),
+                translation_target: translation.then(|| target.to_owned()),
+            })
+        };
         Self {
             self_channel: channel(
                 snapshot.self_channel.enabled,
                 &snapshot.self_channel,
+                &snapshot.self_vad,
                 &snapshot.translation.self_target,
             ),
             peer_channel: channel(
                 snapshot.peer_channel.enabled,
                 &snapshot.peer_channel,
+                &snapshot.peer_vad,
                 &snapshot.translation.peer_target,
             ),
         }
+    }
+}
+
+fn to_backend_selection(backend: ComputeBackend, device_id: Option<&str>) -> BackendSelection {
+    match backend {
+        ComputeBackend::Cpu => BackendSelection::Cpu,
+        ComputeBackend::Vulkan => BackendSelection::Vulkan {
+            device_id: device_id.map(str::to_owned),
+        },
     }
 }
 
@@ -156,7 +177,7 @@ impl CaptureRunConfig {
 /// changes are handled both between runs and inside an active run.
 #[derive(Debug)]
 enum CaptureCommand {
-    Start(CaptureRunConfig),
+    Start(Box<CaptureRunConfig>),
     Stop,
     ManualText(ManualTextRequest),
     OutputConfig {
@@ -501,7 +522,7 @@ impl CaptureClient {
                 self.start_outstanding = true;
                 match &mut self.backend {
                     Backend::Worker { commands, .. } => {
-                        let config = CaptureRunConfig::from_snapshot(snapshot);
+                        let config = Box::new(CaptureRunConfig::from_snapshot(snapshot));
                         match commands.try_send(CaptureCommand::Start(config)) {
                             Ok(()) => {}
                             // A queued command from the previous cycle is
@@ -1118,10 +1139,14 @@ impl MicEpochs {
 /// The side-effecting source/VAD/scene constructors used by
 /// [`build_native_run_with`]. Production wires the native adapters; tests
 /// inject deterministic hardware-free fakes.
+pub type VadLoader = Box<dyn FnMut(&ModelKey) -> Result<Box<dyn VadOpener>, String> + Send>;
+
 pub struct CaptureAdapters {
     pub open_microphone: Box<dyn FnMut() -> Result<Box<dyn MicrophonePort>, String> + Send>,
     pub start_peer: Box<dyn FnMut() -> Result<Box<dyn PeerSource>, String> + Send>,
-    pub load_vad: Box<dyn FnMut() -> Result<Box<dyn VadOpener>, String> + Send>,
+    /// Load and verify one VAD `ModelKey`. Equal self/peer keys are loaded
+    /// at most once per run; different keys load separate bounded models.
+    pub load_vad: VadLoader,
     pub start_scene: Box<dyn FnMut() -> Option<Box<dyn ScenePort>> + Send>,
 }
 
@@ -1149,9 +1174,13 @@ impl CaptureAdapters {
                     .map_err(|error| error.to_string())?;
                 Ok(Box::new(adapter) as Box<dyn PeerSource>)
             }),
-            load_vad: Box::new(move || {
-                let path = default_vad_path(&models_dir);
-                VadModel::load_verified(&path)
+            load_vad: Box::new(move |key: &ModelKey| {
+                let definition = ModelDefinition::for_role(&key.artifact, ModelRole::Vad)
+                    .map_err(|error| format!("the VAD model could not be resolved: {error}"))?;
+                let backend = backend_selection(key)
+                    .map_err(|error| format!("unsupported VAD backend: {error}"))?;
+                let path = definition.installed_path(&models_dir);
+                VadModel::load_verified_on(&path, &definition.spec(), &backend)
                     .map(|model| Box::new(ModelVadOpener(model)) as Box<dyn VadOpener>)
                     .map_err(|error| format!("the VAD model could not be loaded: {error}"))
             }),
@@ -1206,7 +1235,12 @@ fn prepare_asr(
         .model
         .clone()
         .unwrap_or_else(|| DEFAULT_ASR_MODEL.to_owned());
-    let key: ModelKey = model_key(artifact, &BackendSelection::Cpu);
+    if let Some(definition) = ModelDefinition::by_id(&artifact)
+        && definition.role != ModelRole::Asr
+    {
+        return Err(format!("{artifact} is not an ASR model"));
+    }
+    let key: ModelKey = model_key(artifact, &channel.backend);
     runtimes
         .acquire(&key)
         .map(Some)
@@ -1262,16 +1296,46 @@ pub fn build_native_run_with(
     let self_asr = prepare_asr(runtimes, config.self_channel.as_ref(), "self")?;
     let peer_asr = prepare_asr(runtimes, config.peer_channel.as_ref(), "peer")?;
 
-    // One verified VAD model load; independent gating sessions per channel.
-    let vad = (adapters.load_vad)()?;
-    let self_gating = match config.self_channel.as_ref() {
-        Some(_) => Some(vad.open(AudioSource::SelfSource)?),
-        None => None,
+    // Resolve each enabled channel's VAD key from the catalog assignment.
+    let vad_key = |channel: &ChannelRunConfig| {
+        model_key(
+            channel
+                .vad_model
+                .clone()
+                .unwrap_or_else(|| ModelRole::Vad.default_model().to_owned()),
+            &channel.vad_backend,
+        )
     };
-    let peer_gating = match config.peer_channel.as_ref() {
-        Some(_) => Some(vad.open(AudioSource::Peer)?),
-        None => None,
+    let self_vad_key = config.self_channel.as_ref().map(vad_key);
+    let peer_vad_key = config.peer_channel.as_ref().map(vad_key);
+    // Equal {artifact, backend, device} keys share one loaded VAD model while
+    // keeping independent gating sessions; different keys load only the
+    // required bounded second model/device. Every load happens before capture.
+    let (self_vad, peer_vad) = match (&self_vad_key, &peer_vad_key) {
+        (Some(self_key), Some(peer_key)) if self_key == peer_key => {
+            let opener: Arc<dyn VadOpener> = Arc::from((adapters.load_vad)(self_key)?);
+            (Some(Arc::clone(&opener)), Some(opener))
+        }
+        (self_key, peer_key) => {
+            let self_opener = self_key
+                .as_ref()
+                .map(|key| (adapters.load_vad)(key).map(Arc::from))
+                .transpose()?;
+            let peer_opener = peer_key
+                .as_ref()
+                .map(|key| (adapters.load_vad)(key).map(Arc::from))
+                .transpose()?;
+            (self_opener, peer_opener)
+        }
     };
+    let self_gating = self_vad
+        .as_ref()
+        .map(|vad| vad.open(AudioSource::SelfSource))
+        .transpose()?;
+    let peer_gating = peer_vad
+        .as_ref()
+        .map(|vad| vad.open(AudioSource::Peer))
+        .transpose()?;
 
     // Providers and prompts load at most once per run; the self and peer
     // stages share the handles plus one bounded history and one scene port.
@@ -2448,7 +2512,7 @@ mod tests {
         fn adapters(&self, fail_mic: bool, fail_peer: bool, fail_vad: bool) -> CaptureAdapters {
             let (vad, _, _) = FakeVadOpener::new();
             let load_vad_calls = Arc::clone(&self.load_vad_calls);
-            let load_vad = Box::new(move || {
+            let load_vad = Box::new(move |_key: &ModelKey| {
                 load_vad_calls.fetch_add(1, Ordering::SeqCst);
                 if fail_vad {
                     return Err("scripted VAD load failure".to_owned());
@@ -2582,6 +2646,9 @@ mod tests {
         ChannelRunConfig {
             source_language: language.to_owned(),
             model: model.map(str::to_owned),
+            backend: BackendSelection::Cpu,
+            vad_model: None,
+            vad_backend: BackendSelection::Cpu,
             translation_target: target.map(str::to_owned),
         }
     }
@@ -3882,6 +3949,347 @@ mod tests {
             "only the self translation raised and cleared typing; peer never did"
         );
         assert_eq!(provider.finish().len(), 2);
+        runtimes.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn run_config_maps_asr_and_vad_compute_choices_from_the_snapshot() {
+        let (_directory, mut session) = self_session("run-config-mapping");
+        session.apply(UiIntent::SetPeerEnabled(true));
+        session.apply(UiIntent::SetSourceLanguage {
+            source: AudioSource::Peer,
+            language: Some("ko".to_owned()),
+        });
+        session.apply(UiIntent::SetAsrBackend {
+            source: AudioSource::SelfSource,
+            backend: ComputeBackend::Vulkan,
+        });
+        session.apply(UiIntent::SetAsrDevice {
+            source: AudioSource::SelfSource,
+            device_id: Some("0000:03:00.0".to_owned()),
+        });
+        session.apply(UiIntent::SetVadBackend {
+            source: AudioSource::SelfSource,
+            backend: ComputeBackend::Vulkan,
+        });
+        session.apply(UiIntent::SetVadDevice {
+            source: AudioSource::SelfSource,
+            device_id: Some("0000:09:00.0".to_owned()),
+        });
+        session.apply(UiIntent::SetVadModel {
+            source: AudioSource::Peer,
+            model: Some("silero-vad-v6.2".to_owned()),
+        });
+        session.apply(UiIntent::SetVadBackend {
+            source: AudioSource::Peer,
+            backend: ComputeBackend::Vulkan,
+        });
+        let config = CaptureRunConfig::from_snapshot(&session.snapshot());
+        let self_channel = config.self_channel.unwrap();
+        assert_eq!(
+            self_channel.backend,
+            BackendSelection::Vulkan {
+                device_id: Some("0000:03:00.0".to_owned())
+            }
+        );
+        assert_eq!(
+            self_channel.vad_backend,
+            BackendSelection::Vulkan {
+                device_id: Some("0000:09:00.0".to_owned())
+            }
+        );
+        assert_eq!(self_channel.vad_model, None);
+        let peer_channel = config.peer_channel.unwrap();
+        assert_eq!(peer_channel.backend, BackendSelection::Cpu);
+        assert_eq!(peer_channel.vad_model.as_deref(), Some("silero-vad-v6.2"));
+        assert_eq!(
+            peer_channel.vad_backend,
+            BackendSelection::Vulkan { device_id: None }
+        );
+    }
+
+    #[test]
+    fn asr_keys_share_equal_owners_and_admit_distinct_backends_and_devices() {
+        let directory = TestDirectory::new("asr-compute-keys");
+        let paths = AppPaths::under_root(directory.path().join("var"));
+        let mut resolved = HashMap::new();
+        for (id, bytes) in [
+            ("whisper-large-v3-turbo", &b"shared-asr"[..]),
+            ("second-asr", &b"other"[..]),
+        ] {
+            let file = directory.path().join(format!("{id}.gguf"));
+            std::fs::write(&file, bytes).unwrap();
+            resolved.insert(
+                id.to_owned(),
+                AsrArtifact {
+                    path: file,
+                    spec: ArtifactSpec {
+                        bytes: bytes.len() as u64,
+                        sha256: format!("{:x}", Sha256::digest(bytes)),
+                    },
+                },
+            );
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let loader = Arc::new(RecordingLoader {
+            seen: Arc::clone(&seen),
+        });
+        let runtimes = Arc::new(
+            AsrRuntimes::new(
+                Arc::new(MapCatalog(resolved)),
+                loader,
+                AsrRuntimeConfig::default(),
+            )
+            .unwrap(),
+        );
+        let history = TranslationHistory::new();
+
+        // 1. Same artifact, different backend: two owners, two loads.
+        let vulkan = BackendSelection::Vulkan {
+            device_id: Some("0000:03:00.0".to_owned()),
+        };
+        let mut adapters = minimal_adapters();
+        let mut config = CaptureRunConfig {
+            self_channel: Some(ChannelRunConfig {
+                backend: vulkan.clone(),
+                ..channel_config("en", None, None)
+            }),
+            peer_channel: Some(channel_config("ko", None, None)),
+        };
+        build_native_run_with(&paths, &runtimes, &history, &config, &mut adapters).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(seen.lock().unwrap()[0].1, vulkan);
+        assert_eq!(seen.lock().unwrap()[1].1, BackendSelection::Cpu);
+
+        // 2. Same artifact, same Vulkan device on self + peer: one shared load.
+        let seen2 = Arc::new(Mutex::new(Vec::new()));
+        let runtimes2 = Arc::new(
+            AsrRuntimes::new(
+                Arc::new(MapCatalog(HashMap::from([(
+                    "whisper-large-v3-turbo".to_owned(),
+                    AsrArtifact {
+                        path: directory.path().join("whisper-large-v3-turbo.gguf"),
+                        spec: ArtifactSpec {
+                            bytes: 10,
+                            sha256: format!("{:x}", Sha256::digest(b"shared-asr")),
+                        },
+                    },
+                )]))),
+                Arc::new(RecordingLoader {
+                    seen: Arc::clone(&seen2),
+                }),
+                AsrRuntimeConfig::default(),
+            )
+            .unwrap(),
+        );
+        config.peer_channel = Some(ChannelRunConfig {
+            backend: vulkan.clone(),
+            ..channel_config("ko", None, None)
+        });
+        build_native_run_with(
+            &paths,
+            &runtimes2,
+            &history,
+            &config,
+            &mut minimal_adapters(),
+        )
+        .unwrap();
+        assert_eq!(seen2.lock().unwrap().len(), 1);
+    }
+
+    struct RecordingLoader {
+        seen: Arc<Mutex<Vec<(String, BackendSelection)>>>,
+    }
+
+    impl AsrEngineLoader for RecordingLoader {
+        fn load(&self, path: &Path, backend: &BackendSelection) -> Result<Engine, String> {
+            self.seen.lock().unwrap().push((
+                path.file_stem().unwrap().to_string_lossy().into_owned(),
+                backend.clone(),
+            ));
+            Ok(Box::new(EchoEngine))
+        }
+    }
+
+    fn minimal_adapters() -> CaptureAdapters {
+        CaptureAdapters {
+            open_microphone: Box::new(|| {
+                Ok(Box::new(FakeMic {
+                    state: Arc::new(Mutex::new(FakeSourceState::default())),
+                    polls: VecDeque::new(),
+                    failures: VecDeque::new(),
+                    gate: None,
+                    stop_tail: Vec::new(),
+                    stop_failure: None,
+                }))
+            }),
+            start_peer: Box::new(|| {
+                Ok(Box::new(FakePeer {
+                    state: Arc::new(Mutex::new(FakeSourceState::default())),
+                    polls: VecDeque::new(),
+                    tail: Vec::new(),
+                }))
+            }),
+            load_vad: Box::new(|_key| {
+                Ok(Box::new(FakeVadOpener {
+                    self_opened: Arc::new(AtomicUsize::new(0)),
+                    peer_opened: Arc::new(AtomicUsize::new(0)),
+                    self_scored: Arc::new(AtomicUsize::new(0)),
+                    peer_scored: Arc::new(AtomicUsize::new(0)),
+                    fail: false,
+                }))
+            }),
+            start_scene: Box::new(|| None),
+        }
+    }
+
+    /// One shared VAD model instance with independent self/peer stream state.
+    struct SharedVadOpener {
+        self_sessions: Arc<AtomicUsize>,
+        peer_sessions: Arc<AtomicUsize>,
+        fail_open: bool,
+    }
+
+    impl VadOpener for SharedVadOpener {
+        fn open(
+            &self,
+            source: AudioSource,
+        ) -> Result<VadGating<Box<dyn FrameEngine + Send>>, String> {
+            if self.fail_open {
+                return Err("scripted VAD session open failure".into());
+            }
+            let counter = match source {
+                AudioSource::SelfSource => &self.self_sessions,
+                AudioSource::Peer => &self.peer_sessions,
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            VadGating::new(
+                Box::new(ScriptedVadEngine {
+                    frame_samples: 512,
+                    probabilities: VecDeque::new(),
+                    scored: Arc::new(AtomicUsize::new(0)),
+                }),
+                match source {
+                    AudioSource::SelfSource => VadGatingConfig::self_capture(1),
+                    AudioSource::Peer => VadGatingConfig::peer_capture(),
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn vad_same_key_loads_once_with_independent_sessions_and_different_keys_load_separately() {
+        let (harness, runtimes) =
+            TestHarness::new("vad-keys", &[(DEFAULT_ASR_MODEL, b"shared-asr")]);
+        let history = TranslationHistory::new();
+
+        // Same selection on self and peer: one VAD load, two independent sessions.
+        let loaded = Arc::new(AtomicUsize::new(0));
+        let self_sessions = Arc::new(AtomicUsize::new(0));
+        let peer_sessions = Arc::new(AtomicUsize::new(0));
+        let mut adapters = minimal_adapters();
+        adapters.load_vad = Box::new({
+            let loaded = Arc::clone(&loaded);
+            let self_sessions = Arc::clone(&self_sessions);
+            let peer_sessions = Arc::clone(&peer_sessions);
+            move |_key| {
+                loaded.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(SharedVadOpener {
+                    self_sessions: Arc::clone(&self_sessions),
+                    peer_sessions: Arc::clone(&peer_sessions),
+                    fail_open: false,
+                }))
+            }
+        });
+        let mut config = CaptureRunConfig {
+            self_channel: Some(channel_config("en", None, None)),
+            peer_channel: Some(channel_config("ko", None, None)),
+        };
+        let mut run =
+            build_native_run_with(&harness.paths, &runtimes, &history, &config, &mut adapters)
+                .unwrap();
+        assert_eq!(loaded.load(Ordering::SeqCst), 1, "equal VAD keys load once");
+        assert_eq!(self_sessions.load(Ordering::SeqCst), 1);
+        assert_eq!(peer_sessions.load(Ordering::SeqCst), 1);
+        run.shutdown();
+
+        // Different VAD keys (backend/device/model): two bounded loads.
+        let loaded2 = Arc::new(AtomicUsize::new(0));
+        let mut adapters2 = minimal_adapters();
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        adapters2.load_vad = Box::new({
+            let loaded2 = Arc::clone(&loaded2);
+            let keys = Arc::clone(&keys);
+            move |key: &ModelKey| {
+                loaded2.fetch_add(1, Ordering::SeqCst);
+                keys.lock().unwrap().push(key.clone());
+                Ok(Box::new(SharedVadOpener {
+                    self_sessions: Arc::new(AtomicUsize::new(0)),
+                    peer_sessions: Arc::new(AtomicUsize::new(0)),
+                    fail_open: false,
+                }))
+            }
+        });
+        config.self_channel.as_mut().unwrap().vad_backend = BackendSelection::Vulkan {
+            device_id: Some("0000:03:00.0".to_owned()),
+        };
+        config.peer_channel.as_mut().unwrap().vad_model = Some("silero-vad-v6.2".to_owned());
+        config.peer_channel.as_mut().unwrap().vad_backend = BackendSelection::Cpu;
+        build_native_run_with(&harness.paths, &runtimes, &history, &config, &mut adapters2)
+            .unwrap();
+        assert_eq!(loaded2.load(Ordering::SeqCst), 2);
+        let recorded_keys = keys.lock().unwrap();
+        assert_eq!(recorded_keys.len(), 2);
+        assert_ne!(recorded_keys[0], recorded_keys[1]);
+        drop(recorded_keys);
+
+        // VAD load failure still happens before either capture source opens.
+        let mic_opens = Arc::new(AtomicUsize::new(0));
+        let peer_opens = Arc::new(AtomicUsize::new(0));
+        let mut failing = minimal_adapters();
+        failing.load_vad = Box::new(|_key| Err("selected Vulkan device is unavailable".into()));
+        failing.open_microphone = Box::new({
+            let mic_opens = Arc::clone(&mic_opens);
+            move || {
+                mic_opens.fetch_add(1, Ordering::SeqCst);
+                Err("mic must not open".into())
+            }
+        });
+        failing.start_peer = Box::new({
+            let peer_opens = Arc::clone(&peer_opens);
+            move || {
+                peer_opens.fetch_add(1, Ordering::SeqCst);
+                Err("peer must not start".into())
+            }
+        });
+        assert!(
+            build_native_run_with(&harness.paths, &runtimes, &history, &config, &mut failing)
+                .is_err()
+        );
+        assert_eq!(mic_opens.load(Ordering::SeqCst), 0);
+        assert_eq!(peer_opens.load(Ordering::SeqCst), 0);
+
+        // A VAD session-open failure after a successful load also aborts before capture.
+        let mut open_failing = minimal_adapters();
+        open_failing.load_vad = Box::new(|_key| {
+            Ok(Box::new(SharedVadOpener {
+                self_sessions: Arc::new(AtomicUsize::new(0)),
+                peer_sessions: Arc::new(AtomicUsize::new(0)),
+                fail_open: true,
+            }))
+        });
+        open_failing.open_microphone = failing.open_microphone;
+        let error = build_native_run_with(
+            &harness.paths,
+            &runtimes,
+            &history,
+            &config,
+            &mut open_failing,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("session open failure"), "{error}");
+        assert_eq!(mic_opens.load(Ordering::SeqCst), 0);
         runtimes.shutdown(Duration::from_secs(1));
     }
 }

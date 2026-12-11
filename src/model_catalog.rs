@@ -3,9 +3,46 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use serde::{Deserialize, Serialize};
+
 use crate::artifact::{ArtifactSpec, Verification, verify_file};
 use crate::model_download::{ModelProvider, ModelSource, download_pinned};
 use crate::vad;
+
+/// The pipeline role of one catalog model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelRole {
+    /// Speech recognition (Whisper large-v3-turbo).
+    Asr,
+    /// Voice activity detection (Silero VAD 6.2).
+    Vad,
+}
+
+impl ModelRole {
+    /// The catalog id used when a channel has no explicit selection (`None`).
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            Self::Asr => "whisper-large-v3-turbo",
+            Self::Vad => vad::PURIPULY_VAD_MODEL_ID,
+        }
+    }
+
+    /// Technical acronym used in labels and diagnostics.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Asr => "ASR",
+            Self::Vad => "VAD",
+        }
+    }
+
+    fn article_noun(self) -> &'static str {
+        match self {
+            Self::Asr => "an ASR",
+            Self::Vad => "a VAD",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModelId {
@@ -26,6 +63,7 @@ impl ModelId {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelDefinition {
     pub id: ModelId,
+    pub role: ModelRole,
     pub repository: &'static str,
     pub revision: &'static str,
     pub filename: &'static str,
@@ -36,6 +74,7 @@ pub struct ModelDefinition {
 
 pub const WHISPER_LARGE_V3_TURBO: ModelDefinition = ModelDefinition {
     id: ModelId::WhisperLargeV3Turbo,
+    role: ModelRole::Asr,
     repository: "handy-computer/whisper-large-v3-turbo-gguf",
     revision: "d222c9f621c1128299248f2ded4d8a1820519780",
     filename: "whisper-large-v3-turbo-Q8_0.gguf",
@@ -46,6 +85,7 @@ pub const WHISPER_LARGE_V3_TURBO: ModelDefinition = ModelDefinition {
 
 pub const SILERO_VAD_62: ModelDefinition = ModelDefinition {
     id: ModelId::SileroVad62,
+    role: ModelRole::Vad,
     repository: vad::PURIPULY_VAD_REPOSITORY,
     revision: vad::PURIPULY_VAD_REVISION,
     filename: vad::PURIPULY_VAD_FILE,
@@ -62,6 +102,23 @@ impl ModelDefinition {
         DEFINITIONS
             .iter()
             .find(|definition| definition.id.as_str() == id)
+    }
+
+    /// The pinned default definition for `role`.
+    pub const fn default_for(role: ModelRole) -> &'static Self {
+        match role {
+            ModelRole::Asr => &WHISPER_LARGE_V3_TURBO,
+            ModelRole::Vad => &SILERO_VAD_62,
+        }
+    }
+
+    /// Resolve a catalog id for `role`, rejecting unknown or wrong-role ids.
+    pub fn for_role(id: &str, role: ModelRole) -> Result<&'static Self, String> {
+        let definition = Self::by_id(id).ok_or_else(|| format!("unknown model: {id}"))?;
+        if definition.role != role {
+            return Err(format!("{id} is not {} model", role.article_noun()));
+        }
+        Ok(definition)
     }
 
     pub fn installed_path(&self, models_dir: &Path) -> PathBuf {

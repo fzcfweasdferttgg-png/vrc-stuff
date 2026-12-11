@@ -320,6 +320,7 @@ pub fn choice_select<T: Clone + 'static>(
     choices: &[Choice<T>],
     current: Option<&str>,
     placeholder: &str,
+    invalid: bool,
     open: bool,
     layer: &mut Vec<El>,
     on_choose: impl Fn(&mut GuiState, T) + Clone + 'static,
@@ -338,6 +339,7 @@ pub fn choice_select<T: Clone + 'static>(
         .label(label)
         .placeholder(placeholder)
         .current(current)
+        .invalid(invalid)
         .open(open)
         .step_closed(true)
         .on_toggle_tx(move |state: &mut GuiState, tx: &mut Tx| {

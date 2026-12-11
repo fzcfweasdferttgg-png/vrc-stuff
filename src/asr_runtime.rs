@@ -66,7 +66,7 @@ use transcribe_cpp::CancelToken;
 
 use crate::artifact::{ArtifactSpec, verify_file};
 use crate::domain::ModelKey;
-use crate::model_catalog::ModelDefinition;
+use crate::model_catalog::{ModelDefinition, ModelRole};
 use crate::resample::TARGET_SAMPLE_RATE;
 use crate::runtime::{CancelToken as OwnerCancelToken, Job, JobOutcome, SingleOwner, SubmitError};
 use crate::self_pipeline::SpeechTranscriber;
@@ -196,6 +196,7 @@ impl CatalogArtifacts {
 impl AsrArtifactCatalog for CatalogArtifacts {
     fn resolve(&self, artifact: &str) -> Result<AsrArtifact, String> {
         let definition = ModelDefinition::by_id(artifact)
+            .filter(|definition| definition.role == ModelRole::Asr)
             .ok_or_else(|| format!("unknown ASR model artifact: {artifact}"))?;
         Ok(AsrArtifact {
             path: definition.installed_path(&self.models_dir),
@@ -798,7 +799,7 @@ pub fn model_key(artifact: impl Into<String>, backend: &BackendSelection) -> Mod
 /// key ignores its device string (the key still distinguishes owners); a
 /// Vulkan key uses the device string as the persistent PCI id, empty meaning
 /// automatic selection.
-fn backend_selection(key: &ModelKey) -> Result<BackendSelection, String> {
+pub(crate) fn backend_selection(key: &ModelKey) -> Result<BackendSelection, String> {
     match key.backend.as_str() {
         "cpu" => Ok(BackendSelection::Cpu),
         "vulkan" => Ok(BackendSelection::Vulkan {

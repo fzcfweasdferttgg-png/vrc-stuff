@@ -1,11 +1,12 @@
-//! Streaming VAD runtime on the shared transcribe.cpp CPU backend.
+//! Streaming VAD runtime on the shared transcribe.cpp CPU/Vulkan backends.
 //!
-//! One [`VadModel`] owns the verified Silero GGUF; each capture channel
-//! (self / peer) opens an independent [`VadSessionEngine`] and a
-//! [`VadGating`] state machine ported from PuriPuly's
+//! One [`VadModel`] owns a verified VAD GGUF on a selected [`BackendSelection`];
+//! each capture channel (self / peer) opens an independent [`VadSessionEngine`]
+//! and a [`VadGating`] state machine ported from PuriPuly's
 //! `core/vad/gating.py`. Frame size and rate come from the model's
-//! `vad_info`; nothing here hardcodes 512 samples. VAD stays on CPU by
-//! product decision; Vulkan is only used for ASR.
+//! `vad_info`; nothing here hardcodes 512 samples. Self and peer share one
+//! loaded model when their `{artifact, backend, device}` keys match, and load
+//! separate bounded models when they differ.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -196,7 +197,7 @@ impl<T: FrameEngine + ?Sized> FrameEngine for Box<T> {
     }
 }
 
-/// The shared Silero GGUF, loaded once per model key on CPU.
+/// A verified VAD GGUF loaded on one strict CPU or Vulkan backend.
 pub struct VadModel {
     model: Model,
     frame_samples: usize,
@@ -204,17 +205,32 @@ pub struct VadModel {
 
 impl VadModel {
     /// Verify the pinned PuriPuly Silero artifact (size + SHA-256), then
-    /// load it. This is the production path; use [`VadModel::load`] only
-    /// for fixtures whose identity is intentionally different.
+    /// load it on CPU. Used by the CLI smoke paths.
     pub fn load_verified(path: &Path) -> Result<Self, String> {
-        verify_file(path, &puripuly_artifact_spec(), &AtomicBool::new(false))
-            .map_err(|error| error.to_string())?;
-        Self::load(path)
+        Self::load_verified_on(path, &puripuly_artifact_spec(), &BackendSelection::Cpu)
     }
 
-    /// Load a VAD GGUF on the strict CPU backend contract shared with ASR.
+    /// Verify an exact catalog artifact (size + SHA-256) before loading it on
+    /// the selected backend. Verification always precedes activation.
+    pub fn load_verified_on(
+        path: &Path,
+        spec: &crate::artifact::ArtifactSpec,
+        selection: &BackendSelection,
+    ) -> Result<Self, String> {
+        verify_file(path, spec, &AtomicBool::new(false)).map_err(|error| error.to_string())?;
+        Self::load_on(path, selection)
+    }
+
+    /// Load an unverified VAD GGUF on CPU (test fixtures only).
     pub fn load(path: &Path) -> Result<Self, String> {
-        let model = load_gguf_model(path, &BackendSelection::Cpu)?;
+        Self::load_on(path, &BackendSelection::Cpu)
+    }
+
+    /// Load a VAD GGUF on the strict CPU/Vulkan backend contract shared with
+    /// ASR. Explicit Vulkan device ids resolve through the persistent device
+    /// API without silent fallback; a missing selected device is an error.
+    pub fn load_on(path: &Path, selection: &BackendSelection) -> Result<Self, String> {
+        let model = load_gguf_model(path, selection)?;
         let info = model
             .vad_info()
             .map_err(|error| format!("model does not serve the VAD role: {error}"))?;
