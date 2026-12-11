@@ -21,13 +21,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hex_vrc::application::{self, ModelState, ProbeKind, ProbeReport, UiSession};
-use hex_vrc::artifact::verify_file;
 use hex_vrc::asr_runtime::{AsrRuntimeConfig, AsrRuntimes, CatalogArtifacts, GgufEngineLoader};
 use hex_vrc::capture_runtime::{CaptureRuntime, native_capture_factory_with_catalog};
 use hex_vrc::logging::Logging;
 use hex_vrc::model_catalog::{self, ModelDefinition};
 use hex_vrc::model_download::ModelProvider;
-use hex_vrc::model_import::{CatalogStore, GgufFilePicker, GgufRoleValidator, ImportOutcome};
+use hex_vrc::model_import::{
+    CatalogStore, GgufFilePicker, GgufRoleValidator, ImportOutcome, is_safe_installed_file,
+};
 use hex_vrc::native_picker::Win32GgufPicker;
 use hex_vrc::paths::AppPaths;
 use hex_vrc::probe_client::{self, ProbeMode, ProbeRequest};
@@ -235,7 +236,7 @@ fn model_inventory(paths: &AppPaths, catalog: &CatalogStore) -> Vec<(String, Mod
     let mut inventory: Vec<(String, ModelState)> = model_catalog::DEFINITIONS
         .iter()
         .map(|definition| {
-            let state = if definition.installed_path(&paths.models_dir).is_file() {
+            let state = if is_safe_installed_file(&definition.installed_path(&paths.models_dir)) {
                 ModelState::Unverified
             } else {
                 ModelState::NotInstalled
@@ -267,13 +268,7 @@ fn prepare_executor(
         let record = catalog
             .find(id)
             .ok_or_else(|| format!("unknown model: {id}"))?;
-        let path = record.installed_path(&paths.models_dir);
-        if !path.is_file() {
-            return Err("the imported model file is missing; re-import the GGUF file".to_owned());
-        }
-        verify_file(&path, &record.spec(), cancelled)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        catalog.verify_installed(&record, cancelled)
     })
 }
 

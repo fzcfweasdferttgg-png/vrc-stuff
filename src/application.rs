@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{AudioSource, ComputeBackend, DeviceSummary, ProviderSlot};
 use crate::locale::UiLanguage;
 use crate::logging::LogMode;
+use crate::model_catalog::ModelDefinition;
 pub use crate::model_catalog::ModelRole;
-use crate::model_catalog::{ModelDefinition, resolve_artifact};
 use crate::model_import::{ImportOutcome, SharedCatalog, validate_import_name};
 use crate::secret::{SecretString, SecretsStore, sibling_secrets_path};
 use crate::settings::{
@@ -1444,10 +1444,9 @@ impl UiSession {
         }
     }
 
-    /// Reject a saved imported model whose file has gone missing before the
-    /// pipeline transitions to `Starting`, so capture never substitutes or
-    /// silently ignores the missing selection. Built-ins keep their existing
-    /// preparation behavior.
+    /// Reject a saved imported model whose file is missing or unsafe (a
+    /// symlink/reparse point) before the pipeline transitions to `Starting`,
+    /// so capture never substitutes or silently ignores the selection.
     fn installed_model_check(&self, id: &str, role: ModelRole) -> Result<(), String> {
         let Some(catalog) = &self.catalog else {
             return Ok(());
@@ -1458,15 +1457,13 @@ impl UiSession {
         if record.role != role {
             return Err(format!("{id} is not {} model", role.article_noun()));
         }
-        let (path, _) = resolve_artifact(Some(catalog), catalog.models_dir(), id, role)?;
-        if path.is_file() {
-            Ok(())
-        } else {
-            Err(format!(
-                "the imported {} model file is missing; re-import it in Model catalog",
+        if catalog.installed_state(&record) == ModelState::NotInstalled {
+            return Err(format!(
+                "the imported {} model file is missing or unsafe; re-import it in Model catalog",
                 role.label()
-            ))
+            ));
         }
+        Ok(())
     }
 
     /// Validate an explicit GGUF import request. The native file picker and
@@ -1517,8 +1514,10 @@ impl UiSession {
     }
 
     /// Complete the running import with the worker's sanitized result and
-    /// refresh the catalog entries from the shared store. Stale completions
-    /// with no import in flight are ignored.
+    /// refresh the catalog entries from the shared store. Both a fresh/repair
+    /// `Imported` and a verified `AlreadyExists` passed exact destination
+    /// verification in the worker; the catalog's symlink-safe state check
+    /// ensures a vanished or replaced file never inherits a stale `Verified`.
     pub fn finish_model_import(&mut self, result: Result<ImportOutcome, String>) {
         if !matches!(self.import, ImportState::Importing { .. }) {
             return;
@@ -1529,24 +1528,14 @@ impl UiSession {
                 if let Some(record) = outcome.record() {
                     let id = record.id.clone();
                     let already_exists = matches!(outcome, ImportOutcome::AlreadyExists(_));
-                    let present = record.installed_path(self.catalog_models_dir()).is_file();
+                    let state = self
+                        .catalog
+                        .as_ref()
+                        .map_or(ModelState::Unknown, |catalog| {
+                            catalog.verified_state(record)
+                        });
                     if let Some(entry) = self.models.iter_mut().find(|entry| entry.id == id) {
-                        match outcome {
-                            // A fresh import re-verified the destination bytes.
-                            ImportOutcome::Imported(_) => entry.state = ModelState::Verified,
-                            // A duplicate only hashed the source; never claim
-                            // the installed copy is verified from that alone.
-                            ImportOutcome::AlreadyExists(_)
-                                if entry.state == ModelState::Unknown =>
-                            {
-                                entry.state = if present {
-                                    ModelState::Unverified
-                                } else {
-                                    ModelState::NotInstalled
-                                };
-                            }
-                            _ => {}
-                        }
+                        entry.state = state;
                     }
                     self.import = ImportState::Imported { id, already_exists };
                 } else {
@@ -1558,12 +1547,6 @@ impl UiSession {
             }
         }
         self.revision += 1;
-    }
-
-    fn catalog_models_dir(&self) -> &std::path::Path {
-        self.catalog
-            .as_ref()
-            .map_or_else(|| std::path::Path::new(""), |catalog| catalog.models_dir())
     }
 
     /// Publish the composition root's model inventory. The root inspects
@@ -3589,6 +3572,84 @@ mod tests {
                     name: "Other".into(),
                 })
                 .is_applied()
+        );
+    }
+
+    #[test]
+    fn finish_model_import_never_preserves_stale_verified_state() {
+        let (directory, session) = session("stale-verified");
+        let source = directory.path().join("vad.gguf");
+        std::fs::write(&source, b"GGUF-stale-verified").unwrap();
+        let catalog = crate::model_import::CatalogStore::load(
+            directory.path().join("catalog.json"),
+            directory.path().join("models"),
+        );
+        let imported = catalog
+            .import(
+                &crate::model_import::ImportRequest {
+                    source: &source,
+                    role: ModelRole::Vad,
+                    name: "Stale Check",
+                    imported_at: "2026-12-11T00:00:00Z",
+                },
+                &AllowAllRoles,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        let record = imported.record().unwrap().clone();
+        let mut session = session.with_catalog_store(catalog.clone());
+        let begin = |session: &mut UiSession| {
+            assert!(
+                session
+                    .apply(UiIntent::ImportGguf {
+                        role: ModelRole::Vad,
+                        name: "Stale Check".into(),
+                    })
+                    .is_applied()
+            );
+        };
+
+        // An AlreadyExists completion with a missing installed file must
+        // downgrade a previously Verified entry to NotInstalled, not keep it.
+        begin(&mut session);
+        session.finish_model_import(Ok(ImportOutcome::Imported(record.clone())));
+        assert_eq!(
+            session
+                .snapshot()
+                .models
+                .iter()
+                .find(|m| m.id == record.id)
+                .unwrap()
+                .state,
+            ModelState::Verified
+        );
+        std::fs::remove_file(record.installed_path(catalog.models_dir())).unwrap();
+        begin(&mut session);
+        session.finish_model_import(Ok(ImportOutcome::AlreadyExists(record.clone())));
+        assert_eq!(
+            session
+                .snapshot()
+                .models
+                .iter()
+                .find(|m| m.id == record.id)
+                .unwrap()
+                .state,
+            ModelState::NotInstalled
+        );
+
+        // Restoring a verified repair promotes back to Verified.
+        std::fs::copy(&source, record.installed_path(catalog.models_dir())).unwrap();
+        begin(&mut session);
+        session.finish_model_import(Ok(ImportOutcome::Imported(record.clone())));
+        assert_eq!(
+            session
+                .snapshot()
+                .models
+                .iter()
+                .find(|m| m.id == record.id)
+                .unwrap()
+                .state,
+            ModelState::Verified
         );
     }
 }

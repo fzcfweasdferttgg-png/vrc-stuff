@@ -219,6 +219,9 @@ impl CatalogStore {
                 warning: Some(format!("{warning}; refusing to overwrite the file")),
             },
         };
+        // Before workers start, remove only this process id's leftover staging
+        // files; other PIDs may be live importers and are never touched.
+        sweep_own_stale_partials(&models_dir);
         Arc::new(Self {
             path,
             models_dir,
@@ -242,11 +245,13 @@ impl CatalogStore {
         self.locked().records.iter().find(|r| r.id == id).cloned()
     }
 
-    pub fn find_by_sha256(&self, sha256: &str) -> Option<ImportedModel> {
+    /// Find an existing record with the same role and content hash. Duplicate
+    /// detection is role-scoped: the same bytes may serve both ASR and VAD.
+    pub fn find_by_sha256(&self, role: ModelRole, sha256: &str) -> Option<ImportedModel> {
         self.locked()
             .records
             .iter()
-            .find(|r| r.sha256.eq_ignore_ascii_case(sha256))
+            .find(|r| r.role == role && r.sha256.eq_ignore_ascii_case(sha256))
             .cloned()
     }
 
@@ -268,19 +273,52 @@ impl CatalogStore {
         self.locked().warning.clone()
     }
 
+    /// Honest resting state from symlink-safe file presence only: a regular
+    /// non-reparse file is `Unverified`, anything else is `NotInstalled`.
+    pub fn installed_state(&self, record: &ImportedModel) -> ModelState {
+        if is_safe_installed_file(&record.installed_path(&self.models_dir)) {
+            ModelState::Unverified
+        } else {
+            ModelState::NotInstalled
+        }
+    }
+
+    /// State after the caller verified the destination bytes: `Verified` only
+    /// while the installed path is still a regular non-reparse file, otherwise
+    /// `NotInstalled` — never a stale `Verified`.
+    pub fn verified_state(&self, record: &ImportedModel) -> ModelState {
+        if is_safe_installed_file(&record.installed_path(&self.models_dir)) {
+            ModelState::Verified
+        } else {
+            ModelState::NotInstalled
+        }
+    }
+
+    /// Verify an existing installed record's exact byte count and SHA-256 on a
+    /// regular non-symlink/non-reparse file.
+    pub fn verify_installed(
+        &self,
+        record: &ImportedModel,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        let path = record.installed_path(&self.models_dir);
+        if !is_safe_installed_file(&path) {
+            return Err(
+                "the imported model file is missing or unsafe; re-import the GGUF file".to_owned(),
+            );
+        }
+        verify_file(&path, &record.spec(), cancelled)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
     /// Honest resting states from file presence only: missing is
     /// `NotInstalled`, present is `Unverified` (never `Verified`).
     pub fn inventory(&self) -> Vec<(String, ModelState)> {
-        let records = self.records();
-        records
+        self.records()
             .into_iter()
             .map(|record| {
-                let state = if is_regular_file_no_symlink(&record.installed_path(&self.models_dir))
-                {
-                    ModelState::Unverified
-                } else {
-                    ModelState::NotInstalled
-                };
+                let state = self.installed_state(&record);
                 (record.id, state)
             })
             .collect()
@@ -310,22 +348,44 @@ impl CatalogStore {
                 Some(staged) => staged,
                 None => return Ok(ImportOutcome::Cancelled),
             };
-        if let Some(existing) = self.find_by_sha256(&staged.sha256) {
-            return Ok(ImportOutcome::AlreadyExists(existing));
+        let id = imported_model_id(request.role, &staged.sha256);
+        let filename = format!("{id}.gguf");
+        let destination = staged.path().with_file_name(&filename);
+        let existing = self.find_by_sha256(request.role, &staged.sha256);
+        if let Some(record) = &existing {
+            // Only report AlreadyExists when the installed copy itself passes
+            // exact verification on a regular non-symlink file.
+            if !same_file(request.source, &destination)
+                && is_safe_installed_file(&destination)
+                && verify_file(&destination, &record.spec(), cancelled).is_ok()
+            {
+                return Ok(ImportOutcome::AlreadyExists(record.clone()));
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(ImportOutcome::Cancelled);
+            }
         }
 
-        validator.validate_role(staged.path(), request.role, cancelled)?;
+        if let Err(error) = validator.validate_role(staged.path(), request.role, cancelled) {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(ImportOutcome::Cancelled);
+            }
+            return Err(error);
+        }
         if cancelled.load(Ordering::Acquire) {
             return Ok(ImportOutcome::Cancelled);
         }
 
-        let id = imported_model_id(request.role, &staged.sha256);
-        let filename = format!("{id}.gguf");
-        let destination = staged.path().with_file_name(&filename);
         if same_file(request.source, &destination) {
             return Err("the selected file is already in the model catalog directory".to_owned());
         }
-        validate_destination(&destination)?;
+        if existing.is_some() {
+            // Repair of an existing record: never write through a planted
+            // symlink/reparse point; unlink it and promote the verified file.
+            remove_unsafe_destination(&destination)?;
+        } else {
+            validate_destination(&destination)?;
+        }
 
         rename_atomic(staged.path(), &destination)
             .map_err(|_| "the imported model could not be moved into place".to_owned())?;
@@ -349,6 +409,11 @@ impl CatalogStore {
             return Ok(ImportOutcome::Cancelled);
         }
 
+        // Repair keeps the existing record's metadata and never rewrites the catalog.
+        if let Some(record) = existing {
+            return Ok(ImportOutcome::Imported(record));
+        }
+
         let record = ImportedModel {
             id,
             name,
@@ -362,8 +427,7 @@ impl CatalogStore {
             },
         };
         if let Err(error) = self.persist_record(&record) {
-            // Never delete a file that an already-persisted record owns.
-            if self.find_by_sha256(&staged.sha256).is_none() {
+            if self.find_by_sha256(request.role, &staged.sha256).is_none() {
                 let _ = fs::remove_file(&destination);
             }
             return Err(error);
@@ -383,7 +447,11 @@ impl CatalogStore {
                     .to_owned(),
             );
         }
-        if state.records.iter().any(|r| r.sha256 == record.sha256) {
+        if state
+            .records
+            .iter()
+            .any(|r| r.role == record.role && r.sha256 == record.sha256)
+        {
             return Err("the model catalog changed while importing; try again".to_owned());
         }
         let mut records = state.records.clone();
@@ -579,7 +647,7 @@ fn stage_and_hash(
 fn ensure_safe_directory(directory: &Path) -> Result<(), String> {
     match fs::symlink_metadata(directory) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
+            if metadata.file_type().is_symlink() || has_reparse_point(&metadata) {
                 return Err("model catalog directories must not be symbolic links".to_owned());
             }
             if !metadata.is_dir() {
@@ -592,7 +660,10 @@ fn ensure_safe_directory(directory: &Path) -> Result<(), String> {
                 .map_err(|_| "the model catalog directory could not be created".to_owned())?;
             let metadata = fs::symlink_metadata(directory)
                 .map_err(|_| "the model catalog directory could not be checked".to_owned())?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            if metadata.file_type().is_symlink()
+                || has_reparse_point(&metadata)
+                || !metadata.is_dir()
+            {
                 return Err("model catalog directories must not be symbolic links".to_owned());
             }
             Ok(())
@@ -603,7 +674,7 @@ fn ensure_safe_directory(directory: &Path) -> Result<(), String> {
 
 fn validate_destination(destination: &Path) -> Result<(), String> {
     match fs::symlink_metadata(destination) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if metadata.file_type().is_symlink() || has_reparse_point(&metadata) => {
             Err("destination symlinks are refused".to_owned())
         }
         Ok(metadata) if metadata.is_dir() => Err("the destination path is a directory".to_owned()),
@@ -613,10 +684,74 @@ fn validate_destination(destination: &Path) -> Result<(), String> {
     }
 }
 
-fn is_regular_file_no_symlink(path: &Path) -> bool {
+/// Unlink a planted symlink/reparse point at a catalog-owned destination so a
+/// repair promotes the verified regular file without ever writing through it.
+fn remove_unsafe_destination(destination: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            Err("the destination path is a directory".to_owned())
+        }
+        Ok(metadata) if metadata.file_type().is_symlink() || has_reparse_point(&metadata) => {
+            fs::remove_file(destination)
+                .map_err(|_| "an unsafe destination could not be replaced".to_owned())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("the destination path could not be checked".to_owned()),
+    }
+}
+
+/// Whether `path` is a regular file that is neither a symlink nor a Windows
+/// reparse point. Used by the catalog adapter for all installed-file states.
+pub fn is_safe_installed_file(path: &Path) -> bool {
     fs::symlink_metadata(path)
-        .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+        .map(|metadata| {
+            metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && !has_reparse_point(&metadata)
+        })
         .unwrap_or(false)
+}
+
+/// Reject Windows reparse points (junctions, mount points, symlinks) on the
+/// model destination directories without inspecting legitimate root ancestors.
+#[cfg(windows)]
+fn has_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn has_reparse_point(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+/// Remove leftover `.import-<current_pid>.*.partial` files from a previous
+/// crash of this process id. Other PIDs' partials are active or foreign work
+/// and are deliberately left untouched.
+fn sweep_own_stale_partials(models_dir: &Path) {
+    let prefix = format!(".import-{}.", std::process::id());
+    for role in [ModelRole::Asr, ModelRole::Vad] {
+        let directory = models_dir.join(role.role_directory());
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(&prefix) || !name.ends_with(".partial") {
+                continue;
+            }
+            if let Ok(metadata) = entry.metadata()
+                && metadata.is_file()
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 fn same_file(left: &Path, right: &Path) -> bool {
@@ -998,5 +1133,185 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("import limit"), "{error}");
         assert!(!store.models_dir().exists());
+    }
+
+    #[test]
+    fn same_content_registers_both_roles_independently() {
+        let dir = TestDirectory::new("both-roles");
+        let source = dir.path().join("multi-role.gguf");
+        let bytes = gguf_bytes(b"multi-role");
+        fs::write(&source, &bytes).unwrap();
+        let store = CatalogStore::load(dir.path().join("catalog.json"), dir.path().join("models"));
+        let asr = store
+            .import(
+                &request(&source, ModelRole::Asr, "Shared ASR"),
+                &FakeValidator {
+                    allowed: true,
+                    expected: ModelRole::Asr,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let vad = store
+            .import(
+                &request(&source, ModelRole::Vad, "Shared VAD"),
+                &FakeValidator {
+                    allowed: true,
+                    expected: ModelRole::Vad,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(matches!(asr, ImportOutcome::Imported(_)));
+        assert!(matches!(vad, ImportOutcome::Imported(_)));
+        let records = store.records();
+        assert_eq!(records.len(), 2);
+        assert_ne!(records[0].id, records[1].id);
+        assert!(records[0].installed_path(store.models_dir()).is_file());
+        assert!(records[1].installed_path(store.models_dir()).is_file());
+    }
+
+    #[test]
+    fn already_exists_requires_verified_copy_and_repairs_missing_tampered_or_symlink() {
+        let dir = TestDirectory::new("repair");
+        let source = dir.path().join("source.gguf");
+        let bytes = gguf_bytes(b"repairable");
+        fs::write(&source, &bytes).unwrap();
+        let store = CatalogStore::load(dir.path().join("catalog.json"), dir.path().join("models"));
+        let validator = FakeValidator {
+            allowed: true,
+            expected: ModelRole::Vad,
+        };
+        let first = store
+            .import(
+                &request(&source, ModelRole::Vad, "Original Name"),
+                &validator,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let record = first.record().unwrap().clone();
+        let catalog_json = fs::read(store.path()).unwrap();
+
+        // Valid installed copy -> AlreadyExists without rewriting the catalog.
+        let duplicate = store
+            .import(
+                &request(&source, ModelRole::Vad, "Different Name"),
+                &validator,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(duplicate, ImportOutcome::AlreadyExists(record.clone()));
+        assert_eq!(fs::read(store.path()).unwrap(), catalog_json);
+
+        // Missing installed copy -> repair restores the verified bytes and keeps metadata.
+        let installed = record.installed_path(store.models_dir());
+        fs::remove_file(&installed).unwrap();
+        assert_eq!(store.installed_state(&record), ModelState::NotInstalled);
+        let repaired = store
+            .import(
+                &request(&source, ModelRole::Vad, "Different Name"),
+                &validator,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(repaired, ImportOutcome::Imported(record.clone()));
+        assert_eq!(store.records(), vec![record.clone()]);
+        assert_eq!(fs::read(&installed).unwrap(), bytes);
+        assert_eq!(store.verified_state(&record), ModelState::Verified);
+        assert_eq!(fs::read(store.path()).unwrap(), catalog_json);
+
+        // Same-size tampered copy -> not AlreadyExists; repaired with exact bytes.
+        let mut tampered = bytes.clone();
+        tampered[4] ^= 0x01;
+        fs::write(&installed, &tampered).unwrap();
+        let repaired_tampered = store
+            .import(
+                &request(&source, ModelRole::Vad, "Different Name"),
+                &validator,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(repaired_tampered, ImportOutcome::Imported(record.clone()));
+        assert_eq!(fs::read(&installed).unwrap(), bytes);
+
+        // Symlink installed copy -> reported NotInstalled, never AlreadyExists,
+        // and repair unlinks the symlink without touching its target.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_file;
+            let outside = dir.path().join("canary-outside.gguf");
+            let outside_bytes = b"outside-canary";
+            fs::write(&outside, outside_bytes).unwrap();
+            fs::remove_file(&installed).unwrap();
+            symlink_file(&outside, &installed).unwrap();
+            assert_eq!(store.installed_state(&record), ModelState::NotInstalled);
+            assert_eq!(store.verified_state(&record), ModelState::NotInstalled);
+            let repaired_link = store
+                .import(
+                    &request(&source, ModelRole::Vad, "Different Name"),
+                    &validator,
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+            assert_eq!(repaired_link, ImportOutcome::Imported(record.clone()));
+            assert!(is_safe_installed_file(&installed));
+            assert_eq!(fs::read(&installed).unwrap(), bytes);
+            assert_eq!(fs::read(&outside).unwrap(), outside_bytes);
+        }
+    }
+
+    struct CancellingValidator;
+
+    impl GgufRoleValidator for CancellingValidator {
+        fn validate_role(
+            &self,
+            _path: &Path,
+            _role: ModelRole,
+            cancelled: &AtomicBool,
+        ) -> Result<(), String> {
+            cancelled.store(true, Ordering::SeqCst);
+            Err("native validation observed cancellation".to_owned())
+        }
+    }
+
+    #[test]
+    fn validator_cancellation_returns_cancelled_and_leaves_no_partial() {
+        let dir = TestDirectory::new("validator-cancel");
+        let source = dir.path().join("cancel.gguf");
+        fs::write(&source, gguf_bytes(b"cancel")).unwrap();
+        let store = CatalogStore::load(dir.path().join("catalog.json"), dir.path().join("models"));
+        let outcome = store
+            .import(
+                &request(&source, ModelRole::Asr, "Cancel"),
+                &CancellingValidator,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(outcome, ImportOutcome::Cancelled);
+        assert!(store.records().is_empty());
+        let role_dir = store.models_dir().join("asr");
+        assert_eq!(fs::read_dir(role_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn load_sweeps_only_current_pid_stale_partials() {
+        let dir = TestDirectory::new("sweep");
+        let asr_dir = dir.path().join("models/asr");
+        let vad_dir = dir.path().join("models/vad");
+        fs::create_dir_all(&asr_dir).unwrap();
+        fs::create_dir_all(&vad_dir).unwrap();
+        let own = asr_dir.join(format!(".import-{}.99.partial", std::process::id()));
+        let other_pid = std::process::id().wrapping_add(1);
+        let other = vad_dir.join(format!(".import-{other_pid}.0.partial"));
+        let unrelated = asr_dir.join(".import-123.0.partial");
+        fs::write(&own, b"stale").unwrap();
+        fs::write(&other, b"active").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let store = CatalogStore::load(dir.path().join("catalog.json"), dir.path().join("models"));
+        assert!(store.warning().is_none());
+        assert!(!own.exists(), "current-PID leftover partial removed");
+        assert!(other.exists(), "other-PID partial preserved");
+        assert!(unrelated.exists(), "non-matching partial preserved");
     }
 }
