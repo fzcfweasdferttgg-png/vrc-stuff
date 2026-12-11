@@ -1122,6 +1122,12 @@ impl UiSession {
         if let Err(reason) = config.validate() {
             return IntentOutcome::SecretFailed { slot, reason };
         }
+        if secret_name != config.secret {
+            return IntentOutcome::SecretFailed {
+                slot,
+                reason: "the secret name does not match the provider configuration".to_owned(),
+            };
+        }
         match self.secrets_store.set(secret_name, api_key.clone()) {
             Ok(()) => IntentOutcome::SecretSaved { slot },
             Err(reason) => IntentOutcome::SecretFailed { slot, reason },
@@ -2888,6 +2894,30 @@ mod tests {
         assert_eq!(
             session.snapshot().translation.providers.backup.readiness,
             ProviderReadiness::Unusable
+        );
+
+        // A direct caller cannot save a key under a name the slot does not use.
+        let outcome = session.apply(UiIntent::SetProviderSecret {
+            slot: ProviderSlot::Primary,
+            secret_name: "unrelated-secret".into(),
+            api_key: SecretString::new("sk-mismatched-canary"),
+        });
+        assert!(matches!(outcome, IntentOutcome::SecretFailed { .. }));
+        assert!(
+            !session
+                .secrets_store()
+                .secrets()
+                .values
+                .contains_key("unrelated-secret")
+        );
+        assert_eq!(
+            session
+                .secrets_store()
+                .secrets()
+                .values
+                .get("translation_primary")
+                .map(SecretString::expose),
+            Some("sk-primary-canary")
         );
 
         // Invalid provider edits are rejected honestly and leave state intact.
