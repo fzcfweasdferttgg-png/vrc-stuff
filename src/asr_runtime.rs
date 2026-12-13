@@ -1936,8 +1936,13 @@ mod tests {
     fn catalog_artifacts_resolve_imported_models_with_exact_spec() {
         struct Allow;
         impl crate::model_import::GgufRoleValidator for Allow {
-            fn validate_role(&self, _: &Path, _: ModelRole, _: &AtomicBool) -> Result<(), String> {
-                Ok(())
+            fn validate_role(
+                &self,
+                _: &Path,
+                _: ModelRole,
+                _: &AtomicBool,
+            ) -> Result<crate::model_catalog::InferenceProvider, String> {
+                Ok(crate::model_catalog::InferenceProvider::TranscribeCpp)
             }
         }
         let root =

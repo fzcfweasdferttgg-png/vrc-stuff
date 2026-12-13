@@ -153,3 +153,49 @@ verified before launch; the DLL is likewise not bundled here.
 - SHA-256: `0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6`
 
 See `assets/vad/LICENSE-silero-vad` and `assets/vad/NOTICE.md`.
+
+## vad.cpp and hex-vrc-vad-helper
+
+- Project: https://github.com/mybigday/vad.cpp
+- Revision: `adf856b7e68cc1fff8db5da2688e34b6fb46da7e`
+- License: MIT
+- Copyright: mybigday and contributors
+
+`native/vad_helper` builds a standalone C++17 child executable around
+vad.cpp with CUDA and OpenMP disabled. It loads one causal, single-output
+speech VAD GGUF on CPU (vad.cpp kernels) or Vulkan (loadable ggml module) and
+serves independent probability streams over a binary stdin/stdout protocol;
+all gating, routing, and policy stay in the Rust parent.
+
+## ggml (vad.cpp submodule)
+
+- Project: https://github.com/ggml-org/ggml
+- Revision: `ffa4e8b80930029a35991f94e7c8a93cd67730ab`
+- License: MIT
+- Copyright: ggml authors
+
+Statically linked CPU code and loadable `native/vad/ggml*.dll` modules in
+`hex-vrc-vad-helper`. Its license ships verbatim at
+`native/vad/licenses/LICENSE-ggml` in the portable package. The system Vulkan
+loader (`vulkan-1.dll`) is not bundled.
+
+## nlohmann/json
+
+- Project: https://github.com/nlohmann/json
+- Version: 3.12.0
+- License: MIT
+- Copyright: Niels Lohmann
+
+Header-only JSON parser used by `hex-vrc-vad-helper`. Its license ships
+verbatim at `native/vad/licenses/LICENSE-nlohmann-json`.
+
+## FireRedVAD
+
+- Project: https://github.com/FireRedTeam/FireRedVAD
+- Model: Stream-VAD Q8_0 GGUF (`fzcfweasdferttgg/speech-models` at
+  `73d9824a9db43bbd43504aa0f0b0977ef57b830e`)
+- License: Apache-2.0
+- Artifact installed on demand: `var/models/vad/firered-stream-vad-q8_0.gguf` (never bundled)
+- SHA-256: `b0ae799741bd778e0e99e3487d2ac92722eafb86478902f09c4ff1f50aa98e96`
+
+See `assets/vad/LICENSE-FireRedVAD` and `assets/vad/NOTICE.md`.

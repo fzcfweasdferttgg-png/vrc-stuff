@@ -27,8 +27,8 @@ use crate::application::UiIntent;
 use crate::locale::UiLanguage;
 
 pub use state::{
-    GuiState, ImportExecutor, LogModeApplier, Menu, PrepareExecutor, ProbeExecutor, ProviderDraft,
-    WindowKey,
+    DeleteExecutor, GuiState, ImportExecutor, LogModeApplier, Menu, PrepareExecutor, ProbeExecutor,
+    ProviderDraft, WindowKey,
 };
 pub use views::{
     catalog_view, control_view, diagnostics_view, settings_view, transcription_view, view,

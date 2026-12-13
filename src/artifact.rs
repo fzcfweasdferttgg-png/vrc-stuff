@@ -62,6 +62,17 @@ pub fn verify_file(
     expected: &ArtifactSpec,
     cancelled: &AtomicBool,
 ) -> Result<Verification, VerifyError> {
+    verify_file_with_progress(path, expected, cancelled, &mut |_| {})
+}
+
+/// Verify exact size and SHA-256 while reporting cumulative hashed bytes so
+/// callers can surface (and coalesce) verification progress.
+pub fn verify_file_with_progress(
+    path: &Path,
+    expected: &ArtifactSpec,
+    cancelled: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64),
+) -> Result<Verification, VerifyError> {
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut bytes = 0_u64;
@@ -85,6 +96,7 @@ pub fn verify_file(
             });
         }
         hash.update(&buffer[..read]);
+        on_progress(bytes);
     }
     if bytes != expected.bytes {
         return Err(VerifyError::Size {

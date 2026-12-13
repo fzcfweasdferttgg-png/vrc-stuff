@@ -361,7 +361,7 @@ pub fn choice_select<T: Clone + 'static>(
 
 /// The technical display name for a pinned built-in catalog id.
 pub fn model_display_name(id: &str) -> &str {
-    crate::application::builtin_display_name(id)
+    crate::application::model_display_name(id)
 }
 
 /// The intent for choosing `code` as `source`'s target language. The select

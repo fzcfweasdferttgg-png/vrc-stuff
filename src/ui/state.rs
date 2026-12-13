@@ -9,6 +9,7 @@
 //! (driven by the app `poll`) is the single place queued intents cross into
 //! the application boundary.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -16,14 +17,15 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use rune::{TextEdit, Waker, WindowHandle};
 
 use crate::application::{
-    CaptureEvent, ImportState, MAX_MANUAL_TEXT_CHARS, ModelState, ProbeKind, ProbeReport,
-    ProbeState, ProviderSlotSnapshot, ProviderSlotsSnapshot, UiIntent, UiSession, UiSnapshot,
+    CaptureEvent, DeleteState, ImportState, MAX_MANUAL_TEXT_CHARS, ModelProgress, ModelState,
+    PreparationError, ProbeKind, ProbeReport, ProbeState, ProviderSlotSnapshot,
+    ProviderSlotsSnapshot, UiIntent, UiSession, UiSnapshot,
 };
 use crate::capture_runtime::CaptureClient;
 use crate::domain::ProviderSlot;
 use crate::logging::LogMode;
 use crate::model_catalog::ModelRole;
-use crate::model_import::ImportOutcome;
+use crate::model_import::{DeleteOutcome, ImportOutcome};
 use crate::secret::SecretString;
 use crate::self_output::ManualTextRequest;
 use crate::settings::{ProviderProtocol, ProviderSettings};
@@ -32,12 +34,16 @@ use crate::settings::{ProviderProtocol, ProviderSettings};
 /// real binary supervises `hex-vrc-probe`, tests use an instant fake.
 pub type ProbeExecutor = Arc<dyn Fn(ProbeKind) -> Result<ProbeReport, String> + Send + Sync>;
 
-/// Runs one model preparation off the UI thread: the catalog id and the
-/// shared cancellation flag in, a sanitized result out. Injected by the
-/// composition root: the real binary downloads from Hugging Face with exact
+/// Runs one model preparation off the UI thread: the catalog id, the shared
+/// cancellation flag, and a progress callback in; a typed completion out.
+/// Injected by the composition root: the real binary downloads with exact
 /// size + SHA-256 verification, tests use an instant fake. No network is
 /// touched unless this executor does it.
-pub type PrepareExecutor = Arc<dyn Fn(&str, &AtomicBool) -> Result<(), String> + Send + Sync>;
+pub type PrepareExecutor = Arc<
+    dyn Fn(&str, &AtomicBool, &mut dyn FnMut(ModelProgress)) -> Result<(), PreparationError>
+        + Send
+        + Sync,
+>;
 
 /// Runs one explicit GGUF import off the UI thread: the selected role and
 /// display name in, the catalog outcome out. The composition root's executor
@@ -47,14 +53,27 @@ pub type PrepareExecutor = Arc<dyn Fn(&str, &AtomicBool) -> Result<(), String> +
 pub type ImportExecutor =
     Arc<dyn Fn(ModelRole, &str, &AtomicBool) -> Result<ImportOutcome, String> + Send + Sync>;
 
+/// Runs one explicit model deletion off the UI thread. The composition root
+/// owns the catalog store and portable paths; views only arm/confirm and emit
+/// the typed intent.
+pub type DeleteExecutor =
+    Arc<dyn Fn(&str, &AtomicBool) -> Result<DeleteOutcome, String> + Send + Sync>;
+
 enum ModelJob {
-    Prepare(String),
+    Prepare { id: String, generation: u64 },
     Import { role: ModelRole, name: String },
+    Delete(String),
 }
 
 enum ModelJobResult {
-    Prepared(Result<(), String>),
+    Prepared(Result<(), PreparationError>),
     Imported(Result<ImportOutcome, String>),
+    Deleted(Result<DeleteOutcome, String>),
+}
+
+enum ModelJobEvent {
+    Progress(u64, ModelProgress),
+    Finished(ModelJobResult),
 }
 
 /// Applies a persisted logging mode to the running process logger. Injected
@@ -69,7 +88,7 @@ pub type LogModeApplier = Arc<dyn Fn(LogMode) -> Result<(), String> + Send + Syn
 ///
 /// The windows are independent in the window manager (no owner, transient,
 /// modal, or always-on-top coupling); they only share one [`GuiState`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 pub enum WindowKey {
     /// The primary window; closing it ends the application.
     #[default]
@@ -252,8 +271,8 @@ impl crate::model_import::GgufRoleValidator for FixtureRoleValidator {
         _path: &std::path::Path,
         _role: ModelRole,
         _cancelled: &AtomicBool,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<crate::model_catalog::InferenceProvider, String> {
+        Ok(crate::model_catalog::InferenceProvider::TranscribeCpp)
     }
 }
 
@@ -275,10 +294,14 @@ pub struct GuiState {
     probe_rx: Option<Receiver<Result<ProbeReport, String>>>,
     prepare_executor: Option<PrepareExecutor>,
     import_executor: Option<ImportExecutor>,
-    /// The single in-flight model job (download/re-verify or import); both
-    /// share one slot and one cancellation flag so at most one worker runs.
-    model_job_rx: Option<(ModelJob, Receiver<ModelJobResult>)>,
+    delete_executor: Option<DeleteExecutor>,
+    /// The single in-flight model job (download/re-verify, import, or delete);
+    /// all share one slot and one cancellation flag so at most one worker runs.
+    model_job_rx: Option<(ModelJob, Receiver<ModelJobEvent>)>,
     model_job_cancel: Arc<AtomicBool>,
+    /// Per-window/per-model armed-delete presentation state. First click arms
+    /// locally; only the second (confirm) click emits `UiIntent::DeleteModel`.
+    armed_deletes: BTreeSet<(WindowKey, String)>,
     /// GUI-local import form draft (role + display name); never persisted or
     /// logged, and the chosen file path never enters `GuiState`.
     import_role: ModelRole,
@@ -315,8 +338,10 @@ impl GuiState {
             probe_rx: None,
             prepare_executor: None,
             import_executor: None,
+            delete_executor: None,
             model_job_rx: None,
             model_job_cancel: Arc::new(AtomicBool::new(false)),
+            armed_deletes: BTreeSet::new(),
             import_role: ModelRole::Asr,
             import_name,
             log_mode_applier: None,
@@ -420,7 +445,8 @@ impl GuiState {
         session.apply(UiIntent::PrepareModel {
             id: "silero-vad-v6.2".to_owned(),
         });
-        session.finish_model_preparation("silero-vad-v6.2", Ok(()));
+        let generation = session.active_preparation_id().map_or(0, |(_, g)| g);
+        session.finish_model_preparation("silero-vad-v6.2", generation, Ok(()));
         // Seed one imported ASR entry through the real catalog import path so
         // headless snapshots and scripts exercise imported cards and Settings
         // assignment without hardware, network, or a real model.
@@ -500,6 +526,33 @@ impl GuiState {
     pub fn with_import_executor(mut self, executor: ImportExecutor) -> Self {
         self.import_executor = Some(executor);
         self
+    }
+
+    /// Inject the explicit model delete executor the composition root owns.
+    pub fn with_delete_executor(mut self, executor: DeleteExecutor) -> Self {
+        self.delete_executor = Some(executor);
+        self
+    }
+
+    pub fn is_delete_armed(&self, window: WindowKey, id: &str) -> bool {
+        self.armed_deletes.contains(&(window, id.to_owned()))
+    }
+
+    pub fn arm_delete(&mut self, window: WindowKey, id: &str) {
+        if self.snapshot.import_is_busy() {
+            return;
+        }
+        self.armed_deletes.insert((window, id.to_owned()));
+    }
+
+    pub fn cancel_delete(&mut self, window: WindowKey, id: &str) {
+        self.armed_deletes.remove(&(window, id.to_owned()));
+    }
+
+    pub fn confirm_delete(&mut self, window: WindowKey, id: &str) {
+        if self.armed_deletes.remove(&(window, id.to_owned())) {
+            self.emit(UiIntent::DeleteModel { id: id.to_owned() });
+        }
     }
 
     pub fn import_role(&self) -> ModelRole {
@@ -812,7 +865,11 @@ impl GuiState {
                 UiIntent::SubmitManualText { text } => Some(text.clone()),
                 _ => None,
             };
+            let cancelling_preparation = matches!(intent, UiIntent::CancelPreparation { .. });
             let outcome = self.session.apply(intent);
+            if cancelling_preparation && outcome.is_applied() {
+                self.model_job_cancel.store(true, Ordering::SeqCst);
+            }
             if let Some(slot) = saved_provider_slot {
                 provider_config_errors[slot.index()] = if outcome.is_applied() {
                     None
@@ -938,55 +995,109 @@ impl GuiState {
             changed = true;
         }
         if let Some((job, rx)) = self.model_job_rx.take() {
-            match rx.try_recv() {
-                Ok(result) => {
+            let mut latest_progress = None;
+            let mut finished: Option<Option<ModelJobResult>> = None;
+            loop {
+                match rx.try_recv() {
+                    Ok(ModelJobEvent::Progress(generation, progress)) => {
+                        // Coalesce queued progress updates: apply only the newest.
+                        latest_progress = Some((generation, progress));
+                    }
+                    Ok(ModelJobEvent::Finished(result)) => {
+                        finished = Some(Some(result));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = Some(None);
+                        break;
+                    }
+                }
+            }
+            if let Some((generation, progress)) = latest_progress
+                && let ModelJob::Prepare { id, .. } = &job
+            {
+                self.session
+                    .publish_model_progress(id, generation, progress);
+                changed = true;
+            }
+            match finished {
+                Some(Some(result)) => {
                     match (job, result) {
-                        (ModelJob::Prepare(id), ModelJobResult::Prepared(result)) => {
-                            self.session.finish_model_preparation(&id, result);
+                        (
+                            ModelJob::Prepare { id, generation },
+                            ModelJobResult::Prepared(result),
+                        ) => {
+                            self.session
+                                .finish_model_preparation(&id, generation, result);
                         }
                         (ModelJob::Import { .. }, ModelJobResult::Imported(result)) => {
                             self.session.finish_model_import(result);
+                        }
+                        (ModelJob::Delete(id), ModelJobResult::Deleted(result)) => {
+                            self.session.finish_model_deletion(&id, result);
                         }
                         // A mismatched result kind can never complete a job.
                         _ => {}
                     }
                     changed = true;
                 }
-                Err(TryRecvError::Empty) => {
-                    self.model_job_rx = Some((job, rx));
-                }
-                Err(TryRecvError::Disconnected) => {
+                Some(None) => {
                     match job {
-                        ModelJob::Prepare(id) => self.session.finish_model_preparation(
-                            &id,
-                            Err("the preparation worker exited without a result".to_owned()),
-                        ),
+                        ModelJob::Prepare { id, generation } => {
+                            self.session.finish_model_preparation(
+                                &id,
+                                generation,
+                                Err(PreparationError::Failed(
+                                    "the preparation worker exited without a result".to_owned(),
+                                )),
+                            )
+                        }
                         ModelJob::Import { .. } => self.session.finish_model_import(Err(
                             "the import worker exited without a result".to_owned(),
                         )),
+                        ModelJob::Delete(id) => self.session.finish_model_deletion(
+                            &id,
+                            Err("the delete worker exited without a result".to_owned()),
+                        ),
                     }
                     changed = true;
+                }
+                None => {
+                    self.model_job_rx = Some((job, rx));
                 }
             }
         }
         if self.model_job_rx.is_none() {
-            let preparing = self
-                .session
-                .snapshot()
+            let snapshot = self.session.snapshot();
+            let preparing = snapshot
                 .models
                 .iter()
                 .find(|model| model.state == ModelState::Preparing)
-                .map(|model| ModelJob::Prepare(model.id.clone()));
-            let importing = match &self.session.snapshot().import {
+                .and_then(|model| {
+                    self.session
+                        .active_preparation_id()
+                        .and_then(|(id, generation)| {
+                            (id == model.id).then(|| ModelJob::Prepare {
+                                id: model.id.clone(),
+                                generation,
+                            })
+                        })
+                });
+            let importing = match &snapshot.import {
                 ImportState::Importing { role, name } => Some(ModelJob::Import {
                     role: *role,
                     name: name.clone(),
                 }),
                 _ => None,
             };
-            if let Some(job) = preparing.or(importing) {
+            let deleting = match &snapshot.delete {
+                DeleteState::Deleting { id } => Some(ModelJob::Delete(id.clone())),
+                _ => None,
+            };
+            if let Some(job) = preparing.or(importing).or(deleting) {
                 match &job {
-                    ModelJob::Prepare(id) => match &self.prepare_executor {
+                    ModelJob::Prepare { id, generation } => match &self.prepare_executor {
                         Some(executor) => {
                             let executor = Arc::clone(executor);
                             let (tx, rx) = mpsc::channel();
@@ -995,12 +1106,23 @@ impl GuiState {
                             self.model_job_cancel.store(false, Ordering::SeqCst);
                             let cancel = Arc::clone(&self.model_job_cancel);
                             let worker_id = id.clone();
+                            let generation = *generation;
                             let spawned = std::thread::Builder::new()
                                 .name("hex-vrc-gui-prepare".to_owned())
                                 .spawn(move || {
-                                    let result =
-                                        ModelJobResult::Prepared(executor(&worker_id, &cancel));
-                                    let _ = tx.send(result);
+                                    let mut on_progress = |progress: ModelProgress| {
+                                        if !cancel.load(Ordering::Acquire) {
+                                            let _ = tx.send(ModelJobEvent::Progress(
+                                                generation, progress,
+                                            ));
+                                        }
+                                    };
+                                    let result = ModelJobResult::Prepared(executor(
+                                        &worker_id,
+                                        &cancel,
+                                        &mut on_progress,
+                                    ));
+                                    let _ = tx.send(ModelJobEvent::Finished(result));
                                     if let Some(waker) = waker {
                                         waker();
                                     }
@@ -1009,14 +1131,20 @@ impl GuiState {
                                 Ok(_) => self.model_job_rx = Some((job, rx)),
                                 Err(error) => self.session.finish_model_preparation(
                                     id,
-                                    Err(format!("the preparation worker could not start: {error}")),
+                                    generation,
+                                    Err(PreparationError::Failed(format!(
+                                        "the preparation worker could not start: {error}"
+                                    ))),
                                 ),
                             }
                         }
                         None => {
                             self.session.finish_model_preparation(
                                 id,
-                                Err("model preparation is not wired in this build".to_owned()),
+                                *generation,
+                                Err(PreparationError::Failed(
+                                    "model preparation is not wired in this build".to_owned(),
+                                )),
                             );
                         }
                     },
@@ -1036,7 +1164,7 @@ impl GuiState {
                                         &worker_name,
                                         &cancel,
                                     ));
-                                    let _ = tx.send(result);
+                                    let _ = tx.send(ModelJobEvent::Finished(result));
                                     if let Some(waker) = waker {
                                         waker();
                                     }
@@ -1052,6 +1180,39 @@ impl GuiState {
                             self.session.finish_model_import(Err(
                                 "GGUF import is not wired in this build".to_owned(),
                             ));
+                        }
+                    },
+                    ModelJob::Delete(id) => match &self.delete_executor {
+                        Some(executor) => {
+                            let executor = Arc::clone(executor);
+                            let (tx, rx) = mpsc::channel();
+                            let waker = self.waker.clone();
+                            self.model_job_cancel.store(false, Ordering::SeqCst);
+                            let cancel = Arc::clone(&self.model_job_cancel);
+                            let worker_id = id.clone();
+                            let spawned = std::thread::Builder::new()
+                                .name("hex-vrc-gui-delete".to_owned())
+                                .spawn(move || {
+                                    let result =
+                                        ModelJobResult::Deleted(executor(&worker_id, &cancel));
+                                    let _ = tx.send(ModelJobEvent::Finished(result));
+                                    if let Some(waker) = waker {
+                                        waker();
+                                    }
+                                });
+                            match spawned {
+                                Ok(_) => self.model_job_rx = Some((job, rx)),
+                                Err(error) => self.session.finish_model_deletion(
+                                    id,
+                                    Err(format!("the delete worker could not start: {error}")),
+                                ),
+                            }
+                        }
+                        None => {
+                            self.session.finish_model_deletion(
+                                id,
+                                Err("model deletion is not wired in this build".to_owned()),
+                            );
                         }
                     },
                 }

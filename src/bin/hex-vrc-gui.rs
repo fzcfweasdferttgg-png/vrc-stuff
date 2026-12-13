@@ -20,14 +20,15 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hex_vrc::application::{self, ModelState, ProbeKind, ProbeReport, UiSession};
+use hex_vrc::application::{self, ModelState, PreparationError, ProbeKind, ProbeReport, UiSession};
 use hex_vrc::asr_runtime::{AsrRuntimeConfig, AsrRuntimes, CatalogArtifacts, GgufEngineLoader};
 use hex_vrc::capture_runtime::{CaptureRuntime, native_capture_factory_with_catalog};
 use hex_vrc::logging::Logging;
 use hex_vrc::model_catalog::{self, ModelDefinition};
-use hex_vrc::model_download::ModelProvider;
+use hex_vrc::model_download::{DownloadError, ModelProvider};
 use hex_vrc::model_import::{
-    CatalogStore, GgufFilePicker, GgufRoleValidator, ImportOutcome, is_safe_installed_file,
+    CatalogStore, DeleteOutcome, GgufFilePicker, GgufRoleValidator, ImportOutcome,
+    delete_builtin_artifact, is_safe_installed_file,
 };
 use hex_vrc::native_picker::Win32GgufPicker;
 use hex_vrc::paths::AppPaths;
@@ -35,9 +36,10 @@ use hex_vrc::probe_client::{self, ProbeMode, ProbeRequest};
 use hex_vrc::secret::SecretsStore;
 use hex_vrc::self_output::{ManualTextProcessor, ProductionSelfOutput};
 use hex_vrc::settings::SettingsStore;
-use hex_vrc::transcribe::{CpuGgufRoleValidator, enumerate_devices};
+use hex_vrc::transcribe::enumerate_devices;
 use hex_vrc::translation_history::TranslationHistory;
-use hex_vrc::ui::{self, GuiState, ImportExecutor, PrepareExecutor, ProbeExecutor};
+use hex_vrc::ui::{self, DeleteExecutor, GuiState, ImportExecutor, PrepareExecutor, ProbeExecutor};
+use hex_vrc::vad_cpp::{CompositeGgufRoleValidator, enumerate_helper_devices, resolve_vad_helper};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -82,11 +84,17 @@ fn main() -> ExitCode {
     // explicit preparation or import.
     session.publish_model_inventory(&model_inventory(&paths, &catalog));
     // Native CPU/Vulkan enumeration belongs to the composition root only;
-    // the session and views receive the immutable device snapshot list.
-    let devices = enumerate_devices().unwrap_or_else(|error| {
+    // the session and views receive the immutable device snapshot list. The
+    // optional vad.cpp helper is also queried so its PCI device ids are
+    // available in Settings even when only the helper's Vulkan build sees a
+    // GPU. A missing optional helper simply leaves the list unchanged.
+    let mut devices = enumerate_devices().unwrap_or_else(|error| {
         eprintln!("hex-vrc-gui: compute device enumeration failed: {error}");
         Vec::new()
     });
+    if let Ok(helper_devices) = enumerate_helper_devices(&resolve_vad_helper(&paths.native_dir)) {
+        devices.extend(helper_devices);
+    }
     session.publish_devices(devices);
 
     if !commands.is_empty() {
@@ -160,10 +168,13 @@ fn main() -> ExitCode {
         .with_probe_executor(probe_executor(paths.clone()))
         .with_prepare_executor(prepare_executor(paths.clone(), catalog.clone()))
         .with_import_executor(import_executor(
-            catalog,
+            catalog.clone(),
             Arc::new(Win32GgufPicker),
-            Arc::new(CpuGgufRoleValidator),
+            Arc::new(CompositeGgufRoleValidator::new(resolve_vad_helper(
+                &paths.native_dir,
+            ))),
         ))
+        .with_delete_executor(delete_executor(paths.clone(), catalog))
         .with_capture_client(capture_client);
     if let Some(logging) = &logging {
         let logging = Arc::clone(logging);
@@ -241,7 +252,7 @@ fn model_inventory(paths: &AppPaths, catalog: &CatalogStore) -> Vec<(String, Mod
             } else {
                 ModelState::NotInstalled
             };
-            (definition.id.as_str().to_owned(), state)
+            (definition.id.to_owned(), state)
         })
         .collect();
     inventory.extend(catalog.inventory());
@@ -249,26 +260,76 @@ fn model_inventory(paths: &AppPaths, catalog: &CatalogStore) -> Vec<(String, Mod
 }
 
 /// The real model preparation executor: built-ins download from Hugging Face
-/// at the pinned revision; imported models only re-verify their local bytes
+/// (or ModelScope via the CLI `--source` option) at the host's pinned revision
+/// and exact size/SHA-256; imported models only re-verify their local bytes
 /// against the recorded size + SHA-256 and never touch the network.
 fn prepare_executor(
     paths: AppPaths,
     catalog: hex_vrc::model_import::SharedCatalog,
 ) -> PrepareExecutor {
-    Arc::new(move |id: &str, cancelled: &AtomicBool| {
+    Arc::new(move |id: &str, cancelled: &AtomicBool, on_progress| {
         if let Some(definition) = ModelDefinition::by_id(id) {
-            return model_catalog::prepare(
+            return model_catalog::prepare_with_progress(
                 definition,
                 ModelProvider::HuggingFace,
                 &paths.models_dir,
                 cancelled,
+                on_progress,
             )
-            .map(|_| ());
+            .map(|_| ())
+            .map_err(|error| match error {
+                DownloadError::Cancelled => PreparationError::Cancelled,
+                other => PreparationError::Failed(other.to_string()),
+            });
         }
         let record = catalog
             .find(id)
-            .ok_or_else(|| format!("unknown model: {id}"))?;
-        catalog.verify_installed(&record, cancelled)
+            .ok_or_else(|| PreparationError::Failed(format!("unknown model: {id}")))?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(PreparationError::Cancelled);
+        }
+        let path = record.installed_path(&paths.models_dir);
+        if !is_safe_installed_file(&path) {
+            return Err(PreparationError::Failed(
+                "the imported model file is missing or unsafe; re-import the GGUF file".to_owned(),
+            ));
+        }
+        hex_vrc::artifact::verify_file_with_progress(
+            &path,
+            &record.spec(),
+            cancelled,
+            &mut |bytes| {
+                on_progress(hex_vrc::model_catalog::ModelProgress {
+                    completed_bytes: bytes,
+                    total_bytes: record.bytes,
+                    verifying: true,
+                });
+            },
+        )
+        .map(|_| ())
+        .map_err(|error| match error {
+            hex_vrc::artifact::VerifyError::Cancelled => PreparationError::Cancelled,
+            other => PreparationError::Failed(other.to_string()),
+        })
+    })
+}
+
+/// The real model delete executor: built-ins remove only their catalog-owned
+/// installed file; imported models run the transactional quarantine + catalog
+/// commit in the shared catalog store.
+fn delete_executor(
+    paths: AppPaths,
+    catalog: hex_vrc::model_import::SharedCatalog,
+) -> DeleteExecutor {
+    Arc::new(move |id: &str, cancelled: &AtomicBool| {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("model deletion was cancelled".to_owned());
+        }
+        if let Some(definition) = ModelDefinition::by_id(id) {
+            return delete_builtin_artifact(definition, &paths.models_dir)
+                .map(|removed_file| DeleteOutcome::Deleted { removed_file });
+        }
+        catalog.delete_imported(id, cancelled)
     })
 }
 

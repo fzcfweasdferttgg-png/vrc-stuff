@@ -23,7 +23,7 @@ use crate::application::{
 use crate::domain::{AudioSource, ComputeBackend, DeviceSummary, ProviderSlot};
 use crate::locale::UiLanguage;
 use crate::logging::LogMode;
-use crate::model_catalog::ModelDefinition;
+use crate::model_catalog::{InferenceProvider, ModelDefinition};
 use crate::settings::ProviderProtocol;
 
 /// The five GUI locales, in menu order. The names are endonyms (each language
@@ -113,9 +113,9 @@ fn compute_card(
     let models: Vec<_> = snapshot
         .models
         .iter()
-        .filter(|model| model.role == role)
+        .filter(|model| model.capability.assignable_role() == Some(role))
         .collect();
-    let default_model = ModelDefinition::default_for(role).id.as_str();
+    let default_model = ModelDefinition::default_for(role).id;
     let default_label = format!(
         "{} ({})",
         strings.default_model,
@@ -227,6 +227,14 @@ fn compute_card(
             ModelState::Verified | ModelState::Preparing => None,
         }
     };
+    let provider_note = |saved: Option<&str>| -> Option<&'static str> {
+        let effective = saved.unwrap_or(default_model);
+        models
+            .iter()
+            .find(|entry| entry.id == effective)
+            .filter(|entry| entry.provider == InferenceProvider::VadCpp)
+            .map(|_| strings.vad_cpp_note)
+    };
 
     let mut rows = vec![note_row(
         kit,
@@ -272,6 +280,13 @@ fn compute_card(
             rows.push(note_row(
                 kit,
                 &format!("{}-model-status", channel.prefix),
+                note,
+            ));
+        }
+        if let Some(note) = provider_note(channel.model) {
+            rows.push(note_row(
+                kit,
+                &format!("{}-provider-note", channel.prefix),
                 note,
             ));
         }

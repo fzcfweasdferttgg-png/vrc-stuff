@@ -21,14 +21,17 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{AudioSource, ComputeBackend, DeviceSummary, ProviderSlot};
 use crate::locale::UiLanguage;
 use crate::logging::LogMode;
-use crate::model_catalog::ModelDefinition;
+pub use crate::model_catalog::ModelProgress;
 pub use crate::model_catalog::ModelRole;
-use crate::model_import::{ImportOutcome, SharedCatalog, validate_import_name};
+use crate::model_catalog::{InferenceProvider, ModelCapability, ModelDefinition, ModelTier};
+use crate::model_download::DownloadError;
+use crate::model_import::{DeleteOutcome, ImportOutcome, SharedCatalog, validate_import_name};
 use crate::secret::{SecretString, SecretsStore, sibling_secrets_path};
 use crate::settings::{
     ModelAssignment, ProviderSettings, Settings, SettingsStore, validate_device_id,
 };
 use crate::translation_providers::provider_config;
+use std::fmt;
 
 /// Newest transcript entries kept for the Control view; older ones drop off.
 pub const MAX_TRANSCRIPTS: usize = 50;
@@ -482,16 +485,31 @@ pub enum ModelState {
 /// The state is the session's honest knowledge about the installed artifact.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ModelEntry {
-    /// Stable catalog id (`ModelId::as_str` or content-derived imported id).
+    /// Stable built-in string id or content-derived imported id.
     pub id: String,
     /// Display name (built-in technical name or user-chosen imported name).
     pub name: String,
     pub role: ModelRole,
+    /// Explicit inference provider resolved from the catalog record.
+    pub provider: InferenceProvider,
+    /// Typed assignable capability (ASR or causal streaming VAD).
+    #[serde(default)]
+    pub capability: ModelCapability,
+    /// Default shortlist vs extended quantization/version choice.
+    #[serde(default)]
+    pub tier: ModelTier,
+    /// Upstream GGUF architecture for built-ins (`whisper`, `silero`,
+    /// `firered`); `None` for user-imported records.
+    #[serde(default)]
+    pub architecture: Option<String>,
     /// The exact pinned byte count of the artifact.
     pub bytes: u64,
-    /// `true` for the two pinned download definitions, `false` for imports.
+    /// `true` for the pinned download definitions, `false` for imports.
     pub builtin: bool,
     pub state: ModelState,
+    /// Coalesced byte progress, present only while `state` is `Preparing`.
+    #[serde(default)]
+    pub progress: Option<ModelProgress>,
 }
 
 /// The catalog definitions as fresh snapshot entries, all `Unknown` until the
@@ -500,22 +518,50 @@ fn initial_model_entries() -> Vec<ModelEntry> {
     crate::model_catalog::DEFINITIONS
         .iter()
         .map(|definition| ModelEntry {
-            id: definition.id.as_str().to_owned(),
-            name: builtin_display_name(definition.id.as_str()).to_owned(),
+            id: definition.id.to_owned(),
+            name: definition.display_name.to_owned(),
             role: definition.role,
+            provider: definition.provider,
+            capability: definition.capability,
+            tier: definition.tier,
+            architecture: Some(definition.architecture.to_owned()),
             bytes: definition.bytes,
             builtin: true,
             state: ModelState::Unknown,
+            progress: None,
         })
         .collect()
 }
 
-/// Canonical technical display name for the two pinned definitions.
-pub fn builtin_display_name(id: &str) -> &str {
-    match id {
-        "whisper-large-v3-turbo" => "Whisper large-v3-turbo",
-        "silero-vad-v6.2" => "Silero VAD 6.2",
-        other => other,
+/// Display name for a built-in catalog id, or the id itself for imports and
+/// unknown ids.
+pub fn model_display_name(id: &str) -> &str {
+    ModelDefinition::display_name_for(id)
+}
+
+/// Typed preparation failure: cancellation restores the prior honest state
+/// instead of surfacing as a failed download.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PreparationError {
+    Cancelled,
+    Failed(String),
+}
+
+impl fmt::Display for PreparationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => write!(formatter, "model preparation was cancelled"),
+            Self::Failed(reason) => write!(formatter, "{reason}"),
+        }
+    }
+}
+
+impl From<DownloadError> for PreparationError {
+    fn from(error: DownloadError) -> Self {
+        match error {
+            DownloadError::Cancelled => Self::Cancelled,
+            other => Self::Failed(other.to_string()),
+        }
     }
 }
 
@@ -535,6 +581,27 @@ pub enum ImportState {
         already_exists: bool,
     },
     Failed(String),
+}
+
+/// In-flight or completed outcome of an explicit model deletion. Built-in
+/// deletion removes only the installed artifact; imported deletion removes
+/// both the artifact and its catalog record after the Settings assignment
+/// check.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeleteState {
+    #[default]
+    Idle,
+    Deleting {
+        id: String,
+    },
+    Deleted {
+        id: String,
+    },
+    Failed {
+        id: String,
+        reason: String,
+    },
 }
 
 /// The typed result of applying one [`UiIntent`].
@@ -604,6 +671,8 @@ pub struct UiSnapshot {
     pub models: Vec<ModelEntry>,
     /// Honest in-flight or completed explicit GGUF import state.
     pub import: ImportState,
+    /// In-flight or completed explicit model deletion state.
+    pub delete: DeleteState,
     /// Read-only fallback warning when the imported catalog file could not be
     /// loaded safely; never contains file contents or source paths.
     pub catalog_warning: Option<String>,
@@ -625,6 +694,7 @@ impl UiSnapshot {
     /// Whether a model download/re-verification or GGUF import is in flight.
     pub fn import_is_busy(&self) -> bool {
         matches!(self.import, ImportState::Importing { .. })
+            || matches!(self.delete, DeleteState::Deleting { .. })
             || self.models.iter().any(|m| m.state == ModelState::Preparing)
     }
 }
@@ -710,10 +780,21 @@ pub enum UiIntent {
     },
     Start,
     Stop,
-    /// Explicitly download and verify one catalog model (Hugging Face,
-    /// pinned revision, exact size + SHA-256). Never automatic: only this
-    /// intent starts a preparation, and at most one runs at a time.
+    /// Explicitly download and verify one catalog model from a pinned host
+    /// mapping (exact size + SHA-256). Never automatic: only this intent
+    /// starts a preparation, and at most one runs at a time.
     PrepareModel {
+        id: String,
+    },
+    /// Cancel the active preparation for `id`. Cancellation is distinct from
+    /// failure and restores the honest prior install state.
+    CancelPreparation {
+        id: String,
+    },
+    /// Delete one catalog model: built-ins remove only their installed
+    /// artifact; imported models remove both artifact and catalog record, and
+    /// are rejected while assigned to any ASR/VAD channel.
+    DeleteModel {
         id: String,
     },
     /// Explicitly import a user-picked GGUF into `var/models` as `role` with
@@ -751,6 +832,12 @@ pub struct UiSession {
     models: Vec<ModelEntry>,
     catalog: Option<SharedCatalog>,
     import: ImportState,
+    delete: DeleteState,
+    /// Monotonic generation of the latest prepare/cancel transition, so a
+    /// stale worker completion can never overwrite a newer preparation.
+    preparation_generation: u64,
+    /// `(generation, model id, prior state)` for the active preparation.
+    active_preparation: Option<(u64, String, ModelState)>,
     devices: Vec<DeviceSummary>,
     probe: ProbeState,
     logs: VecDeque<LogEntry>,
@@ -778,6 +865,9 @@ impl UiSession {
             models: initial_model_entries(),
             catalog: None,
             import: ImportState::Idle,
+            delete: DeleteState::Idle,
+            preparation_generation: 0,
+            active_preparation: None,
             devices: Vec::new(),
             probe: ProbeState::Idle,
             logs: VecDeque::new(),
@@ -812,6 +902,10 @@ impl UiSession {
             if let Some(entry) = self.models.iter_mut().find(|entry| entry.id == record.id) {
                 entry.name = record.name;
                 entry.role = record.role;
+                entry.provider = record.provider;
+                entry.capability = record.role.into();
+                entry.tier = ModelTier::Extended;
+                entry.architecture = None;
                 entry.bytes = record.bytes;
                 entry.builtin = false;
             } else {
@@ -819,9 +913,14 @@ impl UiSession {
                     id: record.id,
                     name: record.name,
                     role: record.role,
+                    provider: record.provider,
+                    capability: record.role.into(),
+                    tier: ModelTier::Extended,
+                    architecture: None,
                     bytes: record.bytes,
                     builtin: false,
                     state: ModelState::Unknown,
+                    progress: None,
                 });
             }
         }
@@ -880,6 +979,7 @@ impl UiSession {
             errors: self.errors.iter().cloned().collect(),
             models: self.models.clone(),
             import: self.import.clone(),
+            delete: self.delete.clone(),
             catalog_warning: self.catalog.as_ref().and_then(|catalog| catalog.warning()),
             probe: self.probe.clone(),
             logs: self.logs.iter().cloned().collect(),
@@ -995,6 +1095,8 @@ impl UiSession {
             UiIntent::Start => self.start(&intent),
             UiIntent::Stop => self.stop(&intent),
             UiIntent::PrepareModel { id } => self.prepare_model(id, &intent),
+            UiIntent::CancelPreparation { id } => self.cancel_preparation(id, &intent),
+            UiIntent::DeleteModel { id } => self.delete_model(id, &intent),
             UiIntent::ImportGguf { role, name } => self.import_gguf(*role, name, &intent),
             UiIntent::RunProbe { kind } => self.run_probe(*kind, &intent),
             UiIntent::ClearTranscripts => {
@@ -1430,18 +1532,108 @@ impl UiSession {
             .iter()
             .any(|entry| entry.state == ModelState::Preparing)
             || matches!(self.import, ImportState::Importing { .. })
+            || matches!(self.delete, DeleteState::Deleting { .. })
         {
             return IntentOutcome::Rejected {
                 intent: intent.clone(),
                 reason: "a model preparation is already running".to_owned(),
             };
         }
+        self.preparation_generation += 1;
+        let generation = self.preparation_generation;
         if let Some(entry) = self.models.iter_mut().find(|entry| entry.id == id) {
+            let previous = entry.state.clone();
             entry.state = ModelState::Preparing;
+            entry.progress = Some(ModelProgress {
+                completed_bytes: 0,
+                total_bytes: entry.bytes,
+                verifying: false,
+            });
+            self.active_preparation = Some((generation, id.to_owned(), previous));
         }
         IntentOutcome::Applied {
             intent: intent.clone(),
         }
+    }
+
+    /// Cancel the active preparation for `id`: restore the honest prior state
+    /// immediately and advance the generation so the winding-down worker's
+    /// late completion cannot overwrite a newer preparation.
+    fn cancel_preparation(&mut self, id: &str, intent: &UiIntent) -> IntentOutcome {
+        let Some((generation, active_id, previous)) = self.active_preparation.take() else {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "no preparation is running for this model".to_owned(),
+            };
+        };
+        if active_id != id || generation != self.preparation_generation {
+            self.active_preparation = Some((generation, active_id, previous));
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "no preparation is running for this model".to_owned(),
+            };
+        }
+        if let Some(entry) = self.models.iter_mut().find(|entry| entry.id == id) {
+            entry.state = previous;
+            entry.progress = None;
+        }
+        self.preparation_generation += 1;
+        IntentOutcome::Applied {
+            intent: intent.clone(),
+        }
+    }
+
+    /// Validate an explicit model deletion request. Imported models assigned
+    /// to any self/peer ASR or VAD channel are rejected with a sanitized
+    /// reassignment instruction so Settings never points at a deleted record.
+    fn delete_model(&mut self, id: &str, intent: &UiIntent) -> IntentOutcome {
+        if self.pipeline.is_active() {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "stop the pipeline before deleting a model".to_owned(),
+            };
+        }
+        let Some(entry) = self.models.iter().find(|entry| entry.id == id) else {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: format!("unknown model: {id}"),
+            };
+        };
+        if matches!(self.import, ImportState::Importing { .. })
+            || matches!(self.delete, DeleteState::Deleting { .. })
+            || self
+                .models
+                .iter()
+                .any(|entry| entry.state == ModelState::Preparing)
+        {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason: "wait for the active model job to finish before deleting".to_owned(),
+            };
+        }
+        if !entry.builtin && self.model_is_assigned(id) {
+            return IntentOutcome::Rejected {
+                intent: intent.clone(),
+                reason:
+                    "reassign self/peer ASR or VAD in Settings before deleting the imported model"
+                        .to_owned(),
+            };
+        }
+        self.delete = DeleteState::Deleting { id: id.to_owned() };
+        IntentOutcome::Applied {
+            intent: intent.clone(),
+        }
+    }
+
+    fn model_is_assigned(&self, id: &str) -> bool {
+        [
+            &self.settings.transcription.self_channel.assignment,
+            &self.settings.transcription.peer_channel.assignment,
+            &self.settings.vad.self_channel,
+            &self.settings.vad.peer_channel,
+        ]
+        .into_iter()
+        .any(|assignment| assignment.model.as_deref() == Some(id))
     }
 
     /// Reject a saved imported model whose file is missing or unsafe (a
@@ -1577,21 +1769,94 @@ impl UiSession {
         self.revision += 1;
     }
 
+    /// The active preparation's `(model id, generation)`, used by the GUI
+    /// worker pump to tag progress and completion messages.
+    #[cfg(any(feature = "gui", test))]
+    pub(crate) fn active_preparation_id(&self) -> Option<(&str, u64)> {
+        self.active_preparation
+            .as_ref()
+            .map(|(generation, id, _)| (id.as_str(), *generation))
+    }
+
+    /// Publish coalesced byte progress for the active preparation generation.
+    pub fn publish_model_progress(&mut self, id: &str, generation: u64, progress: ModelProgress) {
+        if generation != self.preparation_generation {
+            return;
+        }
+        if let Some(entry) = self.models.iter_mut().find(|entry| entry.id == id)
+            && entry.state == ModelState::Preparing
+        {
+            entry.progress = Some(progress);
+            self.revision += 1;
+        }
+    }
+
     /// Complete the running preparation with the worker's sanitized result.
-    /// A result that arrives for a model with no preparation in flight is
-    /// ignored, so a stale or duplicated worker message can never resurrect
-    /// or corrupt the catalog state.
-    pub fn finish_model_preparation(&mut self, id: &str, result: Result<(), String>) {
+    /// A result from a stale generation (after cancel or restart) is ignored,
+    /// so a late worker message can never overwrite newer catalog state.
+    pub fn finish_model_preparation(
+        &mut self,
+        id: &str,
+        generation: u64,
+        result: Result<(), PreparationError>,
+    ) {
+        if generation != self.preparation_generation {
+            return;
+        }
+        if !matches!(&self.active_preparation, Some((active_gen, active_id, _)) if *active_gen == generation && active_id == id)
+        {
+            return;
+        }
+        let Some((_, _, previous)) = self.active_preparation.take() else {
+            return;
+        };
         let Some(entry) = self.models.iter_mut().find(|entry| entry.id == id) else {
             return;
         };
         if entry.state != ModelState::Preparing {
             return;
         }
+        entry.progress = None;
         entry.state = match result {
             Ok(()) => ModelState::Verified,
-            Err(reason) => ModelState::Failed(reason),
+            Err(PreparationError::Cancelled) => previous,
+            Err(PreparationError::Failed(reason)) => ModelState::Failed(reason),
         };
+        self.revision += 1;
+    }
+
+    /// Complete an explicit model deletion. Built-ins transition to
+    /// `NotInstalled` while keeping their definition and Settings id valid;
+    /// imported records are removed from the snapshot after the catalog
+    /// transaction commits.
+    pub fn finish_model_deletion(&mut self, id: &str, result: Result<DeleteOutcome, String>) {
+        if !matches!(&self.delete, DeleteState::Deleting { id: active } if active == id) {
+            return;
+        }
+        match result {
+            Ok(_) => {
+                let builtin = self
+                    .models
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .is_some_and(|entry| entry.builtin);
+                if builtin {
+                    if let Some(entry) = self.models.iter_mut().find(|entry| entry.id == id) {
+                        entry.state = ModelState::NotInstalled;
+                        entry.progress = None;
+                    }
+                } else {
+                    self.models.retain(|entry| entry.id != id);
+                }
+                self.delete = DeleteState::Deleted { id: id.to_owned() };
+            }
+            Err(reason) => {
+                self.delete = DeleteState::Failed {
+                    id: id.to_owned(),
+                    reason,
+                };
+            }
+        }
         self.revision += 1;
     }
 
@@ -1881,6 +2146,12 @@ pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
         ["prepare-model", id] => Ok(UiIntent::PrepareModel {
             id: (*id).to_owned(),
         }),
+        ["cancel-preparation", id] => Ok(UiIntent::CancelPreparation {
+            id: (*id).to_owned(),
+        }),
+        ["delete-model", id] => Ok(UiIntent::DeleteModel {
+            id: (*id).to_owned(),
+        }),
         ["probe", kind] => {
             let kind = match kind.to_ascii_lowercase().as_str() {
                 "system" => ProbeKind::System,
@@ -1897,7 +2168,7 @@ pub fn parse_command(arguments: &[&str]) -> Result<UiIntent, String> {
              asr-backend self|peer cpu|vulkan, asr-device self|peer ID|auto, \
              vad-model self|peer ID|none, vad-backend self|peer cpu|vulkan, \
              vad-device self|peer ID|auto, log-mode quiet|normal|debug, prepare-model ID, \
-             probe system|capture, clear-transcripts)",
+             cancel-preparation ID, delete-model ID, probe system|capture, clear-transcripts)",
             arguments.join(" ")
         )),
     }
@@ -2173,16 +2444,40 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_lists_both_models_with_role_and_exact_bytes() {
+    fn the_catalog_lists_models_with_role_provider_and_exact_bytes() {
         let (_directory, session) = session("catalog-initial");
         let models = &session.snapshot().models;
-        assert_eq!(models.len(), 2);
+        assert_eq!(models.len(), 14);
         assert_eq!(models[0].id, "whisper-large-v3-turbo");
         assert_eq!(models[0].role, ModelRole::Asr);
+        assert_eq!(models[0].capability, ModelCapability::Asr);
+        assert_eq!(models[0].provider, InferenceProvider::TranscribeCpp);
         assert_eq!(models[0].bytes, 886_381_824);
         assert_eq!(models[1].id, "silero-vad-v6.2");
         assert_eq!(models[1].role, ModelRole::Vad);
+        assert_eq!(models[1].provider, InferenceProvider::TranscribeCpp);
         assert_eq!(models[1].bytes, crate::vad::PURIPULY_VAD_BYTES);
+        assert_eq!(models[2].id, "firered-stream-vad-q8_0");
+        assert_eq!(models[2].role, ModelRole::Vad);
+        assert_eq!(models[2].provider, InferenceProvider::VadCpp);
+        assert_eq!(models[2].bytes, 733_408);
+        assert_eq!(models[2].name, "FireRed Stream-VAD Q8_0 (vad.cpp)");
+        assert!(
+            models[..3]
+                .iter()
+                .all(|entry| entry.tier == ModelTier::Default)
+        );
+        assert!(
+            models[3..]
+                .iter()
+                .all(|entry| entry.tier == ModelTier::Extended)
+        );
+        assert!(
+            models[3..]
+                .iter()
+                .all(|entry| entry.provider == InferenceProvider::VadCpp
+                    && entry.capability == ModelCapability::VadStream)
+        );
         // Nothing is claimed before an inventory or a preparation: file
         // existence alone could never publish Verified.
         assert!(
@@ -2233,7 +2528,11 @@ mod tests {
         let (_directory, mut session) = session("catalog-late-inventory");
         let id = "whisper-large-v3-turbo".to_owned();
         session.apply(UiIntent::PrepareModel { id: id.clone() });
-        session.finish_model_preparation(&id, Ok(()));
+        session.finish_model_preparation(
+            &id,
+            session.active_preparation_id().map_or(0, |(_, g)| g),
+            Ok(()),
+        );
         assert_eq!(session.snapshot().models[0].state, ModelState::Verified);
 
         // Presence without a fresh hash, or no observation, cannot retract
@@ -2249,7 +2548,11 @@ mod tests {
 
         // A past attempt's error does not mask a fresh presence observation.
         session.apply(UiIntent::PrepareModel { id: id.clone() });
-        session.finish_model_preparation(&id, Err("download failed".to_owned()));
+        session.finish_model_preparation(
+            &id,
+            session.active_preparation_id().map_or(0, |(_, g)| g),
+            Err(PreparationError::Failed("download failed".to_owned())),
+        );
         session.publish_model_inventory(&[(id, ModelState::Unverified)]);
         assert_eq!(session.snapshot().models[0].state, ModelState::Unverified);
     }
@@ -2294,7 +2597,11 @@ mod tests {
             assert!(reason.contains("already running"), "{id}: {reason}");
         }
 
-        session.finish_model_preparation("whisper-large-v3-turbo", Ok(()));
+        session.finish_model_preparation(
+            "whisper-large-v3-turbo",
+            session.active_preparation_id().map_or(0, |(_, g)| g),
+            Ok(()),
+        );
         assert_eq!(session.snapshot().models[0].state, ModelState::Verified);
 
         // A failure publishes the sanitized reason and allows a retry.
@@ -2306,7 +2613,10 @@ mod tests {
         ));
         session.finish_model_preparation(
             "silero-vad-v6.2",
-            Err("model download was cancelled".to_owned()),
+            session.active_preparation_id().map_or(0, |(_, g)| g),
+            Err(PreparationError::Failed(
+                "model download was cancelled".to_owned(),
+            )),
         );
         let snapshot = session.snapshot();
         let ModelState::Failed(reason) = &snapshot.models[1].state else {
@@ -2326,8 +2636,16 @@ mod tests {
     fn stale_or_foreign_preparation_results_are_ignored() {
         let (_directory, mut session) = session("catalog-stale");
         // No preparation in flight: any result is ignored.
-        session.finish_model_preparation("whisper-large-v3-turbo", Ok(()));
-        session.finish_model_preparation("silero-vad-v6.2", Err("late".to_owned()));
+        session.finish_model_preparation(
+            "whisper-large-v3-turbo",
+            session.active_preparation_id().map_or(0, |(_, g)| g),
+            Ok(()),
+        );
+        session.finish_model_preparation(
+            "silero-vad-v6.2",
+            session.active_preparation_id().map_or(0, |(_, g)| g),
+            Err(PreparationError::Failed("late".to_owned())),
+        );
         assert!(
             session
                 .snapshot()
@@ -2340,14 +2658,26 @@ mod tests {
         session.apply(UiIntent::PrepareModel {
             id: "whisper-large-v3-turbo".to_owned(),
         });
-        session.finish_model_preparation("silero-vad-v6.2", Ok(()));
+        session.finish_model_preparation(
+            "silero-vad-v6.2",
+            session.active_preparation_id().map_or(0, |(_, g)| g),
+            Ok(()),
+        );
         assert_eq!(session.snapshot().models[0].state, ModelState::Preparing);
         assert_eq!(session.snapshot().models[1].state, ModelState::Unknown);
-        session.finish_model_preparation("whisper-large-v3-turbo", Ok(()));
+        session.finish_model_preparation(
+            "whisper-large-v3-turbo",
+            session.active_preparation_id().map_or(0, |(_, g)| g),
+            Ok(()),
+        );
         assert_eq!(session.snapshot().models[0].state, ModelState::Verified);
 
         // A late duplicate after completion cannot resurrect stale state.
-        session.finish_model_preparation("whisper-large-v3-turbo", Err("late".to_owned()));
+        session.finish_model_preparation(
+            "whisper-large-v3-turbo",
+            session.active_preparation_id().map_or(0, |(_, g)| g),
+            Err(PreparationError::Failed("late".to_owned())),
+        );
         assert_eq!(session.snapshot().models[0].state, ModelState::Verified);
     }
 
@@ -3419,8 +3749,8 @@ mod tests {
             _path: &Path,
             _role: ModelRole,
             _cancelled: &std::sync::atomic::AtomicBool,
-        ) -> Result<(), String> {
-            Ok(())
+        ) -> Result<InferenceProvider, String> {
+            Ok(InferenceProvider::TranscribeCpp)
         }
     }
 
@@ -3651,5 +3981,135 @@ mod tests {
                 .state,
             ModelState::Verified
         );
+    }
+
+    #[test]
+    fn cancel_preparation_restores_prior_state_and_rejects_stale_completions() {
+        let (_directory, mut session) = session("cancel-prepare");
+        let id = "silero-vad-v6.2";
+        session.publish_model_inventory(&[(id.to_owned(), ModelState::Unverified)]);
+        session.apply(UiIntent::PrepareModel { id: id.to_owned() });
+        let first_generation = session.active_preparation_id().unwrap().1;
+        session.publish_model_progress(
+            id,
+            first_generation,
+            ModelProgress {
+                completed_bytes: 500_000,
+                total_bytes: 1_241_056,
+                verifying: false,
+            },
+        );
+        let progress = session.snapshot().models[1].progress.unwrap();
+        assert_eq!(progress.percent(), 40);
+        assert!(matches!(
+            session.apply(UiIntent::CancelPreparation { id: id.to_owned() }),
+            IntentOutcome::Applied { .. }
+        ));
+        let entry = &session.snapshot().models[1];
+        assert_eq!(entry.state, ModelState::Unverified);
+        assert_eq!(entry.progress, None);
+
+        // A late completion from the cancelled worker cannot mark Failed/Verified.
+        session.finish_model_preparation(
+            id,
+            first_generation,
+            Err(PreparationError::Failed("late failure".to_owned())),
+        );
+        session.finish_model_preparation(id, first_generation, Ok(()));
+        assert_eq!(session.snapshot().models[1].state, ModelState::Unverified);
+
+        // Restarting advances the generation; the new run completes normally.
+        session.apply(UiIntent::PrepareModel { id: id.to_owned() });
+        let second_generation = session.active_preparation_id().unwrap().1;
+        assert!(second_generation > first_generation);
+        session.finish_model_preparation(id, first_generation, Err(PreparationError::Cancelled));
+        assert_eq!(session.snapshot().models[1].state, ModelState::Preparing);
+        session.finish_model_preparation(id, second_generation, Ok(()));
+        assert_eq!(session.snapshot().models[1].state, ModelState::Verified);
+    }
+
+    #[test]
+    fn imported_delete_requires_reassignment_and_builtin_delete_keeps_settings_id() {
+        let (directory, mut session) = session("delete-rules");
+        let catalog = crate::model_import::CatalogStore::load(
+            directory.path().join("model_catalog.json"),
+            directory.path().join("models"),
+        );
+        let source = directory.path().join("custom-vad.gguf");
+        std::fs::write(&source, b"GGUF-custom-vad").unwrap();
+        let record = catalog
+            .import(
+                &crate::model_import::ImportRequest {
+                    source: &source,
+                    role: ModelRole::Vad,
+                    name: "Custom VAD",
+                    imported_at: "2026-12-13T00:00:00Z",
+                },
+                &AllowAllRoles,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap()
+            .record()
+            .unwrap()
+            .clone();
+        session = session.with_catalog_store(catalog.clone());
+        session.apply(UiIntent::SetVadModel {
+            source: AudioSource::SelfSource,
+            model: Some(record.id.clone()),
+        });
+        let outcome = session.apply(UiIntent::DeleteModel {
+            id: record.id.clone(),
+        });
+        let IntentOutcome::Rejected { reason, .. } = outcome else {
+            panic!("expected assigned imported delete to be rejected");
+        };
+        assert!(reason.contains("reassign self/peer ASR or VAD"), "{reason}");
+
+        // Unassigning allows deletion; the record and artifact are removed.
+        session.apply(UiIntent::SetVadModel {
+            source: AudioSource::SelfSource,
+            model: None,
+        });
+        assert!(matches!(
+            session.apply(UiIntent::DeleteModel {
+                id: record.id.clone(),
+            }),
+            IntentOutcome::Applied { .. }
+        ));
+        std::fs::remove_file(record.installed_path(catalog.models_dir())).unwrap();
+        session.finish_model_deletion(
+            &record.id,
+            Ok(DeleteOutcome::Deleted { removed_file: true }),
+        );
+        assert!(session.snapshot().models.iter().all(|m| m.id != record.id));
+
+        // Built-in deletion keeps the stable catalog/Settings id for redownload.
+        let builtin = "firered-stream-vad-q8_0";
+        session.apply(UiIntent::SetVadModel {
+            source: AudioSource::Peer,
+            model: Some(builtin.to_owned()),
+        });
+        session.finish_model_preparation(
+            builtin,
+            session.active_preparation_id().map_or(0, |(_, g)| g),
+            Ok(()),
+        );
+        assert!(matches!(
+            session.apply(UiIntent::DeleteModel {
+                id: builtin.to_owned(),
+            }),
+            IntentOutcome::Applied { .. }
+        ));
+        session.finish_model_deletion(builtin, Ok(DeleteOutcome::Deleted { removed_file: true }));
+        let snapshot = session.snapshot();
+        let entry = snapshot.models.iter().find(|m| m.id == builtin).unwrap();
+        assert_eq!(entry.state, ModelState::NotInstalled);
+        assert_eq!(snapshot.peer_vad.model.as_deref(), Some(builtin));
+        assert!(matches!(
+            session.apply(UiIntent::PrepareModel {
+                id: builtin.to_owned(),
+            }),
+            IntentOutcome::Applied { .. }
+        ));
     }
 }

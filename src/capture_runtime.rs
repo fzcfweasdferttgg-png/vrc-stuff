@@ -55,7 +55,7 @@ use crate::application::{CaptureEvent, LogLevel, PipelineState, TranscriptEntry,
 use crate::asr_runtime::{AsrHandle, AsrRuntimes, backend_selection, model_key};
 use crate::cpal_input::{DEFAULT_QUEUE_CHUNKS as MIC_QUEUE_CHUNKS, MicCapture, MicFatalKind};
 use crate::domain::{AudioChunk, AudioSource, ComputeBackend, ModelKey};
-use crate::model_catalog::{ModelDefinition, ModelRole, resolve_artifact};
+use crate::model_catalog::{ModelDefinition, ModelRole, resolve_model};
 use crate::model_import::SharedCatalog;
 use crate::paths::AppPaths;
 use crate::peer_capture::{
@@ -81,6 +81,7 @@ use crate::translation_providers::{
     LoadedTranslationProviders, OptionalProviders, build_shared_translation_stage,
     load_optional_translation_providers,
 };
+use crate::vad_cpp::{VadCppModel, VadHelperConfig, resolve_vad_helper};
 use crate::vad_runtime::{
     FrameEngine, VAD_LOW_LATENCY_HANGOVER_MS, VadGating, VadGatingConfig, VadModel,
 };
@@ -1086,7 +1087,26 @@ pub trait VadOpener: Send + Sync {
     fn open(&self, source: AudioSource) -> Result<VadGating<Box<dyn FrameEngine + Send>>, String>;
 }
 
-struct ModelVadOpener(VadModel);
+enum LoadedVadModel {
+    TranscribeCpp(VadModel),
+    VadCpp(VadCppModel),
+}
+
+impl LoadedVadModel {
+    fn open_engine(&self) -> Result<Box<dyn FrameEngine + Send>, String> {
+        match self {
+            Self::TranscribeCpp(model) => model
+                .open_engine()
+                .map(|engine| Box::new(engine) as Box<dyn FrameEngine + Send>),
+            Self::VadCpp(model) => model
+                .open_engine()
+                .map(|engine| Box::new(engine) as Box<dyn FrameEngine + Send>)
+                .map_err(|error| error.to_string()),
+        }
+    }
+}
+
+struct ModelVadOpener(LoadedVadModel);
 
 impl VadOpener for ModelVadOpener {
     fn open(&self, source: AudioSource) -> Result<VadGating<Box<dyn FrameEngine + Send>>, String> {
@@ -1095,7 +1115,7 @@ impl VadOpener for ModelVadOpener {
             AudioSource::SelfSource => VadGatingConfig::self_capture(VAD_LOW_LATENCY_HANGOVER_MS),
             AudioSource::Peer => VadGatingConfig::peer_capture(),
         };
-        VadGating::new(Box::new(engine), config)
+        VadGating::new(engine, config)
     }
 }
 
@@ -1157,6 +1177,7 @@ impl CaptureAdapters {
         let peer_helper = helper.clone();
         let scene_helper = helper.clone();
         let models_dir = paths.models_dir.clone();
+        let vad_helper = resolve_vad_helper(&paths.native_dir);
         let vad_catalog = catalog.clone();
         let mut mic_epochs = MicEpochs::new();
         Self {
@@ -1177,7 +1198,7 @@ impl CaptureAdapters {
                 Ok(Box::new(adapter) as Box<dyn PeerSource>)
             }),
             load_vad: Box::new(move |key: &ModelKey| {
-                let (path, spec) = resolve_artifact(
+                let resolved = resolve_model(
                     vad_catalog.as_deref(),
                     &models_dir,
                     &key.artifact,
@@ -1186,9 +1207,27 @@ impl CaptureAdapters {
                 .map_err(|error| format!("the VAD model could not be resolved: {error}"))?;
                 let backend = backend_selection(key)
                     .map_err(|error| format!("unsupported VAD backend: {error}"))?;
-                VadModel::load_verified_on(&path, &spec, &backend)
-                    .map(|model| Box::new(ModelVadOpener(model)) as Box<dyn VadOpener>)
-                    .map_err(|error| format!("the VAD model could not be loaded: {error}"))
+                let model = match resolved.provider {
+                    crate::model_catalog::InferenceProvider::TranscribeCpp => {
+                        VadModel::load_verified_on(&resolved.path, &resolved.spec, &backend)
+                            .map(LoadedVadModel::TranscribeCpp)
+                    }
+                    crate::model_catalog::InferenceProvider::VadCpp => {
+                        VadCppModel::load_verified_on(
+                            &resolved.path,
+                            &resolved.spec,
+                            &backend,
+                            &vad_helper,
+                            &VadHelperConfig::default(),
+                            &AtomicBool::new(false),
+                        )
+                        .map(LoadedVadModel::VadCpp)
+                        .map_err(|error| error.to_string())
+                    }
+                }
+                .map(ModelVadOpener)
+                .map(|opener| Box::new(opener) as Box<dyn VadOpener>);
+                model.map_err(|error| format!("the VAD model could not be loaded: {error}"))
             }),
             start_scene: Box::new(move || {
                 let log_directory = default_vrchat_log_directory()?;
@@ -4314,8 +4353,13 @@ mod tests {
     fn native_vad_loader_resolves_imported_models_and_verifies_exact_hash() {
         struct Allow;
         impl crate::model_import::GgufRoleValidator for Allow {
-            fn validate_role(&self, _: &Path, _: ModelRole, _: &AtomicBool) -> Result<(), String> {
-                Ok(())
+            fn validate_role(
+                &self,
+                _: &Path,
+                _: ModelRole,
+                _: &AtomicBool,
+            ) -> Result<crate::model_catalog::InferenceProvider, String> {
+                Ok(crate::model_catalog::InferenceProvider::TranscribeCpp)
             }
         }
         let root =
@@ -4375,5 +4419,230 @@ mod tests {
         };
         assert!((adapters.load_vad)(&wrong).is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn native_vad_loader_resolves_vad_cpp_backends_and_defaults_silero_without_helper() {
+        let root =
+            std::env::temp_dir().join(format!("hex-vrc-vad-cpp-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = AppPaths::under_root(root.join("var"));
+        // No helper is installed under paths.native_dir in this fixture.
+        let mut adapters = CaptureAdapters::native(&paths, None);
+
+        // Vulkan is accepted by the vad.cpp provider and fails at exact
+        // artifact verification before any helper process is spawned.
+        let vulkan = ModelKey {
+            artifact: "firered-stream-vad-q8_0".into(),
+            backend: "vulkan".into(),
+            device: String::new(),
+        };
+        let error = (adapters.load_vad)(&vulkan).err().unwrap();
+        assert!(!error.contains("CPU only"), "{error}");
+
+        let firered_cpu = ModelKey {
+            artifact: "firered-stream-vad-q8_0".into(),
+            backend: "cpu".into(),
+            device: String::new(),
+        };
+        let missing = (adapters.load_vad)(&firered_cpu).err().unwrap();
+        assert!(
+            missing.contains("VAD model could not be loaded"),
+            "{missing}"
+        );
+
+        let silero_cpu = ModelKey {
+            artifact: "silero-vad-v6.2".into(),
+            backend: "cpu".into(),
+            device: String::new(),
+        };
+        let silero_missing = (adapters.load_vad)(&silero_cpu).err().unwrap();
+        assert!(
+            silero_missing.contains("VAD model could not be loaded"),
+            "{silero_missing}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_engine_catalog_resolves_whisper_asr_and_vad_cpp_vad_with_key_sharing() {
+        use crate::asr_runtime::CatalogArtifacts;
+        use crate::model_catalog::{InferenceProvider, resolve_model};
+        use crate::model_import::{CatalogStore, GgufRoleValidator, ImportRequest};
+
+        struct ProviderByRole;
+        impl GgufRoleValidator for ProviderByRole {
+            fn validate_role(
+                &self,
+                _: &Path,
+                role: ModelRole,
+                _: &AtomicBool,
+            ) -> Result<InferenceProvider, String> {
+                Ok(match role {
+                    ModelRole::Asr => InferenceProvider::TranscribeCpp,
+                    ModelRole::Vad => InferenceProvider::VadCpp,
+                })
+            }
+        }
+
+        let dir = TestDirectory::new("multi-engine-catalog");
+        let paths = AppPaths::under_root(dir.path().join("var"));
+        let catalog = CatalogStore::load(&paths.catalog_file, &paths.models_dir);
+        let mut imported_asr = None;
+        let mut imported_vad = Vec::new();
+        for (role, name, bytes) in [
+            (ModelRole::Asr, "Whisper Custom", b"GGUF-whisper".as_slice()),
+            (ModelRole::Vad, "VAD One", b"GGUF-vad-one".as_slice()),
+            (ModelRole::Vad, "VAD Two", b"GGUF-vad-two".as_slice()),
+        ] {
+            let source = dir.path().join(format!("{name}.gguf"));
+            std::fs::write(&source, bytes).unwrap();
+            let outcome = catalog
+                .import(
+                    &ImportRequest {
+                        source: &source,
+                        role,
+                        name,
+                        imported_at: "2026-12-12T00:00:00Z",
+                    },
+                    &ProviderByRole,
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+            let record = outcome.record().unwrap().clone();
+            match role {
+                ModelRole::Asr => imported_asr = Some(record.id),
+                ModelRole::Vad => imported_vad.push(record.id),
+            }
+        }
+        let asr_id = imported_asr.unwrap();
+
+        // Real catalog artifact resolution + fake engine loader for ASR.
+        let asr_calls = Arc::new(AtomicUsize::new(0));
+        let runtimes = AsrRuntimes::new(
+            Arc::new(CatalogArtifacts::with_catalog(
+                paths.models_dir.clone(),
+                catalog.clone(),
+            )),
+            Arc::new(EchoLoader {
+                calls: Arc::clone(&asr_calls),
+            }),
+            AsrRuntimeConfig::default(),
+        )
+        .unwrap();
+
+        let vad_calls = Arc::new(AtomicUsize::new(0));
+        let fake_helper = {
+            let exe = std::env::current_exe().unwrap();
+            let name = format!("fake_vad_helper{}", std::env::consts::EXE_SUFFIX);
+            exe.ancestors()
+                .skip(1)
+                .map(|a| a.join("examples").join(&name))
+                .find(|p| p.is_file())
+                .unwrap()
+        };
+        let (harness, _) = TestHarness::new("multi-engine-sources", &[]);
+        let mut adapters = harness.adapters(false, false, false);
+        let catalog_for_vad = catalog.clone();
+        let models_dir = paths.models_dir.clone();
+        let vad_counter = Arc::clone(&vad_calls);
+        adapters.load_vad = Box::new(move |key: &ModelKey| {
+            vad_counter.fetch_add(1, Ordering::SeqCst);
+            let resolved = resolve_model(
+                Some(catalog_for_vad.as_ref()),
+                &models_dir,
+                &key.artifact,
+                ModelRole::Vad,
+            )?;
+            assert_eq!(resolved.provider, InferenceProvider::VadCpp);
+            let model = crate::vad_cpp::VadCppModel::load_with_env(
+                &resolved.path,
+                &BackendSelection::Cpu,
+                &fake_helper,
+                &crate::vad_cpp::VadHelperConfig::default(),
+                &AtomicBool::new(false),
+                &[("HEX_VRC_FAKE_VAD_SCRIPT".to_owned(), "normal".to_owned())],
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(Box::new(ModelVadOpener(LoadedVadModel::VadCpp(model))) as Box<dyn VadOpener>)
+        });
+
+        lock(&harness.state).mic_poll_chunks =
+            vec![vec![sixteen_khz(AudioSource::SelfSource, 1, 2)]].into();
+        lock(&harness.state).peer_polls = vec![PeerPoll {
+            chunks: vec![sixteen_khz(AudioSource::Peer, 1, 3)],
+            run_end: None,
+        }]
+        .into();
+        let shared_config = CaptureRunConfig {
+            self_channel: Some(ChannelRunConfig {
+                vad_model: Some(imported_vad[0].clone()),
+                ..channel_config("en", Some(&asr_id), None)
+            }),
+            peer_channel: Some(ChannelRunConfig {
+                vad_model: Some(imported_vad[0].clone()),
+                ..channel_config("ko", Some(&asr_id), None)
+            }),
+        };
+        let mut run = build_native_run_with(
+            &paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &shared_config,
+            &mut adapters,
+        )
+        .unwrap();
+        let poll = run.poll();
+        for chunk in poll.chunks {
+            run.push_chunk(chunk).unwrap();
+        }
+        let _ = run.stop();
+        let completed = run.flush().unwrap();
+        run.shutdown();
+        assert_eq!(
+            completed.len(),
+            2,
+            "both channels transcribed through Whisper"
+        );
+        assert_eq!(
+            asr_calls.load(Ordering::SeqCst),
+            1,
+            "equal ASR keys share one owner"
+        );
+        assert_eq!(
+            vad_calls.load(Ordering::SeqCst),
+            1,
+            "equal VAD keys share one helper"
+        );
+
+        // Different peer VAD assignment loads a second independent helper while
+        // ASR continues sharing the existing Whisper owner.
+        let split_config = CaptureRunConfig {
+            self_channel: Some(ChannelRunConfig {
+                vad_model: Some(imported_vad[0].clone()),
+                ..channel_config("en", Some(&asr_id), None)
+            }),
+            peer_channel: Some(ChannelRunConfig {
+                vad_model: Some(imported_vad[1].clone()),
+                ..channel_config("ko", Some(&asr_id), None)
+            }),
+        };
+        let mut run = build_native_run_with(
+            &paths,
+            &runtimes,
+            &TranslationHistory::new(),
+            &split_config,
+            &mut adapters,
+        )
+        .unwrap();
+        run.shutdown();
+        assert_eq!(asr_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            vad_calls.load(Ordering::SeqCst),
+            3,
+            "different VAD keys load separately"
+        );
+        runtimes.shutdown(Duration::from_secs(1));
     }
 }

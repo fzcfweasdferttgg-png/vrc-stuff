@@ -60,7 +60,7 @@ use crate::durable;
 use crate::locale::UiLanguage;
 use crate::logging::Logging;
 use crate::model_catalog::{
-    ModelDefinition, ModelId, PreparationAction, SILERO_VAD_62, WHISPER_LARGE_V3_TURBO, prepare,
+    ModelDefinition, PreparationAction, SILERO_VAD_62, WHISPER_LARGE_V3_TURBO, prepare,
 };
 use crate::model_download::ModelProvider;
 use crate::overlay::{OverlaySink, OverlaySinkConfig, OverlaySinkError};
@@ -1031,14 +1031,15 @@ fn steamvr_components(rows: &[ProcessSnapshot]) -> Vec<Value> {
 /// preparation stage does the exact verification).
 fn models_presence_stage(paths: &AppPaths) -> Stage {
     let started = Instant::now();
-    let models: Vec<Value> = [&WHISPER_LARGE_V3_TURBO, &SILERO_VAD_62]
-        .into_iter()
+    let models: Vec<Value> = crate::model_catalog::DEFINITIONS
+        .iter()
         .map(|definition| {
             let path = definition.installed_path(&paths.models_dir);
             let metadata = std::fs::metadata(&path).ok();
             json!({
-                "id": model_id_str(definition.id),
-                "role": definition.role_directory,
+                "id": definition.id,
+                "role": definition.role_directory(),
+                "provider": definition.provider.label(),
                 "installed": metadata.is_some(),
                 "sizeMatches": metadata
                     .as_ref()
@@ -1048,13 +1049,6 @@ fn models_presence_stage(paths: &AppPaths) -> Stage {
         })
         .collect();
     Stage::ok("models", started.elapsed(), json!({"models": models}))
-}
-
-fn model_id_str(id: ModelId) -> &'static str {
-    match id {
-        ModelId::WhisperLargeV3Turbo => "whisper-large-v3-turbo",
-        ModelId::SileroVad62 => "silero-vad-v6.2",
-    }
 }
 
 /// The `capture` command: exact catalog model preparation (verify, or
@@ -1883,7 +1877,7 @@ fn prepare_models(paths: &AppPaths, options: &CaptureOptions) -> (Stage, PathBuf
             failed = true;
             let error = scrub_model_paths(&error, &vad_path, &whisper_path, &paths.portable_root);
             records.push(json!({
-                "id": model_id_str(SILERO_VAD_62.id),
+                "id": SILERO_VAD_62.id,
                 "error": sanitize_error(&error),
             }));
         }
@@ -1909,7 +1903,7 @@ fn prepare_models(paths: &AppPaths, options: &CaptureOptions) -> (Stage, PathBuf
                 let error =
                     scrub_model_paths(&error, &vad_path, &whisper_path, &paths.portable_root);
                 records.push(json!({
-                    "id": model_id_str(WHISPER_LARGE_V3_TURBO.id),
+                    "id": WHISPER_LARGE_V3_TURBO.id,
                     "error": sanitize_error(&error),
                 }));
                 None
@@ -1944,7 +1938,7 @@ fn prepare_one(
             .map_err(|error| {
                 format!(
                     "{} is not installed or not verified: {error}",
-                    model_id_str(definition.id)
+                    definition.id
                 )
             })?;
         ("verified-offline", verification)
@@ -1962,8 +1956,8 @@ fn prepare_one(
         (action, preparation.verification)
     };
     Ok(json!({
-        "id": model_id_str(definition.id),
-        "role": definition.role_directory,
+        "id": definition.id,
+        "role": definition.role_directory(),
         "action": action,
         "path": relative_ref(&path, &paths.portable_root),
         "bytes": verification.bytes,

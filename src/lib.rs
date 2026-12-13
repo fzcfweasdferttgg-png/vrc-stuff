@@ -45,5 +45,6 @@ pub mod translation_providers;
 pub mod ui;
 pub(crate) mod utterance;
 pub mod vad;
+pub mod vad_cpp;
 pub mod vad_runtime;
 pub mod wav;

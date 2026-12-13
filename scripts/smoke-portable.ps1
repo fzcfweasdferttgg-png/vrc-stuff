@@ -25,6 +25,7 @@
          environment cannot leak in, and an isolation regression proves a
          foreign HEX_VRC_DATA_DIR is ignored.
       4. Safe degradation on independent COPIES of the package:
+           - native/vad removed             -> default Silero/CPU path still initializes
            - ggml-vulkan.dll removed        -> CPU path still initializes
            - garbage vulkan-1.dll shadow    -> CPU path still initializes
            - every backend module removed   -> clean failure, never a crash
@@ -139,6 +140,13 @@ $script:OverlayExpectedContractVersion = 16
 # scripts/package-portable.ps1); placement is directory-local because
 # Windows searches a process's own directory, never the package root.
 $script:CrtDlls = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+$script:AllowedVadHelperSystemDlls = @('kernel32.dll', 'msvcrt.dll', 'advapi32.dll', 'ntdll.dll', 'api-ms-win-core-synch-l1-2-0.dll')
+$script:VadHelperGgmlDlls = @('ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-vulkan.dll')
+$script:VadHelperLicenses = @(
+    'native/vad/licenses/LICENSE-vad.cpp',
+    'native/vad/licenses/LICENSE-ggml',
+    'native/vad/licenses/LICENSE-nlohmann-json'
+)
 
 function Write-Step {
     param([string]$Message)
@@ -361,22 +369,32 @@ function Get-UnsatisfiedCrtImports {
 function Test-ImportPosture {
     param([string]$Root, [string]$Dumpbin)
     # -Force: hidden binaries must be import-checked too.
-    $binaries = Get-ChildItem -LiteralPath $Root -Recurse -File -Force |
-        Where-Object { $_.Extension -in @('.exe', '.dll') }
+    $binaries = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force |
+        Where-Object { $_.Extension -in @('.exe', '.dll') })
     $forbidden = '(?i)cuda|onnx|cudart|cublas|cudnn|nvinfer|tensorrt'
     $offenders = @()
+    # Key by package-relative path, never by basename: root ggml*.dll and
+    # native/vad/ggml*.dll have identical filenames and must both be checked.
+    $rootPath = (Resolve-Path -LiteralPath $Root).Path
     $dependencyMap = @{}
     foreach ($binary in $binaries) {
+        $relative = $binary.FullName.Substring($rootPath.Length).TrimStart('\', '/') -replace '\\', '/'
         $dependencies = Get-Dependents -Dumpbin $Dumpbin -Binary $binary.FullName
-        $dependencyMap[$binary.Name.ToLowerInvariant()] = $dependencies
+        $dependencyMap[$relative.ToLowerInvariant()] = $dependencies
         foreach ($dependency in $dependencies) {
             if ($dependency -match $forbidden) {
-                $offenders += "$($binary.Name) -> $dependency"
+                $offenders += "$relative -> $dependency"
             }
         }
     }
     Add-Result 'no CUDA/ONNX imports in any packaged binary' ($offenders.Count -eq 0) `
         ($offenders -join ', ')
+    $vadBinaryKeys = @('hex-vrc-vad-helper.exe') + $script:VadHelperGgmlDlls |
+        ForEach-Object { "native/vad/$($_.ToLowerInvariant())" }
+    $missingVadChecks = @($vadBinaryKeys | Where-Object { -not $dependencyMap.ContainsKey($_) })
+    Add-Result 'every packaged binary import-checked without basename collisions' `
+        ($dependencyMap.Count -eq $binaries.Count -and $missingVadChecks.Count -eq 0) `
+        ("binaries=$($binaries.Count) mapped=$($dependencyMap.Count) missingVad=[$($missingVadChecks -join ', ')]")
 
     $mainDeps = $dependencyMap['hex-vrc.exe']
     Add-Result 'hex-vrc.exe imports transcribe.dll (dynamic posture)' `
@@ -403,9 +421,26 @@ function Test-ImportPosture {
         $transcribeDeps -contains 'msvcp140.dll' -and
         $transcribeDeps -contains 'vcruntime140.dll' -and
         $transcribeDeps -contains 'vcruntime140_1.dll')
-    $helperDeps = $dependencyMap['hex-vrc-peer-capture.exe']
+    $helperDeps = $dependencyMap['native/peer_capture/hex-vrc-peer-capture.exe']
     Add-Result 'peer-capture helper imports vcruntime140.dll' `
         ($null -ne $helperDeps -and $helperDeps -contains 'vcruntime140.dll')
+    if ($dependencyMap.ContainsKey('native/vad/hex-vrc-vad-helper.exe')) {
+        $vadDeps = $dependencyMap['native/vad/hex-vrc-vad-helper.exe']
+        $allowedHelper = @($script:AllowedVadHelperSystemDlls) + @('ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll')
+        $unexpectedVadDeps = @($vadDeps | Where-Object { $allowedHelper -notcontains $_ })
+        Add-Result 'vad.cpp helper imports only system DLLs and its pinned ggml modules' `
+            ($unexpectedVadDeps.Count -eq 0) ($unexpectedVadDeps -join ', ')
+        foreach ($dll in $script:VadHelperGgmlDlls) {
+            $dllDeps = $dependencyMap["native/vad/$($dll.ToLowerInvariant())"]
+            $allowed = @($script:AllowedVadHelperSystemDlls) + @('ggml-base.dll')
+            if ($dll -ieq 'ggml-vulkan.dll') { $allowed += 'vulkan-1.dll' }
+            $bad = @($dllDeps | Where-Object { $allowed -notcontains $_ })
+            Add-Result "native/vad/$dll has no MinGW/CUDA/ONNX imports" `
+                ($null -ne $dllDeps -and $bad.Count -eq 0) ($bad -join ', ')
+        }
+        Add-Result 'native/vad/ggml-vulkan.dll imports the system vulkan-1.dll loader' `
+            ($dependencyMap['native/vad/ggml-vulkan.dll'] -contains 'vulkan-1.dll')
+    }
 
     # Every CRT import must be satisfied in the binary's own directory (see
     # Get-UnsatisfiedCrtImports): a CRT import only satisfied by the build
@@ -764,6 +799,25 @@ function Test-IntegrityRegressions {
     Add-Result 'self-test: non-ASCII filenames round-trip through the UTF-8 manifest' $unicodeOk `
         ("missing=[{0}] mismatched=[{1}] unlisted=[{2}]" -f `
         ($report.Missing -join ', '), ($report.Mismatched -join ', '), ($report.Unlisted -join ', '))
+
+    # Basename-collision regression: root and native/vad ship same-named ggml
+    # DLLs. Package-relative keys must keep both entries distinct.
+    $collisionDir = Join-Path $WorkDir 'collision-fixture'
+    $collisionVad = Join-Path $collisionDir 'native\vad'
+    New-Item -ItemType Directory -Path $collisionVad -Force | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $collisionDir 'ggml-vulkan.dll'), [byte[]](1, 2, 3))
+    [IO.File]::WriteAllBytes((Join-Path $collisionVad 'ggml-vulkan.dll'), [byte[]](4, 5, 6))
+    $collisionRoot = (Resolve-Path -LiteralPath $collisionDir).Path
+    $collisionMap = @{}
+    foreach ($file in (Get-ChildItem -LiteralPath $collisionDir -Recurse -File -Filter '*.dll')) {
+        $rel = $file.FullName.Substring($collisionRoot.Length).TrimStart('\', '/') -replace '\\', '/'
+        $collisionMap[$rel.ToLowerInvariant()] = [IO.File]::ReadAllBytes($file.FullName)[0]
+    }
+    $collisionOk = $collisionMap.Count -eq 2 -and
+        $collisionMap['ggml-vulkan.dll'] -eq 1 -and
+        $collisionMap['native/vad/ggml-vulkan.dll'] -eq 4
+    Add-Result 'self-test: relative import-map keys avoid root/native-vad basename collisions' $collisionOk `
+        "keys=[$($collisionMap.Keys -join ', ')]"
 }
 
 # Directory-aware CRT regression on a synthetic layout built from real
@@ -795,6 +849,112 @@ function Test-CrtLayoutRegression {
     $corrected = @(Get-UnsatisfiedCrtImports -Root $layout -Dumpbin $Dumpbin)
     Add-Result 'self-test: CRT beside the child passes the directory-aware check' `
         ($corrected.Count -eq 0) ($corrected -join ', ')
+}
+
+# Send one HXVD v1 JSON control message to the packaged vad.cpp helper and
+# read its first JSON reply, with a hard timeout and guaranteed cleanup.
+function Invoke-VadHelperControl {
+    param([string]$Exe, [hashtable]$Message)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables.Clear()
+    $psi.EnvironmentVariables['SystemRoot'] = $env:SystemRoot
+    $psi.EnvironmentVariables['windir'] = $env:SystemRoot
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $psi
+    try {
+        [void]$process.Start()
+        $body = [Text.Encoding]::UTF8.GetBytes(($Message | ConvertTo-Json -Compress))
+        $header = New-Object byte[] 12
+        [Text.Encoding]::ASCII.GetBytes('HXVD').CopyTo($header, 0)
+        [BitConverter]::GetBytes([uint16]1).CopyTo($header, 4)
+        [BitConverter]::GetBytes([uint16]1).CopyTo($header, 6)
+        [BitConverter]::GetBytes([uint32]$body.Length).CopyTo($header, 8)
+        $process.StandardInput.BaseStream.Write($header, 0, 12)
+        $process.StandardInput.BaseStream.Write($body, 0, $body.Length)
+        $process.StandardInput.BaseStream.Flush()
+        $process.StandardInput.Close()
+        $stream = $process.StandardOutput.BaseStream
+        $readHeader = New-Object byte[] 12
+        $offset = 0
+        while ($offset -lt 12) {
+            $task = $stream.ReadAsync($readHeader, $offset, 12 - $offset)
+            if (-not $task.Wait(10000) -or $task.Result -le 0) { break }
+            $offset += $task.Result
+        }
+        $reply = $null
+        if ($offset -eq 12) {
+            $payloadLen = [BitConverter]::ToInt32($readHeader, 8)
+            if ($payloadLen -gt 0 -and $payloadLen -le 65536) {
+                $payload = New-Object byte[] $payloadLen
+                $read = 0
+                while ($read -lt $payloadLen) {
+                    $task = $stream.ReadAsync($payload, $read, $payloadLen - $read)
+                    if (-not $task.Wait(10000) -or $task.Result -le 0) { break }
+                    $read += $task.Result
+                }
+                if ($read -eq $payloadLen) {
+                    $reply = [Text.Encoding]::UTF8.GetString($payload) | ConvertFrom-Json
+                }
+            }
+        }
+        if (-not $process.WaitForExit(5000)) { try { $process.Kill() } catch { } }
+        $exitCode = if ($process.HasExited) { $process.ExitCode } else { -1 }
+        return [PSCustomObject]@{ ExitCode = $exitCode; Reply = $reply }
+    } finally {
+        if (-not $process.HasExited) { try { $process.Kill() } catch { } }
+        $process.Dispose()
+    }
+}
+
+function Test-VadHelper {
+    param([string]$Root, [string]$Label, [bool]$ExpectVulkanModule = $true)
+    $vadDir = Join-Path $Root 'native\vad'
+    $exe = Join-Path $vadDir 'hex-vrc-vad-helper.exe'
+    Add-Result "$Label`: vad.cpp helper ships in native/vad" (Test-Path -LiteralPath $exe -PathType Leaf)
+    $missingLicenses = @($script:VadHelperLicenses | Where-Object {
+        -not (Test-Path -LiteralPath (Join-Path $Root ($_ -replace '/', '\')) -PathType Leaf)
+    })
+    Add-Result "$Label`: vad.cpp helper licenses ship" ($missingLicenses.Count -eq 0) `
+        ("missing: [{0}]" -f ($missingLicenses -join ', '))
+    $expectedDlls = @($script:VadHelperGgmlDlls)
+    if (-not $ExpectVulkanModule) { $expectedDlls = @($expectedDlls | Where-Object { $_ -ne 'ggml-vulkan.dll' }) }
+    $missingDlls = @($expectedDlls | Where-Object { -not (Test-Path -LiteralPath (Join-Path $vadDir $_) -PathType Leaf) })
+    Add-Result "$Label`: expected native/vad ggml modules ship" ($missingDlls.Count -eq 0) `
+        ("missing: [{0}]" -f ($missingDlls -join ', '))
+    $allowedNames = @($expectedDlls)
+    $unexpected = @(
+        Get-ChildItem -LiteralPath $vadDir -File -Force |
+            Where-Object { ($_.Extension -eq '.dll' -and $allowedNames -notcontains $_.Name) -or $_.Extension -in @('.gguf', '.onnx') }
+    )
+    Add-Result "$Label`: native/vad has no unexpected DLLs (no system vulkan-1.dll) or models" ($unexpected.Count -eq 0) `
+        (($unexpected | ForEach-Object { $_.Name }) -join ', ')
+    $version = Invoke-Native -FilePath $exe -Arguments @('--version') -TimeoutMs $script:StatusTimeoutMs
+    Add-Result "$Label`: vad.cpp helper --version exits 0 with protocol=1" `
+        ($version.ExitCode -eq 0 -and $version.StdOut -match 'hex-vrc-vad-helper protocol=1') `
+        "exit $($version.ExitCode); stdout=$($version.StdOut.Trim())"
+
+    $listed = Invoke-VadHelperControl -Exe $exe -Message @{ type = 'list_devices' }
+    $hasCpu = $null -ne $listed.Reply -and $listed.Reply.type -eq 'devices' -and
+        @($listed.Reply.devices | Where-Object { $_.device_type -eq 'cpu' }).Count -gt 0
+    Add-Result "$Label`: vad.cpp list_devices reports CPU" ($listed.ExitCode -eq 0 -and $hasCpu) `
+        "exit $($listed.ExitCode)"
+    $vulkan = Invoke-VadHelperControl -Exe $exe -Message @{
+        type = 'start'; protocol = 1; model = 'absent.gguf'; device = 'vulkan'
+    }
+    $vulkanClean = if ($ExpectVulkanModule) {
+        ($vulkan.ExitCode -eq 1 -and $vulkan.Reply.type -eq 'error' -and
+            $vulkan.Reply.code -in @('vulkan_unavailable', 'model_load_failed'))
+    } else {
+        ($vulkan.ExitCode -eq 1 -and $vulkan.Reply.type -eq 'error' -and $vulkan.Reply.code -eq 'vulkan_unavailable')
+    }
+    Add-Result "$Label`: vad.cpp Vulkan start is explicit (never silent CPU fallback)" $vulkanClean `
+        "exit $($vulkan.ExitCode); code=$(if ($vulkan.Reply) { $vulkan.Reply.code } else { 'none' })"
 }
 
 # ---------------------------------------------------------------------------
@@ -863,6 +1023,7 @@ Test-Status -Root $baseline -Label 'baseline' | Out-Null
 Test-DataDirIsolation -Root $baseline -Label 'baseline' `
     -ForeignRoot (Join-Path $SmokeRoot 'foreign-data-root')
 Test-CpuBackendReachable -Root $baseline -Label 'baseline' -TinyWav $tinyWav -AbsentModel $absentModel
+Test-VadHelper -Root $baseline -Label 'baseline'
 if ($hasProbe) {
     Test-ProbeSystem -Root $baseline -Label 'baseline' -ExpectCpuDevice $true
 }
@@ -871,12 +1032,21 @@ if ($hasOverlay) {
     Test-OverlayChild -Root $baseline -Label 'overlay'
 }
 
+Write-Step 'Degradation: optional vad.cpp helper removed (on a copy)'
+$noVadHelper = Join-Path $SmokeRoot 'no-vad-helper'
+Copy-Package -Source $PackageDir -Destination $noVadHelper
+Remove-Item -LiteralPath (Join-Path $noVadHelper 'native\vad') -Recurse -Force
+Test-Status -Root $noVadHelper -Label 'no-vad-helper' | Out-Null
+Test-CpuBackendReachable -Root $noVadHelper -Label 'no-vad-helper' -TinyWav $tinyWav -AbsentModel $absentModel
+
 Write-Step 'Degradation: ggml-vulkan.dll removed (on a copy)'
 $noVulkan = Join-Path $SmokeRoot 'no-vulkan-module'
 Copy-Package -Source $PackageDir -Destination $noVulkan
 Remove-Item -LiteralPath (Join-Path $noVulkan 'ggml-vulkan.dll') -Force
+Remove-Item -LiteralPath (Join-Path $noVulkan 'native\vad\ggml-vulkan.dll') -Force
 Test-Status -Root $noVulkan -Label 'no-vulkan-module' | Out-Null
 Test-CpuBackendReachable -Root $noVulkan -Label 'no-vulkan-module' -TinyWav $tinyWav -AbsentModel $absentModel
+Test-VadHelper -Root $noVulkan -Label 'no-vulkan-module' -ExpectVulkanModule $false
 if ($hasProbe) {
     Test-ProbeSystem -Root $noVulkan -Label 'no-vulkan-module' -ExpectCpuDevice $true
 }

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::artifact::{ArtifactSpec, Verification, VerifyError, verify_file};
+use crate::artifact::{ArtifactSpec, Verification, VerifyError, verify_file_with_progress};
 use crate::durable::rename_atomic;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -78,6 +78,31 @@ impl ModelSource {
             repository,
             revision,
             filename,
+        })
+    }
+
+    /// Create a pinned source whose upstream file lives in a subdirectory of
+    /// the repository (for example `vad/firered/model.gguf`). Each `/`-separated
+    /// segment must be a safe portable filename; empty, `.` and `..` segments
+    /// and absolute paths are rejected. Local installation still uses the
+    /// caller's basename, never this remote path.
+    pub fn new_repository_path(
+        provider: ModelProvider,
+        repository: impl Into<String>,
+        revision: impl Into<String>,
+        remote_path: impl Into<String>,
+    ) -> Result<Self, DownloadError> {
+        let repository = repository.into();
+        let revision = revision.into();
+        let remote_path = remote_path.into();
+        validate_repository(&repository)?;
+        validate_revision(&revision)?;
+        validate_remote_path(&remote_path)?;
+        Ok(Self {
+            provider,
+            repository,
+            revision,
+            filename: remote_path,
         })
     }
 
@@ -223,7 +248,27 @@ pub fn download_pinned(
     destination: &Path,
     cancelled: &AtomicBool,
 ) -> Result<Verification, DownloadError> {
-    download_url(&source.url(), spec, destination, cancelled)
+    download_pinned_with_progress(source, spec, destination, cancelled, &mut |_| {})
+}
+
+/// Phase-tagged byte progress for a pinned download: streaming body bytes,
+/// then hashed staging-file bytes during SHA-256 verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DownloadProgress {
+    Streaming(u64),
+    Verifying(u64),
+}
+
+/// Like [`download_pinned`], reporting cumulative streamed bytes (and then
+/// hashed bytes during the verification pass) through `on_progress`.
+pub fn download_pinned_with_progress(
+    source: &ModelSource,
+    spec: &ArtifactSpec,
+    destination: &Path,
+    cancelled: &AtomicBool,
+    on_progress: &mut dyn FnMut(DownloadProgress),
+) -> Result<Verification, DownloadError> {
+    download_url_with_progress(&source.url(), spec, destination, cancelled, on_progress)
 }
 
 /// Download from an already-pinned URL with exact verification.
@@ -238,6 +283,17 @@ pub fn download_url(
     spec: &ArtifactSpec,
     destination: &Path,
     cancelled: &AtomicBool,
+) -> Result<Verification, DownloadError> {
+    download_url_with_progress(url, spec, destination, cancelled, &mut |_| {})
+}
+
+/// Like [`download_url`], reporting phase-tagged streamed/hashed bytes.
+pub fn download_url_with_progress(
+    url: &str,
+    spec: &ArtifactSpec,
+    destination: &Path,
+    cancelled: &AtomicBool,
+    on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<Verification, DownloadError> {
     validate_spec(spec)?;
     validate_destination(destination)?;
@@ -265,10 +321,12 @@ pub fn download_url(
     sweep_stale_staging(destination, STALE_STAGING_AGE);
     let (staging, mut file) = create_staging(destination)?;
     let mut guard = StagingGuard::new(staging);
-    stream_body(&mut response, &mut file, spec, cancelled)?;
+    stream_body(&mut response, &mut file, spec, cancelled, on_progress)?;
     file.sync_all()?;
     drop(file);
-    let verification = verify_file(guard.path(), spec, cancelled)?;
+    let verification = verify_file_with_progress(guard.path(), spec, cancelled, &mut |bytes| {
+        on_progress(DownloadProgress::Verifying(bytes));
+    })?;
     rename_atomic(guard.path(), destination)?;
     guard.disarm();
     Ok(verification)
@@ -296,6 +354,7 @@ fn stream_body(
     file: &mut File,
     spec: &ArtifactSpec,
     cancelled: &AtomicBool,
+    on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<(), DownloadError> {
     let mut reader = response.body_mut().as_reader();
     let mut buffer = [0_u8; STREAM_BUFFER_BYTES];
@@ -325,6 +384,7 @@ fn stream_body(
         }
         file.write_all(&buffer[..read])?;
         written = total;
+        on_progress(DownloadProgress::Streaming(written));
     }
     if written != spec.bytes {
         return Err(DownloadError::Size {
@@ -531,6 +591,27 @@ fn validate_filename(filename: &str) -> Result<(), DownloadError> {
     Ok(())
 }
 
+fn validate_remote_path(remote_path: &str) -> Result<(), DownloadError> {
+    if remote_path.is_empty()
+        || remote_path.starts_with('/')
+        || remote_path.ends_with('/')
+        || remote_path.contains('\\')
+    {
+        return Err(DownloadError::InvalidSource(format!(
+            "remote path is not a safe relative path, got {remote_path:?}"
+        )));
+    }
+    for segment in remote_path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(DownloadError::InvalidSource(format!(
+                "remote path has an unsafe segment, got {remote_path:?}"
+            )));
+        }
+        validate_filename(segment)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -719,6 +800,44 @@ mod tests {
                 )
                 .is_err(),
                 "filename {filename:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_subdirectory_paths_allow_safe_segments_only() {
+        let source = ModelSource::new_repository_path(
+            ModelProvider::HuggingFace,
+            "owner/model",
+            REVISION,
+            "vad/firered/model.gguf",
+        )
+        .unwrap();
+        assert_eq!(
+            source.url(),
+            format!("https://huggingface.co/owner/model/resolve/{REVISION}/vad/firered/model.gguf")
+        );
+        for remote_path in [
+            "",
+            "/vad/model.gguf",
+            "vad/model.gguf/",
+            "vad//model.gguf",
+            "../model.gguf",
+            "vad/../model.gguf",
+            "./vad/model.gguf",
+            "vad\\model.gguf",
+            "vad/CON.gguf",
+            "vad/model 2.gguf",
+        ] {
+            assert!(
+                ModelSource::new_repository_path(
+                    ModelProvider::HuggingFace,
+                    "owner/model",
+                    REVISION,
+                    remote_path,
+                )
+                .is_err(),
+                "remote path {remote_path:?} must be rejected"
             );
         }
     }
@@ -977,6 +1096,45 @@ mod tests {
         assert!(!destination.exists());
         assert!(partial_files(directory.path()).is_empty());
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn progress_callback_reports_streaming_then_verifying_phases() {
+        let body = vec![5_u8; 256 * 1024];
+        let body_len = body.len() as u64;
+        let spec = spec_for(&body);
+        let url = serve_once(move |stream| {
+            write_response(
+                stream,
+                "200 OK",
+                &[("Content-Length", body.len().to_string())],
+                &body,
+            );
+        });
+        let directory = TestDirectory::new("progress-phases");
+        let destination = directory.path().join("model.gguf");
+        let mut events = Vec::new();
+        let verification = download_url_with_progress(
+            &url,
+            &spec,
+            &destination,
+            &AtomicBool::new(false),
+            &mut |progress| events.push(progress),
+        )
+        .unwrap();
+        assert_eq!(verification.bytes, body_len);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, DownloadProgress::Streaming(bytes) if *bytes > 0))
+        );
+        assert_eq!(
+            events.iter().filter(|event| matches!(event, DownloadProgress::Streaming(bytes) if *bytes == body_len)).count(),
+            1
+        );
+        assert!(events.iter().any(
+            |event| matches!(event, DownloadProgress::Verifying(bytes) if *bytes == body_len)
+        ));
     }
 
     #[test]

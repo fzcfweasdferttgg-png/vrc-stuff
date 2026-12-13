@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::domain::{ComputeBackend, ModelKey, ProviderSlot};
+use crate::domain::{ComputeBackend, ProviderSlot};
 use crate::durable::atomic_write;
 use crate::locale::{DefaultTargets, UiLanguage};
 use crate::logging::LogMode;
@@ -219,22 +219,6 @@ impl ModelAssignment {
         self.model
             .as_deref()
             .unwrap_or_else(|| role.default_model())
-    }
-
-    /// The canonical runtime key shared by equal `{artifact, backend, device}`
-    /// assignments. CPU never carries a device string; Vulkan `None` is empty.
-    pub fn model_key(&self, role: ModelRole) -> ModelKey {
-        ModelKey {
-            artifact: self.effective_model(role).to_owned(),
-            backend: match self.backend {
-                ComputeBackend::Cpu => "cpu".into(),
-                ComputeBackend::Vulkan => "vulkan".into(),
-            },
-            device: match self.backend {
-                ComputeBackend::Cpu => String::new(),
-                ComputeBackend::Vulkan => self.device_id.clone().unwrap_or_default(),
-            },
-        }
     }
 
     /// Validate the model's role, the backend/device combination, and any
@@ -664,16 +648,25 @@ mod tests {
         assert!(assignment.validate(ModelRole::Vad).is_ok());
         assert!(assignment.validate(ModelRole::Asr).is_err());
         assert_eq!(
-            assignment.model_key(ModelRole::Vad),
-            ModelKey {
+            crate::asr_runtime::model_key(
+                assignment.effective_model(ModelRole::Vad),
+                &crate::transcribe::BackendSelection::Vulkan {
+                    device_id: assignment.device_id.clone(),
+                },
+            ),
+            crate::domain::ModelKey {
                 artifact: "silero-vad-v6.2".into(),
                 backend: "vulkan".into(),
                 device: "0000:03:00.0".into(),
             }
         );
+        let default_assignment = ModelAssignment::default();
         assert_eq!(
-            ModelAssignment::default().model_key(ModelRole::Asr),
-            ModelKey {
+            crate::asr_runtime::model_key(
+                default_assignment.effective_model(ModelRole::Asr),
+                &crate::transcribe::BackendSelection::Cpu,
+            ),
+            crate::domain::ModelKey {
                 artifact: "whisper-large-v3-turbo".into(),
                 backend: "cpu".into(),
                 device: String::new(),

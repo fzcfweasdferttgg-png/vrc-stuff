@@ -8,7 +8,9 @@
     directory: the main executable, the exact validated backend DLL set staged
     by build.rs under target/<profile>/portable-runtime (flat, beside the
     executable, matching the native loader's resolution), the native
-    peer-capture helper, the prompt/VAD assets, and the license notices that
+    peer-capture helper, the optional vad.cpp VAD helper with its pinned
+    ggml CPU/Vulkan modules (no system Vulkan loader or MinGW runtime DLLs),
+    the prompt/VAD assets, and the license notices that
     must travel with those binaries.
 
     The script is deliberately fail-closed:
@@ -94,6 +96,10 @@
     third-party license notices. Default: auto-detected from the Cargo git
     cache using the revision pinned in Cargo.toml.
 
+.PARAMETER VadHelperDir
+    Directory containing the built hex-vrc-vad-helper.exe. Default:
+    native/vad_helper/build (produced by scripts/build-vad-helper.ps1).
+
 .PARAMETER CrtDir
     Path to the x64 Microsoft.VC143.CRT redist folder. Default: newest
     installed Visual Studio 2022 redist. Microsoft's Redist.txt notice is
@@ -118,6 +124,7 @@ param(
     [string]$OverlaySource,
     [switch]$Force,
     [string]$TranscribeCppSource,
+    [string]$VadHelperDir,
     [string]$CrtDir
 )
 
@@ -380,7 +387,7 @@ function Assert-PackageIsClean {
     $forbiddenName = '(?i)cuda|onnx'
     $forbiddenSegments = @('var', 'models', 'target', 'deps', '.git')
     $forbiddenFiles = @('settings.json', 'secrets.json')
-    $forbiddenExtensions = @('.log', '.pdb', '.rs', '.bk', '.tmp', '.partial', '.rlib')
+    $forbiddenExtensions = @('.log', '.pdb', '.rs', '.bk', '.tmp', '.partial', '.rlib', '.gguf', '.onnx', '.bin')
     $rootPath = (Resolve-Path -LiteralPath $PackageRoot).Path
     # -Force: hidden files are package content too and must be swept.
     foreach ($file in (Get-ChildItem -LiteralPath $rootPath -Recurse -File -Force)) {
@@ -440,6 +447,26 @@ Assert-File $mainExe 'main executable (build with: cargo build --release)'
 $backendDlls = Get-ValidatedBackendDlls -RuntimeDir $runtimeDir
 $helperExe = Join-Path $repoRoot 'native/peer_capture/target/release/hex-vrc-peer-capture.exe'
 Assert-File $helperExe 'peer-capture helper (build with: cargo build --release --locked in native/peer_capture)'
+if (-not $VadHelperDir) { $VadHelperDir = Join-Path $repoRoot 'native/vad_helper/build' }
+$vadHelperExe = Join-Path $VadHelperDir 'hex-vrc-vad-helper.exe'
+Assert-File $vadHelperExe 'vad.cpp helper (build with: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-vad-helper.ps1)'
+# The vad.cpp helper ships as one executable plus its four pinned ggml
+# runtime modules (ggml.dll, ggml-base.dll, ggml-cpu.dll, ggml-vulkan.dll)
+# and its three MIT license notices. The system Vulkan loader (vulkan-1.dll)
+# and MinGW runtimes are never bundled.
+$script:VadHelperGgmlDlls = @('ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-vulkan.dll')
+$vadBinDir = Join-Path $VadHelperDir 'bin'
+foreach ($dll in $script:VadHelperGgmlDlls) {
+    $candidate = Join-Path $VadHelperDir $dll
+    if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        $candidate = Join-Path $vadBinDir $dll
+    }
+    Assert-File $candidate "vad.cpp helper ggml runtime module $dll (rebuild with scripts/build-vad-helper.ps1)"
+}
+$vadLicensesSource = Join-Path $repoRoot 'native/vad_helper/licenses'
+foreach ($license in @('LICENSE-vad.cpp', 'LICENSE-ggml', 'LICENSE-nlohmann-json')) {
+    Assert-File (Join-Path $vadLicensesSource $license) "vad.cpp helper license $license"
+}
 
 $noticeFiles = @('LICENSE', 'LICENSE-transcribe.cpp', 'THIRD_PARTY_NOTICES.md')
 foreach ($notice in $noticeFiles) {
@@ -449,7 +476,8 @@ $promptsDir = Join-Path $repoRoot 'assets/prompts'
 Assert-File (Join-Path $promptsDir 'LICENSE-PuriPuly-Heart') 'PuriPuly prompt license'
 $vadAssets = Join-Path $repoRoot 'assets/vad'
 Assert-File (Join-Path $vadAssets 'LICENSE-silero-vad') 'Silero VAD license'
-Assert-File (Join-Path $vadAssets 'NOTICE.md') 'Silero VAD notice'
+Assert-File (Join-Path $vadAssets 'LICENSE-FireRedVAD') 'FireRedVAD license'
+Assert-File (Join-Path $vadAssets 'NOTICE.md') 'VAD notice'
 
 $transcribeCppSource = Resolve-TranscribeCppSource -RepoRoot $repoRoot -Override $TranscribeCppSource
 Write-Step "Using pinned transcribe.cpp notices from $transcribeCppSource"
@@ -510,6 +538,7 @@ Copy-Tree -Source $promptsDir -Destination (Join-Path $OutputDir 'assets/prompts
 $vadDest = Join-Path $OutputDir 'assets/vad'
 New-Item -ItemType Directory -Path $vadDest -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $vadAssets 'LICENSE-silero-vad') -Destination $vadDest
+Copy-Item -LiteralPath (Join-Path $vadAssets 'LICENSE-FireRedVAD') -Destination $vadDest
 Copy-Item -LiteralPath (Join-Path $vadAssets 'NOTICE.md') -Destination $vadDest
 
 $helperDest = Join-Path $OutputDir 'native/peer_capture'
@@ -519,6 +548,21 @@ Copy-Item -LiteralPath $helperExe -Destination $helperDest
 # searches ITS directory, not the package root, so the same validated CRT
 # file ships beside it (directory-local CRT rule).
 Copy-Item -LiteralPath (Join-Path $crtDir 'vcruntime140.dll') -Destination $helperDest
+
+# CPU/Vulkan vad.cpp helper: one executable, the exact pinned ggml module set,
+# and its license notices. The system vulkan-1.dll loader is never bundled.
+$vadHelperDest = Join-Path $OutputDir 'native/vad'
+$vadHelperLicensesDest = Join-Path $vadHelperDest 'licenses'
+New-Item -ItemType Directory -Path $vadHelperLicensesDest -Force | Out-Null
+Copy-Item -LiteralPath $vadHelperExe -Destination $vadHelperDest
+foreach ($dll in $script:VadHelperGgmlDlls) {
+    $source = Join-Path $VadHelperDir $dll
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { $source = Join-Path $vadBinDir $dll }
+    Copy-Item -LiteralPath $source -Destination $vadHelperDest
+}
+foreach ($license in @('LICENSE-vad.cpp', 'LICENSE-ggml', 'LICENSE-nlohmann-json')) {
+    Copy-Item -LiteralPath (Join-Path $vadLicensesSource $license) -Destination $vadHelperLicensesDest
+}
 
 foreach ($notice in $noticeFiles) {
     Copy-Item -LiteralPath (Join-Path $repoRoot $notice) -Destination $OutputDir
@@ -542,7 +586,37 @@ if ($IncludeOverlay) {
     }
 }
 
-Write-Step 'Sweeping the package for forbidden content'
+# The shipped native/vad directory is an exact allowlist: the helper
+# executable, the four pinned ggml modules, and three license files. Any
+# unexpected DLL (vulkan-1.dll, MinGW runtimes, CUDA/ONNX) or build artifact
+# fails packaging.
+function Assert-VadHelperLayout {
+    param([string]$PackageRoot)
+    $vadDir = Join-Path $PackageRoot 'native/vad'
+    $expected = @(
+        'hex-vrc-vad-helper.exe',
+        'ggml.dll',
+        'ggml-base.dll',
+        'ggml-cpu.dll',
+        'ggml-vulkan.dll',
+        'licenses/LICENSE-vad.cpp',
+        'licenses/LICENSE-ggml',
+        'licenses/LICENSE-nlohmann-json'
+    )
+    $actual = @(
+        Get-ChildItem -LiteralPath $vadDir -Recurse -File -Force |
+            ForEach-Object { $_.FullName.Substring($vadDir.Length).TrimStart('\', '/') -replace '\\', '/' }
+    )
+    $extra = @($actual | Where-Object { $expected -notcontains $_ })
+    $missing = @($expected | Where-Object { $actual -notcontains $_ })
+    if ($extra.Count -gt 0 -or $missing.Count -gt 0) {
+        Fail ("native/vad must contain only the helper, its ggml modules, and licenses; " +
+            "unexpected: [$($extra -join ', ')] missing: [$($missing -join ', ')]")
+    }
+}
+
+Write-Step 'Validating native/vad layout and sweeping for forbidden content'
+Assert-VadHelperLayout -PackageRoot $OutputDir
 Assert-PackageIsClean -PackageRoot $OutputDir
 
 Write-Step 'Writing the SHA-256 manifest'
@@ -559,5 +633,6 @@ Write-Output "Manifest: $manifestPath"
 $crtLocations = @('root', 'native/peer_capture')
 if ($IncludeOverlay) { $crtLocations += 'overlay' }
 Write-Output "CRT:      app-local MSVC runtime beside each binary ($($crtLocations -join ', ')) + Microsoft Redist.txt notice"
+Write-Output "VAD:      vad.cpp helper + ggml CPU/Vulkan modules in native/vad (no models or system Vulkan loader bundled)"
 Write-Output "Probe:    $(if ($IncludeProbe) { 'included' } else { 'not included' })"
 Write-Output "Overlay:  $(if ($IncludeOverlay) { 'included (overlay/, pinned SHA-256 validated)' } else { 'not included' })"

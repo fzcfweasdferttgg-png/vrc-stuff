@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::application::ModelState;
 use crate::artifact::{ArtifactSpec, verify_file};
 use crate::durable::{atomic_write, rename_atomic};
-use crate::model_catalog::ModelRole;
+use crate::model_catalog::{InferenceProvider, ModelRole};
 
 /// Hard cap on one imported GGUF (16 GiB) so pathological streams stop early.
 pub const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -42,17 +42,20 @@ pub trait GgufFilePicker: Send + Sync {
     fn pick_gguf(&self, role: ModelRole) -> Result<Option<PathBuf>, String>;
 }
 
-/// Role validation port for a staged local GGUF. The production adapter loads
-/// on CPU through transcribe.cpp; tests inject deterministic fakes.
+/// Role validation port for a staged local GGUF. The production composite
+/// adapter loads ASR on CPU through transcribe.cpp and validates non-
+/// transcribe.cpp VAD GGUFs with the real vad.cpp helper on CPU. On success
+/// it returns the validated [`InferenceProvider`] persisted with the record.
 pub trait GgufRoleValidator: Send + Sync {
-    /// Verify that `path` is a loadable GGUF serving `role`. Returned errors
-    /// must be sanitized (never quote `path` or file contents).
+    /// Verify that `path` is a loadable GGUF serving `role` and identify the
+    /// provider that validated it. Returned errors must be sanitized (never
+    /// quote `path` or file contents).
     fn validate_role(
         &self,
         path: &Path,
         role: ModelRole,
         cancelled: &AtomicBool,
-    ) -> Result<(), String>;
+    ) -> Result<InferenceProvider, String>;
 }
 
 /// Provenance metadata persisted with an imported model. Deliberately has no
@@ -79,6 +82,9 @@ pub struct ImportedModel {
     pub id: String,
     pub name: String,
     pub role: ModelRole,
+    /// Explicit provider validated at import time (never guessed from the
+    /// filename); resolved again when a channel loads the model.
+    pub provider: InferenceProvider,
     pub filename: String,
     pub bytes: u64,
     pub sha256: String,
@@ -183,6 +189,14 @@ struct CatalogState {
 /// streaming, hashing, and CPU role validation never hold the lock. If the
 /// on-disk catalog cannot be read or validated, the store becomes read-only so
 /// a later save never silently destroys the existing file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeleteOutcome {
+    /// The record and/or its installed artifact were removed.
+    Deleted { removed_file: bool },
+    /// Neither the record nor an installed artifact existed (idempotent).
+    AlreadyAbsent,
+}
+
 pub struct CatalogStore {
     path: PathBuf,
     models_dir: PathBuf,
@@ -222,6 +236,7 @@ impl CatalogStore {
         // Before workers start, remove only this process id's leftover staging
         // files; other PIDs may be live importers and are never touched.
         sweep_own_stale_partials(&models_dir);
+        recover_own_stale_quarantines(&models_dir);
         Arc::new(Self {
             path,
             models_dir,
@@ -366,12 +381,15 @@ impl CatalogStore {
             }
         }
 
-        if let Err(error) = validator.validate_role(staged.path(), request.role, cancelled) {
-            if cancelled.load(Ordering::Acquire) {
-                return Ok(ImportOutcome::Cancelled);
+        let provider = match validator.validate_role(staged.path(), request.role, cancelled) {
+            Ok(provider) => provider,
+            Err(error) => {
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(ImportOutcome::Cancelled);
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         if cancelled.load(Ordering::Acquire) {
             return Ok(ImportOutcome::Cancelled);
         }
@@ -418,6 +436,7 @@ impl CatalogStore {
             id,
             name,
             role: request.role,
+            provider,
             filename,
             bytes: staged.bytes,
             sha256: staged.sha256.clone(),
@@ -433,6 +452,68 @@ impl CatalogStore {
             return Err(error);
         }
         Ok(ImportOutcome::Imported(record))
+    }
+
+    /// Delete one imported record and its installed artifact transactionally.
+    ///
+    /// The artifact is first renamed into a same-directory quarantine file
+    /// (atomic, never following symlinks or reparse points), then the catalog
+    /// JSON is atomically rewritten without the record. If the catalog write
+    /// fails, the quarantine is renamed back so a failed delete never leaves
+    /// the record present with its artifact irreversibly gone. Once the
+    /// catalog commit succeeds, the quarantine file is unlinked; a leftover
+    /// quarantine from a crash after commit is swept on the next load, and a
+    /// quarantine from a crash before commit is restored.
+    pub fn delete_imported(
+        &self,
+        id: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<DeleteOutcome, String> {
+        let mut state = self.locked();
+        if !state.writable {
+            return Err(
+                "the model catalog could not be read safely; refusing to overwrite the file"
+                    .to_owned(),
+            );
+        }
+        let Some(record) = state.records.iter().find(|record| record.id == id).cloned() else {
+            return Ok(DeleteOutcome::AlreadyAbsent);
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return Err("model deletion was cancelled".to_owned());
+        }
+        let destination = record.installed_path(&self.models_dir);
+        let quarantine = quarantine_existing(&destination)?;
+        let next_records: Vec<ImportedModel> = state
+            .records
+            .iter()
+            .filter(|entry| entry.id != id)
+            .cloned()
+            .collect();
+        let saved = serde_json::to_vec_pretty(&CatalogFile {
+            version: CATALOG_SCHEMA_VERSION,
+            models: next_records.clone(),
+        })
+        .map_err(|_| "the model catalog could not be encoded".to_owned())
+        .and_then(|bytes| {
+            atomic_write(&self.path, &bytes)
+                .map_err(|_| "the model catalog could not be saved".to_owned())
+        });
+        if let Err(error) = saved {
+            if let Some(quarantine) = &quarantine {
+                rename_atomic(quarantine, &destination).map_err(|_| {
+                    "the model catalog could not be saved and the quarantined artifact could not be restored"
+                        .to_owned()
+                })?;
+            }
+            return Err(error);
+        }
+        state.records = next_records;
+        let removed_file = quarantine.is_some();
+        if let Some(quarantine) = quarantine {
+            let _ = fs::remove_file(quarantine);
+        }
+        Ok(DeleteOutcome::Deleted { removed_file })
     }
 
     fn locked(&self) -> std::sync::MutexGuard<'_, CatalogState> {
@@ -701,6 +782,97 @@ fn remove_unsafe_destination(destination: &Path) -> Result<(), String> {
     }
 }
 
+/// Rename an existing regular file or symlink into a same-directory
+/// quarantine file. Directories are refused; symlinks/reparse points are only
+/// ever moved as links, never followed to a target outside `var/models`.
+fn quarantine_existing(destination: &Path) -> Result<Option<PathBuf>, String> {
+    match fs::symlink_metadata(destination) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("the installed model path could not be checked".to_owned()),
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            return Err("the installed model path is a directory".to_owned());
+        }
+        Ok(_) => {}
+    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| "the installed model path has no parent directory".to_owned())?;
+    let filename = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "the installed model filename is invalid".to_owned())?;
+    for sequence in 0..MAX_STAGING_ATTEMPTS {
+        let candidate = parent.join(format!(
+            ".delete-{}-{sequence}-{filename}.quarantine",
+            std::process::id()
+        ));
+        match fs::rename(destination, &candidate) {
+            Ok(()) => return Ok(Some(candidate)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err("the installed model could not be quarantined".to_owned()),
+        }
+    }
+    Err("a unique quarantine path could not be allocated".to_owned())
+}
+
+/// Delete only the catalog-owned installed artifact of a built-in model.
+/// Missing files are an idempotent `false`; directories are refused; symlink
+/// or reparse points are unlinked as links without ever touching their target.
+pub fn delete_builtin_artifact(
+    definition: &crate::model_catalog::ModelDefinition,
+    models_dir: &Path,
+) -> Result<bool, String> {
+    let path = definition.installed_path(models_dir);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("the installed model path could not be checked".to_owned()),
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            return Err("the installed model path is a directory".to_owned());
+        }
+        Ok(_) => {}
+    }
+    fs::remove_file(&path).map_err(|_| "the installed model could not be removed".to_owned())?;
+    Ok(true)
+}
+
+/// Recover leftover `.delete-<pid>-<seq>-<filename>.quarantine` files from a
+/// crash of this process id: if the target artifact already exists, the
+/// delete had committed and the quarantine is removed; otherwise the delete
+/// had not committed and the quarantine is restored to its catalog path.
+fn recover_own_stale_quarantines(models_dir: &Path) {
+    let prefix = format!(".delete-{}-", std::process::id());
+    for role in [ModelRole::Asr, ModelRole::Vad] {
+        let directory = models_dir.join(role.role_directory());
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(stem) = rest.strip_suffix(".quarantine") else {
+                continue;
+            };
+            let Some((_seq, filename)) = stem.split_once('-') else {
+                continue;
+            };
+            if filename.is_empty() {
+                continue;
+            }
+            let target = directory.join(filename);
+            if target.exists() {
+                let _ = fs::remove_file(entry.path());
+            } else {
+                let _ = fs::rename(entry.path(), &target);
+            }
+        }
+    }
+}
+
 /// Whether `path` is a regular file that is neither a symlink nor a Windows
 /// reparse point. Used by the catalog adapter for all installed-file states.
 pub fn is_safe_installed_file(path: &Path) -> bool {
@@ -824,7 +996,7 @@ mod tests {
             path: &Path,
             role: ModelRole,
             _cancelled: &AtomicBool,
-        ) -> Result<(), String> {
+        ) -> Result<InferenceProvider, String> {
             assert!(path.is_file(), "validation runs on the staged file");
             if !self.allowed || role != self.expected {
                 return Err(format!(
@@ -832,7 +1004,7 @@ mod tests {
                     role.label()
                 ));
             }
-            Ok(())
+            Ok(InferenceProvider::TranscribeCpp)
         }
     }
 
@@ -1268,7 +1440,7 @@ mod tests {
             _path: &Path,
             _role: ModelRole,
             cancelled: &AtomicBool,
-        ) -> Result<(), String> {
+        ) -> Result<InferenceProvider, String> {
             cancelled.store(true, Ordering::SeqCst);
             Err("native validation observed cancellation".to_owned())
         }
@@ -1293,6 +1465,53 @@ mod tests {
         assert_eq!(fs::read_dir(role_dir).unwrap().count(), 0);
     }
 
+    struct VadCppValidator;
+
+    impl GgufRoleValidator for VadCppValidator {
+        fn validate_role(
+            &self,
+            _path: &Path,
+            role: ModelRole,
+            _cancelled: &AtomicBool,
+        ) -> Result<InferenceProvider, String> {
+            if role != ModelRole::Vad {
+                return Err("not a VAD model".to_owned());
+            }
+            Ok(InferenceProvider::VadCpp)
+        }
+    }
+
+    #[test]
+    fn validated_provider_is_persisted_and_resolved_without_filename_heuristics() {
+        let dir = TestDirectory::new("provider-persistence");
+        // A deliberately misleading filename must not affect provider identity.
+        let source = dir.path().join("silero-looking-name.gguf");
+        fs::write(&source, gguf_bytes(b"vad-cpp")).unwrap();
+        let store = CatalogStore::load(dir.path().join("catalog.json"), dir.path().join("models"));
+        let outcome = store
+            .import(
+                &request(&source, ModelRole::Vad, "VadCpp Model"),
+                &VadCppValidator,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let record = outcome.record().unwrap().clone();
+        assert_eq!(record.provider, InferenceProvider::VadCpp);
+        let saved = fs::read_to_string(store.path()).unwrap();
+        assert!(saved.contains("\"vad-cpp\""));
+
+        let reloaded = CatalogStore::load(store.path(), store.models_dir());
+        let resolved = crate::model_catalog::resolve_model(
+            Some(reloaded.as_ref()),
+            reloaded.models_dir(),
+            &record.id,
+            ModelRole::Vad,
+        )
+        .unwrap();
+        assert_eq!(resolved.provider, InferenceProvider::VadCpp);
+        assert_eq!(resolved.path, record.installed_path(reloaded.models_dir()));
+    }
+
     #[test]
     fn load_sweeps_only_current_pid_stale_partials() {
         let dir = TestDirectory::new("sweep");
@@ -1313,5 +1532,161 @@ mod tests {
         assert!(!own.exists(), "current-PID leftover partial removed");
         assert!(other.exists(), "other-PID partial preserved");
         assert!(unrelated.exists(), "non-matching partial preserved");
+    }
+
+    #[test]
+    fn delete_imported_removes_only_the_record_and_artifact_and_is_idempotent() {
+        let dir = TestDirectory::new("delete-imported");
+        let source_one = dir.path().join("one.gguf");
+        let source_two = dir.path().join("two.gguf");
+        fs::write(&source_one, gguf_bytes(b"one")).unwrap();
+        fs::write(&source_two, gguf_bytes(b"two")).unwrap();
+        let store = CatalogStore::load(dir.path().join("catalog.json"), dir.path().join("models"));
+        let one = store
+            .import(
+                &request(&source_one, ModelRole::Vad, "One"),
+                &VadCppValidator,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .record()
+            .unwrap()
+            .clone();
+        let two = store
+            .import(
+                &request(&source_two, ModelRole::Vad, "Two"),
+                &VadCppValidator,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .record()
+            .unwrap()
+            .clone();
+        let installed = one.installed_path(store.models_dir());
+        assert!(installed.is_file());
+
+        let outcome = store
+            .delete_imported(&one.id, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(outcome, DeleteOutcome::Deleted { removed_file: true });
+        assert!(!installed.exists());
+        assert!(
+            source_one.exists(),
+            "the user's source file is never deleted"
+        );
+        assert!(store.find(&one.id).is_none());
+        assert!(store.find(&two.id).is_some());
+        let reloaded = CatalogStore::load(store.path(), store.models_dir());
+        assert_eq!(reloaded.records().len(), 1);
+        assert!(reloaded.find(&two.id).is_some());
+        assert_eq!(
+            store
+                .delete_imported(&one.id, &AtomicBool::new(false))
+                .unwrap(),
+            DeleteOutcome::AlreadyAbsent
+        );
+    }
+
+    #[test]
+    fn delete_imported_restores_quarantine_when_catalog_write_fails() {
+        let dir = TestDirectory::new("delete-rollback");
+        let source = dir.path().join("keep.gguf");
+        fs::write(&source, gguf_bytes(b"keep-me")).unwrap();
+        let catalog_path = dir.path().join("catalog.json");
+        let store = CatalogStore::load(&catalog_path, dir.path().join("models"));
+        let record = store
+            .import(
+                &request(&source, ModelRole::Vad, "Keep"),
+                &VadCppValidator,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .record()
+            .unwrap()
+            .clone();
+        let installed = record.installed_path(store.models_dir());
+        let expected_bytes = fs::read(&installed).unwrap();
+
+        // A read-only catalog file (Windows) or read-only parent directory
+        // (Unix) makes the atomic catalog replacement fail.
+        #[cfg(windows)]
+        {
+            let mut permissions = fs::metadata(&catalog_path).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&catalog_path, permissions).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let error = store
+            .delete_imported(&record.id, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(error.contains("could not be saved"), "{error}");
+        assert!(store.find(&record.id).is_some(), "record survived rollback");
+        assert_eq!(fs::read(&installed).unwrap(), expected_bytes);
+        let leftovers: Vec<_> = fs::read_dir(installed.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".delete-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no quarantine left behind after rollback"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn stale_quarantine_is_restored_before_commit_and_removed_after_commit() {
+        let dir = TestDirectory::new("quarantine-recovery");
+        let models = dir.path().join("models");
+        let vad_dir = models.join("vad");
+        fs::create_dir_all(&vad_dir).unwrap();
+        let pid = std::process::id();
+        let target = vad_dir.join("custom-vad-abc.gguf");
+
+        // Uncommitted delete: target missing, quarantine present -> restored.
+        let quarantine = vad_dir.join(format!(".delete-{pid}-0-custom-vad-abc.gguf.quarantine"));
+        fs::write(&quarantine, b"GGUF-recover").unwrap();
+        let _store = CatalogStore::load(dir.path().join("catalog.json"), &models);
+        assert_eq!(fs::read(&target).unwrap(), b"GGUF-recover");
+        assert!(!quarantine.exists());
+
+        // Committed delete: target already replaced, quarantine present -> removed.
+        let committed = vad_dir.join(format!(".delete-{pid}-1-custom-vad-abc.gguf.quarantine"));
+        fs::write(&committed, b"GGUF-old").unwrap();
+        let _store = CatalogStore::load(dir.path().join("catalog.json"), &models);
+        assert!(!committed.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"GGUF-recover");
+    }
+
+    #[test]
+    fn delete_builtin_artifact_is_idempotent_and_never_follows_symlinks() {
+        let dir = TestDirectory::new("delete-builtin");
+        let models = dir.path().join("models");
+        let definition = crate::model_catalog::FIRERED_STREAM_VAD_Q8_0;
+        let installed = definition.installed_path(&models);
+        assert!(!delete_builtin_artifact(&definition, &models).unwrap());
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, b"GGUF-firered").unwrap();
+        assert!(delete_builtin_artifact(&definition, &models).unwrap());
+        assert!(!installed.exists());
+
+        let outside = dir.path().join("outside.gguf");
+        fs::write(&outside, b"canary-outside").unwrap();
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(&outside, &installed).unwrap();
+            assert!(delete_builtin_artifact(&definition, &models).unwrap());
+            assert!(!installed.exists());
+            assert_eq!(fs::read(&outside).unwrap(), b"canary-outside");
+        }
     }
 }

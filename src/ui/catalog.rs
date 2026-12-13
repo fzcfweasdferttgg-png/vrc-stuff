@@ -18,7 +18,9 @@ use super::controls::{
 };
 use super::i18n::Strings;
 use super::state::{GuiState, Menu, WindowKey};
-use crate::application::{ImportState, ModelEntry, ModelRole, ModelState, UiIntent, UiSnapshot};
+use crate::application::{
+    DeleteState, ImportState, ModelEntry, ModelRole, ModelState, UiIntent, UiSnapshot,
+};
 
 /// Build the Model catalog view: the explicit GGUF import card, then one card
 /// per built-in or imported catalog entry.
@@ -34,7 +36,16 @@ pub fn view(state: &GuiState, strings: &Strings, kit: &Kit, layer: &mut Vec<El>)
         body = body.child(error_line(kit, "catalog-warning", warning));
     }
     for entry in &snapshot.models {
-        body = body.child(model_card(entry, strings, kit));
+        body = body.child(model_card(state, entry, strings, kit));
+    }
+    match &snapshot.delete {
+        DeleteState::Deleted { .. } => {
+            body = body.child(status_row(kit, "delete-status", strings.model_deleted));
+        }
+        DeleteState::Failed { reason, .. } => {
+            body = body.child(error_line(kit, "delete-error", reason));
+        }
+        DeleteState::Idle | DeleteState::Deleting { .. } => {}
     }
     body.child(outcome_line(snapshot, kit))
 }
@@ -179,14 +190,31 @@ fn import_card(
     section(kit, "import-gguf-card", strings.import_section, rows, false)
 }
 
-/// One model card: name, role, exact byte size, honest state, and the explicit
-/// Download/Verify action. Imported cards never offer a network download.
-fn model_card(entry: &ModelEntry, strings: &Strings, kit: &Kit) -> El {
+/// One model card: name, role, exact byte size, honest state, the explicit
+/// Download/Verify action, and per-window armed Delete. While preparing, only
+/// Cancel and the coalesced byte percentage are shown. Imported cards never
+/// offer a network download.
+fn model_card(state: &GuiState, entry: &ModelEntry, strings: &Strings, kit: &Kit) -> El {
+    let preparing = entry.state == ModelState::Preparing;
+    let busy = snapshot_busy(state);
+    let progress_text = entry.progress.map(|progress| {
+        let template = if progress.verifying {
+            strings.verifying_percent
+        } else {
+            strings.downloading_percent
+        };
+        template.replace("{percent}", &progress.percent().to_string())
+    });
     let (state_text, tone) = match &entry.state {
         ModelState::Unknown => (strings.model_state_unknown, BadgeTone::Idle),
         ModelState::NotInstalled => (strings.model_state_not_installed, BadgeTone::Idle),
         ModelState::Unverified => (strings.model_state_unverified, BadgeTone::Idle),
-        ModelState::Preparing => (strings.model_state_preparing, BadgeTone::Idle),
+        ModelState::Preparing => (
+            progress_text
+                .as_deref()
+                .unwrap_or(strings.model_state_preparing),
+            BadgeTone::Idle,
+        ),
         ModelState::Verified => (strings.model_state_verified, BadgeTone::Ok),
         ModelState::Failed(_) => (strings.model_state_failed, BadgeTone::Error),
     };
@@ -209,6 +237,28 @@ fn model_card(entry: &ModelEntry, strings: &Strings, kit: &Kit) -> El {
         ),
         detail_row(
             kit,
+            &format!("{}-capability", entry.id),
+            &format!("{}: {}", strings.capability, entry.capability.label()),
+        ),
+        detail_row(
+            kit,
+            &format!("{}-tier", entry.id),
+            &format!(
+                "{}: {}",
+                strings.tier,
+                match entry.tier {
+                    crate::model_catalog::ModelTier::Default => strings.tier_default,
+                    crate::model_catalog::ModelTier::Extended => strings.tier_extended,
+                }
+            ),
+        ),
+        detail_row(
+            kit,
+            &format!("{}-provider", entry.id),
+            &format!("{}: {}", strings.inference_engine, entry.provider.label()),
+        ),
+        detail_row(
+            kit,
             &format!("{}-size", entry.id),
             &format!(
                 "{}: {} {}",
@@ -218,6 +268,13 @@ fn model_card(entry: &ModelEntry, strings: &Strings, kit: &Kit) -> El {
             ),
         ),
     ];
+    if let Some(architecture) = &entry.architecture {
+        rows.push(detail_row(
+            kit,
+            &format!("{}-architecture", entry.id),
+            &format!("{}: {architecture}", strings.architecture),
+        ));
+    }
     if !entry.builtin {
         rows.push(detail_row(
             kit,
@@ -225,36 +282,109 @@ fn model_card(entry: &ModelEntry, strings: &Strings, kit: &Kit) -> El {
             strings.imported_origin,
         ));
     }
-    rows.push(
-        row()
-            .key(format!("{}-status", entry.id))
-            .h(40.0)
-            .px(space::S3)
-            .center_y()
-            .justify_between()
-            .child(badge(
+    if let Some(progress_text) = &progress_text {
+        rows.push(status_row(
+            kit,
+            &format!("{}-progress", entry.id),
+            progress_text,
+        ));
+    }
+    let mut actions = row()
+        .key(format!("{}-status", entry.id))
+        .h(40.0)
+        .px(space::S3)
+        .center_y()
+        .justify_between()
+        .child(badge(
+            kit,
+            &format!("{}-state", entry.id),
+            strings.state,
+            state_text,
+            tone,
+        ));
+    if preparing {
+        let cancel_id = entry.id.clone();
+        actions = actions.child(button(
+            kit,
+            &format!("{}-cancel", entry.id),
+            strings.cancel_preparation,
+            false,
+            move |state: &mut GuiState| {
+                state.emit(UiIntent::CancelPreparation {
+                    id: cancel_id.clone(),
+                });
+            },
+        ));
+    } else {
+        let delete_id = entry.id.clone();
+        actions = actions
+            .child(button_with_disabled(
                 kit,
-                &format!("{}-state", entry.id),
-                strings.state,
-                state_text,
-                tone,
+                &format!("{}-delete", entry.id),
+                strings.delete_model,
+                true,
+                busy || state.is_delete_armed(WindowKey::ModelCatalog, &entry.id),
+                move |state: &mut GuiState| {
+                    state.arm_delete(WindowKey::ModelCatalog, &delete_id);
+                },
             ))
-            .child(button(
+            .child(button_with_disabled(
                 kit,
                 &format!("{}-prepare", entry.id),
                 action_label,
-                false,
+                true,
+                busy,
                 move |state: &mut GuiState| {
                     state.emit(UiIntent::PrepareModel {
                         id: prepare_id.clone(),
                     });
                 },
-            )),
-    );
+            ));
+    }
+    rows.push(actions);
+    if state.is_delete_armed(WindowKey::ModelCatalog, &entry.id) && !preparing {
+        let confirm_id = entry.id.clone();
+        let dismiss_id = entry.id.clone();
+        rows.push(status_row(
+            kit,
+            &format!("{}-delete-note", entry.id),
+            strings.delete_model_note,
+        ));
+        rows.push(
+            row()
+                .key(format!("{}-delete-actions", entry.id))
+                .px(space::S3)
+                .py(space::S1)
+                .gap(space::S2)
+                .justify_end()
+                .child(button(
+                    kit,
+                    &format!("{}-delete-cancel", entry.id),
+                    strings.cancel_preparation,
+                    false,
+                    move |state: &mut GuiState| {
+                        state.cancel_delete(WindowKey::ModelCatalog, &dismiss_id);
+                    },
+                ))
+                .child(button(
+                    kit,
+                    &format!("{}-delete-confirm", entry.id),
+                    strings.confirm_delete,
+                    false,
+                    move |state: &mut GuiState| {
+                        state.confirm_delete(WindowKey::ModelCatalog, &confirm_id);
+                    },
+                )),
+        );
+    }
     if let ModelState::Failed(reason) = &entry.state {
         rows.push(detail_row(kit, &format!("{}-failure", entry.id), reason));
     }
     section(kit, &format!("model-{}", entry.id), &title, rows, false)
+}
+
+fn snapshot_busy(state: &GuiState) -> bool {
+    state.snapshot().import_is_busy()
 }
 
 fn status_row(kit: &Kit, key: &str, value: &str) -> El {

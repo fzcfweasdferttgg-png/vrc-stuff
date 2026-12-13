@@ -95,9 +95,28 @@ fn click(rt: &mut Runtime<GuiState>, key: &str) {
 }
 
 /// Open the select behind `trigger` and choose the option whose accessible
-/// name is exactly `option`, then run one frame so the emitted intent pumps.
+/// name is exactly `option`, scrolling a long popover into view first.
 fn choose(rt: &mut Runtime<GuiState>, trigger: &str, option: &str) {
     click(rt, trigger);
+    let bottom = rt.viewport.1 - 40.0;
+    for _ in 0..24 {
+        let tree = rt.accessibility_json();
+        let all = nodes(&tree);
+        if let Some(node) = all.iter().copied().find(|node| {
+            node["role"].as_str() == Some("list-box-option")
+                && node["name"].as_str() == Some(option)
+        }) {
+            let bounds = node["bounds"].as_array().unwrap();
+            let y = bounds[1].as_f64().unwrap() as f32 + bounds[3].as_f64().unwrap() as f32 / 2.0;
+            if y > 40.0 && y < bottom {
+                break;
+            }
+        }
+        let x = rt.find(trigger).map_or(320.0, |(x, _)| x);
+        rt.pointer_move(x, 300.0);
+        rt.wheel(x, 300.0, -240.0);
+        rt.frame(FRAME);
+    }
     click_option(rt, option);
 }
 
@@ -1402,7 +1421,7 @@ fn the_catalog_prepares_a_model_through_the_injected_executor() {
     let requested = Arc::new(Mutex::new(Vec::new()));
     let executor: ui::PrepareExecutor = {
         let requested = Arc::clone(&requested);
-        Arc::new(move |id: &str, _cancelled| {
+        Arc::new(move |id: &str, _cancelled, _progress| {
             requested.lock().unwrap().push(id.to_owned());
             Ok(())
         })
@@ -1446,8 +1465,11 @@ fn the_catalog_prepares_a_model_through_the_injected_executor() {
 
 #[test]
 fn a_failed_preparation_is_shown_in_the_catalog() {
-    let executor: ui::PrepareExecutor =
-        Arc::new(|_id, _cancelled| Err("model download failed with HTTP status 404".to_owned()));
+    let executor: ui::PrepareExecutor = Arc::new(|_id, _cancelled, _progress| {
+        Err(hex_vrc::application::PreparationError::Failed(
+            "model download failed with HTTP status 404".to_owned(),
+        ))
+    });
     let mut state = scene("control").with_prepare_executor(executor);
     state.set_waker(Arc::new(|| {}));
     let mut rt = runtime(state);
@@ -1486,7 +1508,7 @@ fn overlapping_preparation_requests_are_rejected_by_the_boundary() {
     let gate = Arc::new(PrepareGate::new());
     let executor: ui::PrepareExecutor = {
         let gate = Arc::clone(&gate);
-        Arc::new(move |_id, _cancelled| {
+        Arc::new(move |_id, _cancelled, _progress| {
             gate.wait();
             Ok(())
         })
@@ -1505,9 +1527,22 @@ fn overlapping_preparation_requests_are_rejected_by_the_boundary() {
         "the gated worker keeps the job in flight"
     );
 
-    // A request for the other model while the one job runs is rejected.
-    rt.with_window("catalog", |w| click(w, "silero-vad-v6.2-prepare"))
-        .unwrap();
+    // Other cards' Prepare buttons are disabled while a job is active, and
+    // the application boundary still rejects a duplicate request directly.
+    rt.with_window("catalog", |w| {
+        scroll_child_to(w, "silero-vad-v6.2-prepare");
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        let prepare = node_by_key(&all, "silero-vad-v6.2-prepare");
+        assert!(has_state(prepare, "disabled"), "{prepare}");
+    })
+    .unwrap();
+    rt.update(|state, _| {
+        state.emit(UiIntent::PrepareModel {
+            id: "silero-vad-v6.2".to_owned(),
+        });
+    });
     rt.frame(FRAME);
     let outcome = rt.state.snapshot().last_outcome.clone().unwrap();
     let IntentOutcome::Rejected { reason, .. } = &outcome else {
@@ -1531,7 +1566,7 @@ fn overlapping_preparation_requests_are_rejected_by_the_boundary() {
 
 #[test]
 fn a_preparation_result_wakes_the_window() {
-    let executor: ui::PrepareExecutor = Arc::new(|_id, _cancelled| Ok(()));
+    let executor: ui::PrepareExecutor = Arc::new(|_id, _cancelled, _progress| Ok(()));
     let wakes = Arc::new(AtomicUsize::new(0));
     let state = scene("control").with_prepare_executor(executor);
     let mut rt = runtime(state);
@@ -1575,7 +1610,7 @@ fn dropping_the_window_cancels_an_in_flight_preparation() {
     // A cooperative worker: it waits for the cancellation flag the state's
     // Drop sets, then finishes on its own. No download, no network.
     let (observed_tx, observed_rx) = std::sync::mpsc::channel();
-    let executor: ui::PrepareExecutor = Arc::new(move |_id, cancelled| {
+    let executor: ui::PrepareExecutor = Arc::new(move |_id, cancelled, _progress| {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !cancelled.load(Ordering::SeqCst) {
             assert!(
@@ -1585,7 +1620,7 @@ fn dropping_the_window_cancels_an_in_flight_preparation() {
             std::thread::sleep(Duration::from_millis(1));
         }
         let _ = observed_tx.send(());
-        Err("model download was cancelled".to_owned())
+        Err(hex_vrc::application::PreparationError::Cancelled)
     });
     let mut state = scene("control").with_prepare_executor(executor);
     state.set_waker(Arc::new(|| {}));
@@ -1938,6 +1973,116 @@ fn settings_configures_asr_and_vad_backends_and_persistent_devices() {
         Some("0000:09:00.0")
     );
     assert_eq!(rt.state.snapshot().self_vad.backend, ComputeBackend::Cpu);
+}
+
+#[test]
+fn settings_selects_the_builtin_vad_cpp_firered_model_through_the_boundary() {
+    use hex_vrc::domain::ComputeBackend;
+    use hex_vrc::model_catalog::InferenceProvider;
+
+    let root = std::env::temp_dir().join(format!("hex-vrc-gui-firered-vad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let store = SettingsStore::load(&root.join("settings.json"));
+    let mut session = UiSession::new(store);
+    session.apply(UiIntent::SetUiLanguage(UiLanguage::English));
+    let mut rt = runtime(GuiState::new(session));
+    open_child(&mut rt, WindowKey::Settings);
+
+    rt.with_window("settings", |w| {
+        scroll_child_to(w, "self-vad-model-trigger");
+        choose(
+            w,
+            "self-vad-model-trigger",
+            "FireRed Stream-VAD Q8_0 (vad.cpp)",
+        );
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    let snapshot = rt.state.snapshot();
+    assert_eq!(
+        snapshot.self_vad.model.as_deref(),
+        Some("firered-stream-vad-q8_0")
+    );
+    assert_eq!(snapshot.self_vad.backend, ComputeBackend::Cpu);
+    let entry = snapshot
+        .models
+        .iter()
+        .find(|model| model.id == "firered-stream-vad-q8_0")
+        .unwrap();
+    assert_eq!(entry.provider, InferenceProvider::VadCpp);
+    let reloaded = SettingsStore::load(&root.join("settings.json"));
+    assert_eq!(
+        reloaded.settings().vad.self_channel.model.as_deref(),
+        Some("firered-stream-vad-q8_0")
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn settings_and_catalog_expose_extended_vad_cpp_models_and_provider_notes() {
+    use hex_vrc::model_catalog::{InferenceProvider, ModelCapability, ModelTier};
+
+    let root =
+        std::env::temp_dir().join(format!("hex-vrc-gui-extended-vad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let store = SettingsStore::load(&root.join("settings.json"));
+    let mut session = UiSession::new(store);
+    session.apply(UiIntent::SetUiLanguage(UiLanguage::English));
+    let mut rt = runtime(GuiState::new(session));
+    open_child(&mut rt, WindowKey::Settings);
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        assert!(w.find("self-vad-provider-note").is_none());
+        scroll_child_to(w, "self-vad-model-trigger");
+        choose(w, "self-vad-model-trigger", "Silero VAD 6.2 Q8_0 (vad.cpp)");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    rt.with_window("settings", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        assert!(all.iter().any(|node| {
+            node["name"]
+                .as_str()
+                .is_some_and(|name| name.contains("optional vad.cpp helper"))
+        }));
+        assert!(w.find("self-vad-provider-note").is_some());
+    })
+    .unwrap();
+    let snapshot = rt.state.snapshot();
+    assert_eq!(snapshot.self_vad.model.as_deref(), Some("silero-v6.2-q8_0"));
+    let extended = snapshot
+        .models
+        .iter()
+        .find(|model| model.id == "silero-v6.2-q8_0")
+        .unwrap();
+    assert_eq!(extended.tier, ModelTier::Extended);
+    assert_eq!(extended.provider, InferenceProvider::VadCpp);
+    assert_eq!(extended.capability, ModelCapability::VadStream);
+    assert_eq!(extended.architecture.as_deref(), Some("silero"));
+
+    open_child(&mut rt, WindowKey::ModelCatalog);
+    rt.with_window("catalog", |w| {
+        scroll_child_to(w, "firered-stream-vad-q8_0-tier");
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        assert!(all.iter().any(|node| {
+            node["name"]
+                .as_str()
+                .is_some_and(|name| name.contains("Default shortlist"))
+        }));
+        scroll_child_to(w, "silero-v6.2-q8_0-architecture");
+        let tree = w.accessibility_json();
+        let all = nodes(&tree);
+        assert!(all.iter().any(|node| {
+            node["name"]
+                .as_str()
+                .is_some_and(|name| name == "Architecture: silero")
+        }));
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2755,7 +2900,7 @@ impl hex_vrc::model_import::GgufRoleValidator for AllowFixtureRoles {
         path: &Path,
         role: hex_vrc::model_catalog::ModelRole,
         _cancelled: &AtomicBool,
-    ) -> Result<(), String> {
+    ) -> Result<hex_vrc::model_catalog::InferenceProvider, String> {
         assert!(path.is_file());
         let bytes = std::fs::read(path).unwrap();
         if !bytes.starts_with(b"GGUF") {
@@ -2766,7 +2911,7 @@ impl hex_vrc::model_import::GgufRoleValidator for AllowFixtureRoles {
         {
             return Err("the selected GGUF does not serve the VAD role".into());
         }
-        Ok(())
+        Ok(hex_vrc::model_catalog::InferenceProvider::TranscribeCpp)
     }
 }
 
@@ -2997,7 +3142,7 @@ fn a_failed_import_shows_a_sanitized_error_without_a_new_entry() {
     assert_eq!(catalog.records().len(), 0);
     assert_eq!(
         rt.state.snapshot().models.len(),
-        2,
+        hex_vrc::model_catalog::DEFINITIONS.len(),
         "only the built-ins remain"
     );
 }
@@ -3035,6 +3180,194 @@ fn the_catalog_import_card_renders_all_five_locales_in_light_and_dark() {
                     let theme = if dark { "dark" } else { "light" };
                     rune::render::write_png(
                         &dir.join(format!("catalog-import-{}-{theme}.png", language.code())),
+                        width,
+                        height,
+                        &pixels,
+                    )
+                    .unwrap();
+                }
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn catalog_armed_delete_confirms_only_on_second_click_for_builtin_and_imported() {
+    use hex_vrc::model_import::DeleteOutcome;
+
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let delete_executor: ui::DeleteExecutor = {
+        let deleted = Arc::clone(&deleted);
+        Arc::new(move |id, _cancelled| {
+            deleted.lock().unwrap().push(id.to_owned());
+            Ok(DeleteOutcome::Deleted { removed_file: true })
+        })
+    };
+    let mut rt = runtime(scene("control").with_delete_executor(delete_executor));
+    open_child(&mut rt, WindowKey::ModelCatalog);
+
+    rt.with_window("catalog", |w| {
+        scroll_child_to(w, "firered-stream-vad-q8_0-delete");
+        click(w, "firered-stream-vad-q8_0-delete");
+        w.frame(FRAME);
+        assert_eq!(w.state.pending_intents(), 0, "arming is GUI-local only");
+        assert!(w.find("firered-stream-vad-q8_0-delete-confirm").is_some());
+        click(w, "firered-stream-vad-q8_0-delete-cancel");
+        w.frame(FRAME);
+        assert!(w.find("firered-stream-vad-q8_0-delete-confirm").is_none());
+        assert_eq!(
+            w.state.pending_intents(),
+            0,
+            "cancel disarms without an intent"
+        );
+
+        click(w, "firered-stream-vad-q8_0-delete");
+        click(w, "firered-stream-vad-q8_0-delete-confirm");
+    })
+    .unwrap();
+    assert!(pump_until(&mut rt, |state| {
+        matches!(
+            state.snapshot().delete,
+            hex_vrc::application::DeleteState::Deleted { .. }
+        )
+    }));
+    assert_eq!(
+        deleted.lock().unwrap().as_slice(),
+        ["firered-stream-vad-q8_0"]
+    );
+    assert_eq!(
+        model_state(&rt, "firered-stream-vad-q8_0"),
+        ModelState::NotInstalled
+    );
+    rt.with_window("catalog", |w| {
+        scroll_child_to(w, "firered-stream-vad-q8_0-delete");
+        click(w, "firered-stream-vad-q8_0-delete");
+        click(w, "firered-stream-vad-q8_0-delete-confirm");
+    })
+    .unwrap();
+    assert!(pump_until(&mut rt, |_| deleted.lock().unwrap().len() == 2));
+}
+
+#[test]
+fn catalog_preparation_shows_progress_and_cancels_without_marking_failed() {
+    use hex_vrc::application::PreparationError;
+    use hex_vrc::model_catalog::ModelProgress;
+    use std::sync::atomic::AtomicUsize;
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let executor: ui::PrepareExecutor = {
+        let runs = Arc::clone(&runs);
+        Arc::new(move |_id, cancelled, on_progress| {
+            if runs.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Ok(());
+            }
+            on_progress(ModelProgress {
+                completed_bytes: 256,
+                total_bytes: 512,
+                verifying: false,
+            });
+            on_progress(ModelProgress {
+                completed_bytes: 384,
+                total_bytes: 512,
+                verifying: true,
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !cancelled.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(PreparationError::Cancelled)
+        })
+    };
+    let mut rt = runtime(scene("control").with_prepare_executor(executor));
+    open_child(&mut rt, WindowKey::ModelCatalog);
+    rt.with_window("catalog", |w| {
+        scroll_child_to(w, "whisper-large-v3-turbo-prepare");
+        click(w, "whisper-large-v3-turbo-prepare");
+    })
+    .unwrap();
+    assert!(pump_until(&mut rt, |state| {
+        state
+            .snapshot()
+            .models
+            .iter()
+            .any(|m| m.progress.is_some_and(|p| p.verifying && p.percent() == 75))
+    }));
+    rt.with_window("catalog", |w| {
+        w.frame(FRAME);
+        let tree = w.accessibility_json();
+        let texts: Vec<String> = nodes(&tree)
+            .iter()
+            .filter_map(|node| node["name"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Verifying SHA-256… 75%")),
+            "{texts:?}"
+        );
+        scroll_child_to(w, "whisper-large-v3-turbo-cancel");
+        click(w, "whisper-large-v3-turbo-cancel");
+    })
+    .unwrap();
+    rt.frame(FRAME);
+    let entry = rt
+        .state
+        .snapshot()
+        .models
+        .iter()
+        .find(|m| m.id == "whisper-large-v3-turbo")
+        .unwrap()
+        .clone();
+    assert_eq!(entry.state, ModelState::NotInstalled);
+    assert_eq!(entry.progress, None);
+
+    // Once the cancelled worker exits, a fresh preparation completes cleanly.
+    assert!(pump_until(&mut rt, |_| runs.load(Ordering::SeqCst) >= 1));
+    rt.with_window("catalog", |w| {
+        scroll_child_to(w, "whisper-large-v3-turbo-prepare");
+        click(w, "whisper-large-v3-turbo-prepare");
+    })
+    .unwrap();
+    assert!(pump_until(&mut rt, |state| {
+        state
+            .snapshot()
+            .models
+            .iter()
+            .any(|m| m.id == "whisper-large-v3-turbo" && m.state == ModelState::Verified)
+    }));
+}
+
+#[test]
+fn catalog_progress_and_armed_delete_render_all_five_locales_in_light_and_dark() {
+    let dir = snapshot_dir();
+    for language in ALL_LOCALES {
+        let strings = i18n::strings(language);
+        for dark in [false, true] {
+            let mut rt = runtime_themed(scene("control"), dark);
+            rt.update(|state, _| {
+                state.emit(UiIntent::SetUiLanguage(language));
+                state.emit(UiIntent::PrepareModel {
+                    id: "whisper-large-v3-turbo".to_owned(),
+                });
+            });
+            rt.frame(FRAME);
+            rt.frame(FRAME);
+            open_child(&mut rt, WindowKey::ModelCatalog);
+            rt.with_window("catalog", |w| {
+                scroll_child_to(w, "firered-stream-vad-q8_0-delete");
+                click(w, "firered-stream-vad-q8_0-delete");
+                w.settle_all();
+                w.frame(FRAME);
+                assert_accessible_window(w, WindowKey::ModelCatalog);
+                let tree = w.accessibility_json();
+                let all = nodes(&tree);
+                assert_eq!(
+                    node_by_key(&all, "firered-stream-vad-q8_0-delete-confirm")["name"].as_str(),
+                    Some(strings.confirm_delete)
+                );
+                if let Some((width, height, pixels)) = render_rt(w) {
+                    let theme = if dark { "dark" } else { "light" };
+                    rune::render::write_png(
+                        &dir.join(format!("catalog-actions-{}-{theme}.png", language.code())),
                         width,
                         height,
                         &pixels,

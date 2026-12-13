@@ -1,0 +1,12 @@
+diff --git a/src/ggml-vad-cpu/vad-cpu.cpp b/src/ggml-vad-cpu/vad-cpu.cpp
+index b0e851c..699a11d 100644
+--- a/src/ggml-vad-cpu/vad-cpu.cpp
++++ b/src/ggml-vad-cpu/vad-cpu.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml-backend-impl.h"
+ #include "ggml-impl.h"
+ 
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>

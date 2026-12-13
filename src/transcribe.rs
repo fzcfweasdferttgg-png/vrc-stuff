@@ -11,7 +11,7 @@ use transcribe_cpp::{
 };
 
 pub use crate::domain::DeviceSummary;
-use crate::model_catalog::ModelRole;
+use crate::model_catalog::{InferenceProvider, ModelRole};
 use crate::model_import::GgufRoleValidator;
 use crate::resample::TARGET_SAMPLE_RATE;
 
@@ -190,7 +190,7 @@ impl GgufRoleValidator for CpuGgufRoleValidator {
         path: &Path,
         role: ModelRole,
         cancelled: &AtomicBool,
-    ) -> Result<(), String> {
+    ) -> Result<InferenceProvider, String> {
         if cancelled.load(Ordering::Acquire) {
             return Err("model import was cancelled".to_owned());
         }
@@ -224,7 +224,7 @@ impl GgufRoleValidator for CpuGgufRoleValidator {
                 }
             }
         }
-        Ok(())
+        Ok(InferenceProvider::TranscribeCpp)
     }
 }
 
