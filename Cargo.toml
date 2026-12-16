@@ -1,0 +1,88 @@
+[package]
+name = "prototype-1"
+version = "0.0.1-dev"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT AND AGPL-3.0-or-later"
+publish = false
+description = "Real-time speaker-attributed translation prototype foundation"
+
+[features]
+# Default posture: transcribe.cpp compute backends (CPU ISA tiers + Vulkan)
+# ship as runtime DLL modules staged beside the executable by `build.rs`.
+# `--no-default-features` builds the self-contained static posture.
+default = ["dynamic-backends"]
+dynamic-backends = ["transcribe-cpp/dynamic-backends"]
+
+[dependencies]
+cpal = "0.18.2"
+eframe = { version = "0.38.1", default-features = false, features = [
+    "default_fonts",
+    "glow",
+] }
+getrandom = { version = "0.4", features = ["std"] }
+rmcp = { version = "=3.13.0", default-features = false, features = [
+    "server",
+    "client",
+    "macros",
+    "transport-async-rw",
+    "transport-io",
+] }
+rubato = { version = "5.1", default-features = false, features = ["fft_resampler"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sys-locale = "0.3"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "net",
+    "io-util",
+    "io-std",
+] }
+tokio-util = { version = "0.7", features = ["codec"] }
+transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "762cd9f9df42975a91a2690012fa12c3f34d2528", default-features = false, features = ["vulkan"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["native-tls"] }
+zeroize = "1.8"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["snapshot", "eframe", "wgpu"] }
+hound = "3.5.1"
+
+[[bin]]
+name = "prototype-1"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"

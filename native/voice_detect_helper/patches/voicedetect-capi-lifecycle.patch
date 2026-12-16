@@ -1,0 +1,147 @@
+diff --git a/include/voicedetect_capi.h b/include/voicedetect_capi.h
+index b1a67b2..cc9630c 100644
+--- a/include/voicedetect_capi.h
++++ b/include/voicedetect_capi.h
+@@ -162,6 +162,26 @@ const char* voicedetect_capi_encoder_name(const voicedetect_ctx* ctx);
+ //   change neither without the other.
+ const char* voicedetect_capi_encoder_family(const voicedetect_ctx* ctx);
+
++// Additive helper-process lifecycle and device introspection (prototype-1 lab).
++// Free all voicedetect_ctx objects before calling voicedetect_capi_shutdown().
++// It releases the process-global ggml backend (including Vulkan device buffers)
++// deterministically while the driver is still alive.
++void voicedetect_capi_shutdown(void);
++
++// Name of the backend actually initialized for this context ("cpu" or e.g.
++// "Vulkan0"), or NULL before the first embedding call / backend creation.
++// Lets a host verify that an explicitly selected GPU did not fall back to CPU.
++const char* voicedetect_capi_active_device(const voicedetect_ctx* ctx);
++
++// Enumerate registered ggml backend devices. Returns the number of devices.
++// For a valid index in [0, count), returns 1 and fills the non-NULL out
++// pointers with context-owned strings ("Vulkan0", GPU model name, and the PCI
++// bus ID such as "0000:03:00.0" when available, else "") plus is_gpu (0/1).
++int voicedetect_capi_device_count(void);
++int voicedetect_capi_device_info(int index, const char** name,
++                                 const char** description,
++                                 const char** device_id, int* is_gpu);
++
+ #ifdef __cplusplus
+ } // extern "C"
+ #endif
+diff --git a/src/backend.cpp b/src/backend.cpp
+index cd52f58..399c881 100644
+--- a/src/backend.cpp
++++ b/src/backend.cpp
+@@ -234,7 +234,12 @@ Backend::Backend(int n_threads) : impl_(new Impl()) {
+
+             bool selected;
+             if (!want.empty()) {
+-                selected = name && iequals(want, name);
++                ggml_backend_dev_props props = {};
++                ggml_backend_dev_get_props(dev, &props);
++                // Accept either the registry name ("Vulkan0") or the exact PCI
++                // bus ID ("0000:03:00.0") reported by ggml-vulkan.
++                selected = (name && iequals(want, name)) ||
++                           (props.device_id && iequals(want, props.device_id));
+             } else {
+                 selected = type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                            type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+@@ -634,6 +639,27 @@ void shutdown_backend() {
+     g_backend = nullptr;
+ }
+
++const char* active_device_name() {
++    return g_backend ? g_backend->device_name() : nullptr;
++}
++
++int enumerate_devices(int index, const char** name, const char** description,
++                      const char** device_id, int* is_gpu) {
++    ensure_backends_loaded();
++    const int count = (int)ggml_backend_dev_count();
++    if (index < 0) return count;
++    if (index >= count) return 0;
++    ggml_backend_dev_t dev = ggml_backend_dev_get((size_t)index);
++    ggml_backend_dev_props props = {};
++    ggml_backend_dev_get_props(dev, &props);
++    if (name)        *name = props.name ? props.name : "";
++    if (description) *description = props.description ? props.description : "";
++    if (device_id)   *device_id = props.device_id ? props.device_id : "";
++    if (is_gpu)      *is_gpu = (props.type == GGML_BACKEND_DEVICE_TYPE_GPU ||
++                                props.type == GGML_BACKEND_DEVICE_TYPE_IGPU) ? 1 : 0;
++    return 1;
++}
++
+ void invalidate_graph_cache_for_weights(ggml_backend_buffer_t buf) {
+     // Do NOT lazily create the global backend here: a ModelLoader destroyed after
+     // shutdown_backend() (or before any compute) has nothing to invalidate.
+diff --git a/src/backend.hpp b/src/backend.hpp
+index 3c08092..586499b 100644
+--- a/src/backend.hpp
++++ b/src/backend.hpp
+@@ -160,6 +160,18 @@ Backend& global_backend();
+ // is still alive. A later global_backend() call recreates it.
+ void shutdown_backend();
+
++// Name of the backend actually initialized by the process-global Backend
++// ("cpu" or e.g. "Vulkan0"), or nullptr if no compute/weight realization has
++// created it yet. Never creates the backend.
++const char* active_device_name();
++
++// Enumerate registered ggml backend devices. Returns the device count when
++// index < 0. Otherwise fills name/description/device_id (PCI bus ID such as
++// "0000:03:00.0" on Vulkan when VK_EXT_pci_bus_info is available, else "") and
++// is_gpu (1 for GPU/iGPU, 0 for CPU). Returns 1 on success, 0 if out of range.
++int enumerate_devices(int index, const char** name, const char** description,
++                      const char** device_id, int* is_gpu);
++
+ // Invalidate any persistent graph-cache entries on the process-global Backend
+ // that reference `buf`. Safe during teardown: it does NOT create the global
+ // Backend if none exists yet, so a ModelLoader destroyed after shutdown_backend()
+diff --git a/src/voicedetect_capi.cpp b/src/voicedetect_capi.cpp
+index 9994ad9..7479a87 100644
+--- a/src/voicedetect_capi.cpp
++++ b/src/voicedetect_capi.cpp
+@@ -1,4 +1,5 @@
+ #include "voicedetect_capi.h"
++#include "backend.hpp"  // vd::shutdown_backend, vd::active_device_name, vd::enumerate_devices
+ #include "model.hpp"      // vd::Model
+
+ #include <cstdlib>
+@@ -97,6 +98,25 @@ extern "C" const char* voicedetect_capi_encoder_family(const voicedetect_ctx* ct
+     return ctx->model->config().family.c_str();
+ }
+
++extern "C" void voicedetect_capi_shutdown(void) {
++    vd::shutdown_backend();
++}
++
++extern "C" const char* voicedetect_capi_active_device(const voicedetect_ctx* ctx) {
++    if (!ctx || !ctx->model) return nullptr;
++    return vd::active_device_name();
++}
++
++extern "C" int voicedetect_capi_device_count(void) {
++    return vd::enumerate_devices(-1, nullptr, nullptr, nullptr, nullptr);
++}
++
++extern "C" int voicedetect_capi_device_info(int index, const char** name,
++                                            const char** description,
++                                            const char** device_id, int* is_gpu) {
++    return vd::enumerate_devices(index, name, description, device_id, is_gpu);
++}
++
+ extern "C" voicedetect_ctx* voicedetect_capi_load(const char* gguf_path) {
+     if (!gguf_path) { g_load_error = "model path is NULL"; return nullptr; }
+     try {
+diff --git a/tests/test_load_memory_embed.cpp b/tests/test_load_memory_embed.cpp
+index bc068ab..1a9a9ea 100644
+--- a/tests/test_load_memory_embed.cpp
++++ b/tests/test_load_memory_embed.cpp
+@@ -10,6 +10,7 @@
+ #include "model.hpp"
+ #include "voicedetect_capi.h"
+
++#include <algorithm>
+ #include <cstdio>
+ #include <cstdlib>
