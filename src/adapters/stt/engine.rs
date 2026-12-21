@@ -63,7 +63,16 @@ pub fn enumerate_devices() -> Result<Vec<ComputeDeviceInfo>, PortError> {
     Ok(devices().into_iter().map(device_info).collect())
 }
 
+fn resolve_device_identity(mut device: transcribe_cpp::Device) -> transcribe_cpp::Device {
+    if device.kind.eq_ignore_ascii_case("vulkan") && device.device_id.is_none() {
+        device.device_id =
+            crate::adapters::vulkan_identity::pci_bdf_for_description(&device.description);
+    }
+    device
+}
+
 fn device_info(device: transcribe_cpp::Device) -> ComputeDeviceInfo {
+    let device = resolve_device_identity(device);
     let device_type = match device.device_type {
         DeviceType::Cpu => "cpu",
         DeviceType::Gpu => "gpu",
@@ -120,6 +129,7 @@ impl GgufModel {
             BackendSelection::Vulkan { device_id } => Some(
                 devices()
                     .into_iter()
+                    .map(resolve_device_identity)
                     .find(|device| {
                         device.kind.eq_ignore_ascii_case("vulkan")
                             && device.device_id.as_deref() == Some(device_id.as_str())
@@ -158,9 +168,11 @@ impl GgufModel {
                         "strict Vulkan model loading selected another backend".to_owned(),
                     ));
                 }
-                let resolved = model
-                    .device()
-                    .map_err(|error| sanitize_native_error(&error))?;
+                let resolved = resolve_device_identity(
+                    model
+                        .device()
+                        .map_err(|error| sanitize_native_error(&error))?,
+                );
                 if resolved.device_id.as_deref() != Some(device_id.as_str()) {
                     return Err(PortError::Backend(
                         "strict Vulkan model loading resolved a different PCI device".to_owned(),

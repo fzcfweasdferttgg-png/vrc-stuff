@@ -7,3 +7,4 @@ pub mod stt;
 pub mod translate;
 pub mod verify;
 pub mod voice_detect;
+mod vulkan_identity;

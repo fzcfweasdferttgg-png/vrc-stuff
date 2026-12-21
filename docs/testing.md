@@ -137,15 +137,25 @@ Set `PROTOTYPE_1_NEMOTRON_GGUF` to point at an existing verified model file, or
 place it at `var/models/Nemotron-3-Diarization.q8_0.gguf`. Default `cargo test`
 skips these checks automatically.
 
-## 4b. Opt-in full CPU pipeline on AMI ES2004a
+## 4b. Opt-in full CPU or Vulkan pipeline on AMI ES2004a
 
 With both native helpers built and all three verified GGUFs available, the full
 Sortformer + Whisper + ECAPA-TDNN pipeline runs through `SpeakerPipelineRuntime`
-and `AppCore` on explicit CPU:
+and `AppCore` on explicit CPU (the default) or one exact Vulkan PCI device:
 
 ```bat
 cargo test --locked --test pipeline_real_model -- --ignored --nocapture
 ```
+
+To require Vulkan on one exact GPU instead of CPU (PowerShell example):
+
+```powershell
+$env:PROTOTYPE_1_PIPELINE_VULKAN_PCI = "0000:07:00.0"
+cargo test --locked --test pipeline_real_model -- --ignored --nocapture
+```
+
+The selected backend applies consistently to diarization, STT, pre-enrollment,
+and per-utterance embeddings. A Vulkan failure is fatal; there is no CPU retry.
 
 The test verifies exact artifact digests, real Whisper source text across
 multiple speakers, Sortformer slots and preserved overlaps, exact-family

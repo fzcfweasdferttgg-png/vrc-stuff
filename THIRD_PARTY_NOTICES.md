@@ -78,6 +78,16 @@ verification before atomic promotion.
 
 Used only in opt-in development tests to decode 16 kHz mono WAV fixtures.
 
+## ash
+
+- Project: https://github.com/ash-rs/ash
+- Version: 0.38
+- License: MIT OR Apache-2.0
+
+Used to load the system Vulkan driver dynamically and recover exact Windows PCI
+identity from Vulkan LUIDs when a driver lacks `VK_EXT_pci_bus_info`. The loader
+remains optional at runtime, so explicit CPU operation does not require Vulkan.
+
 ## cpal
 
 - Project: https://github.com/RustAudio/cpal

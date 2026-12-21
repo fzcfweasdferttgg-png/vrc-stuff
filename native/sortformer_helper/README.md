@@ -127,6 +127,22 @@ Fixture ground truth: Speaker A (real male JFK speech) at 1.0–5.0 s, Speaker B
   utterance assembler should choose pause tolerance and merge only within the
   same speaker slot with no overlap.
 
+## Measured Vulkan verification (2026-12-21)
+
+On a Windows 11 host with an AMD Radeon RX 7900 XTX (`0000:03:00.0`) and an
+NVIDIA GeForce RTX 5060 Ti (`0000:07:00.0`), the helper ran the real AMI
+ES2004a fixture on both GPUs:
+
+- Exactly 2,310 frames / 18,480 probabilities were compared per backend, with
+  three arrival-ordered slots and the same 19.36–19.77 s overlap.
+- Mean absolute CPU/GPU probability difference was `0.000583` on NVIDIA and
+  `0.000828` on AMD. Quantized backend differences are recorded, not hidden as
+  bit-exact parity claims.
+- AMD lacks `VK_EXT_pci_bus_info` on this host. The helper resolves its PCI BDF
+  through Vulkan `deviceLUID` and the documented Windows D3DKMT adapter address.
+  Ambiguous identical device descriptions fail closed instead of using a GPU
+  ordinal as persistent identity.
+
 ## Wire protocol (`HXSD`, version 1)
 
 The 12-byte little-endian envelope matches the style of the other native
@@ -261,18 +277,10 @@ All protocol error messages are static and sanitized; model paths and internal
 source paths are never echoed. Exceptions are caught at the top level and
 reported as a static `internal_error`.
 
-## Remaining integration gaps
+## Current limitations
 
-- The Rust `HXSD` v1 adapter now lives in `src/adapters/sortformer/` (protocol
-  codec, supervised child process, `SortformerPort`/`DiarizationSession`
-  mapping, and `SortformerPipelineRuntime`). STT (`transcribe.cpp`) and
-  `voice-detect.cpp` utterance jobs still join separately by `UtteranceId`.
-- The model catalog maps `Nemotron-3-Diarization.q8_0.gguf`
-  (`107,012,128` bytes, SHA-256 `08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1`)
-  on both HF and ModelScope for explicit on-demand preparation into
-  `var/models`; inference never downloads implicitly.
-- The Vulkan backend module builds cleanly, but this host exposes no Vulkan ICD
-  (`list_devices` reports CPU only), so no GPU inference was run or claimed.
-- Live runs should use 8+ CPU threads (or the selected Vulkan GPU) for
-  comfortable real-time headroom on older dual-socket Xeon hosts; 4 threads is
-  ~0.49x real-time on the Broadwell test machine.
+- The D3DKMT fallback covers PCI domain zero. Non-zero domains require native
+  `VK_EXT_pci_bus_info`; unresolved or ambiguous identities are rejected rather
+  than selecting a different GPU.
+- The model retains a bounded rolling segment history per stream. Applications
+  must still choose pause/merge policy and preserve uncertain overlap honestly.

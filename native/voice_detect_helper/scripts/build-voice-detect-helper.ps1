@@ -94,7 +94,7 @@ $cmakeArgs = @(
 & $cmake @cmakeArgs
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 
-& $cmake --build $BuildDir --target prototype-1-voice-detect-helper voice_detect_protocol_tests --parallel
+& $cmake --build $BuildDir --target prototype-1-voice-detect-helper voice_detect_protocol_tests vulkan_identity_tests --parallel
 if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)" }
 
 $exe = Join-Path $BuildDir "prototype-1-voice-detect-helper.exe"

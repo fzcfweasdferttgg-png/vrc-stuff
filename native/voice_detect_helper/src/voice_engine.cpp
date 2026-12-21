@@ -69,7 +69,9 @@ bool VoiceEngine::load(const StartParams& params, std::string& code, std::string
     }
 
     // Configure the process-global backend before its lazy first creation.
-    const std::string device_selector = params.device == "vulkan" ? selected.device_id : std::string("cpu");
+    // The exact BDF has already been matched above. The backend accepts its
+    // stable Vulkan name as a selector; active_device is verified after load.
+    const std::string device_selector = params.device == "vulkan" ? selected.name : std::string("cpu");
     const std::string threads_str = std::to_string(params.threads);
     if (!set_env("VOICEDETECT_DEVICE", device_selector) ||
         !set_env("VOICEDETECT_THREADS", threads_str)) {

@@ -94,22 +94,25 @@ $cmakeArgs = @(
 & $cmake @cmakeArgs
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 
-& $cmake --build $BuildDir --target prototype-1-sortformer-helper sortformer_protocol_tests --parallel
+& $cmake --build $BuildDir --target prototype-1-sortformer-helper sortformer_protocol_tests vulkan_identity_tests --parallel
 if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)" }
 
 $exe = Join-Path $BuildDir "prototype-1-sortformer-helper.exe"
-$ggmlDlls = @("ggml.dll", "ggml-base.dll", "ggml-cpu.dll")
-if ($useVulkan) { $ggmlDlls += "ggml-vulkan.dll" }
+# Static CPU-only builds link ggml directly into the executable (no ggml DLLs).
+$ggmlDlls = @()
+if ($useVulkan) { $ggmlDlls = @("ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll") }
 $binDir = Join-Path $BuildDir "bin"
 foreach ($dll in $ggmlDlls) {
     $source = Join-Path $binDir $dll
     if (-not (Test-Path $source)) { throw "expected ggml runtime module missing: $source" }
     Copy-Item -LiteralPath $source -Destination $BuildDir -Force
 }
-# Remove stale modules when switching back to a CPU-only build.
+# Remove stale shared modules when switching back to a static CPU-only build.
 if (-not $useVulkan) {
-    $staleVulkan = Join-Path $BuildDir "ggml-vulkan.dll"
-    if (Test-Path $staleVulkan) { Remove-Item -LiteralPath $staleVulkan -Force }
+    foreach ($stale in @("ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll")) {
+        $stalePath = Join-Path $BuildDir $stale
+        if (Test-Path $stalePath) { Remove-Item -LiteralPath $stalePath -Force }
+    }
 }
 
 Write-Host "Built $exe"
@@ -125,8 +128,10 @@ if ($StageDir) {
         Copy-Item -LiteralPath (Join-Path $BuildDir $dll) -Destination $StageDir -Force
     }
     if (-not $useVulkan) {
-        $stagedVulkan = Join-Path $StageDir "ggml-vulkan.dll"
-        if (Test-Path $stagedVulkan) { Remove-Item -LiteralPath $stagedVulkan -Force }
+        foreach ($stale in @("ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll")) {
+            $stagedStale = Join-Path $StageDir $stale
+            if (Test-Path $stagedStale) { Remove-Item -LiteralPath $stagedStale -Force }
+        }
     }
     foreach ($license in @("LICENSE-vad.cpp", "LICENSE-ggml", "LICENSE-nlohmann-json")) {
         Copy-Item -LiteralPath (Join-Path $helperDir "licenses\$license") -Destination $licenseDest -Force

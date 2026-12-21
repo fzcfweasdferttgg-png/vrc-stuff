@@ -1,6 +1,6 @@
-//! Opt-in real-model CPU end-to-end proof over the composed pipeline:
-//! Sortformer (Nemotron `Q8_0`) + transcribe.cpp Whisper `Q8_0` + voice-detect.cpp
-//! ECAPA-TDNN on the AMI `ES2004a` multi-speaker fixture.
+//! Opt-in real-model end-to-end proof over the composed pipeline on explicit CPU
+//! or Vulkan: Sortformer (Nemotron `Q8_0`) + transcribe.cpp Whisper `Q8_0` +
+//! voice-detect.cpp ECAPA-TDNN on the AMI `ES2004a` multi-speaker fixture.
 //!
 //! Run explicitly with:
 //! ```bat
@@ -11,6 +11,8 @@
 //! - `PROTOTYPE_1_NEMOTRON_GGUF`
 //! - `PROTOTYPE_1_WHISPER_GGUF`
 //! - `PROTOTYPE_1_ECAPA_GGUF`
+//! - `PROTOTYPE_1_PIPELINE_VULKAN_PCI`: exact PCI BDF; when set, all three
+//!   engines must use that Vulkan device instead of explicit CPU.
 //!
 //! Default `cargo test` skips this check: no GPU, network, bundled model, or
 //! user profile is touched.
@@ -46,6 +48,7 @@ use prototype_1::pipeline::{
 use prototype_1::ports::{CancellationToken, EmbeddingRequest, ModelCatalogPort};
 use prototype_1::settings::{
     AppSettings, AudioSourceConfig, ComputeBackend, ModelSourceHost, SecretsStore, SettingsStore,
+    VulkanPciDevice,
 };
 use tempfile::tempdir_in;
 
@@ -67,6 +70,13 @@ fn resolve_artifact(env_name: &str, packaged_name: &str, fallback: PathBuf) -> P
     } else {
         fallback
     }
+}
+
+fn selected_backend() -> (ComputeBackend, Option<VulkanPciDevice>) {
+    std::env::var("PROTOTYPE_1_PIPELINE_VULKAN_PCI").map_or((ComputeBackend::Cpu, None), |bdf| {
+        let device = VulkanPciDevice::from_bdf(&bdf).expect("valid pipeline Vulkan PCI BDF");
+        (ComputeBackend::Vulkan, Some(device))
+    })
 }
 
 fn stage_model(source: &Path, destination: &Path) {
@@ -106,7 +116,8 @@ fn assert_no_leftover_helpers() {
 
 #[test]
 #[ignore = "requires the native Sortformer and voice-detect helpers plus verified Nemotron, Whisper, and ECAPA GGUFs"]
-fn ami_es2004a_full_stt_diarization_embedding_pipeline_on_cpu() {
+fn ami_es2004a_full_stt_diarization_embedding_pipeline_with_explicit_backend() {
+    let (backend, vulkan_device) = selected_backend();
     let nemotron = resolve_artifact(
         "PROTOTYPE_1_NEMOTRON_GGUF",
         "Nemotron-3-Diarization.q8_0.gguf",
@@ -186,8 +197,8 @@ fn ami_es2004a_full_stt_diarization_embedding_pipeline_on_cpu() {
                 span: prototype_1::domain::TimeSpan::new(11_852, 13_372).unwrap(),
                 pcm: pcm[b_start..b_end].to_vec(),
                 model: embedding_spec.clone(),
-                backend: ComputeBackend::Cpu,
-                vulkan_device: None,
+                backend,
+                vulkan_device,
             },
             CancellationToken::new(),
         )
@@ -251,7 +262,8 @@ fn ami_es2004a_full_stt_diarization_embedding_pipeline_on_cpu() {
     settings
         .update(|saved| {
             let mut next = AppSettings::default();
-            next.native.backend = ComputeBackend::Cpu;
+            next.native.backend = backend;
+            next.native.vulkan_device = vulkan_device;
             next.native.worker_timeout_ms = 300_000;
             next.native.shutdown_timeout_ms = 5_000;
             next.audio.source = AudioSourceConfig::WavFixture {
@@ -314,7 +326,7 @@ fn ami_es2004a_full_stt_diarization_embedding_pipeline_on_cpu() {
         .filter(|row| row.joined)
         .collect();
     println!(
-        "AMI ES2004a full CPU pipeline: {} rows, {} joined in {:.1?}",
+        "AMI ES2004a full {backend:?} pipeline (device {vulkan_device:?}): {} rows, {} joined in {:.1?}",
         snapshot.utterances.len(),
         joined.len(),
         started.elapsed()

@@ -98,8 +98,14 @@ endif()
 add_library(voice_detect_helper_core STATIC
     src/protocol.cpp
     src/voice_engine.cpp
+    ../common/vulkan_identity.cpp
 )
-target_include_directories(voice_detect_helper_core PUBLIC src)
+target_include_directories(voice_detect_helper_core PUBLIC src ../common)
+if(VOICE_DETECT_HELPER_VULKAN)
+    target_include_directories(voice_detect_helper_core PRIVATE ${Vulkan_INCLUDE_DIR})
+    target_compile_definitions(voice_detect_helper_core PRIVATE PROTOTYPE_1_WITH_VULKAN=1)
+    target_link_libraries(voice_detect_helper_core PRIVATE gdi32)
+endif()
 target_link_libraries(voice_detect_helper_core PUBLIC voicedetect nlohmann_json::nlohmann_json)
 if(MSVC)
     target_compile_options(voice_detect_helper_core PRIVATE /W4 /permissive-)
@@ -119,3 +125,6 @@ enable_testing()
 add_executable(voice_detect_protocol_tests tests/protocol_tests.cpp)
 target_link_libraries(voice_detect_protocol_tests PRIVATE voice_detect_helper_core)
 add_test(NAME voice_detect_protocol_tests COMMAND voice_detect_protocol_tests)
+add_executable(vulkan_identity_tests ../common/vulkan_identity_tests.cpp)
+target_link_libraries(vulkan_identity_tests PRIVATE voice_detect_helper_core)
+add_test(NAME vulkan_identity_tests COMMAND vulkan_identity_tests)

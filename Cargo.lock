@@ -2920,6 +2920,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 name = "prototype-1"
 version = "0.0.1-dev"
 dependencies = [
+ "ash",
  "cpal",
  "eframe",
  "egui_kittest",

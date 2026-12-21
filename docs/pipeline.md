@@ -103,5 +103,18 @@ replacing them:
 4. **Vulkan validation on the target host** — actual selected PCI device, STT and
    embedding execution, memory/resource admission, and result consistency.
 
+Measured on 2026-12-21 on Windows 11 with an AMD Radeon RX 7900 XTX
+(`0000:03:00.0`) and an NVIDIA GeForce RTX 5060 Ti (`0000:07:00.0`):
+
+- The complete composed AMI run produced 11/11 joined utterances in 13.5 s on
+  AMD and 17.4 s on NVIDIA for 23.1 s of mixed real speech. These are measured
+  runs, including model initialization, not a latency guarantee for other hosts.
+- Both backends preserved the three Sortformer slots and the 19.36–19.77 s
+  overlap, matched the pre-enrolled SpeakerB twice with confidence above 0.80,
+  rejected the cross-family decoy, and left no native helper processes.
+- AMD devices without `VK_EXT_pci_bus_info` are resolved through their unique
+  Vulkan description and Windows LUID/D3DKMT address. Ambiguous identities fail
+  closed; no ordinal-based or CPU fallback is used.
+
 No claim of real multi-speaker accuracy is made from one-speaker fixtures or from
 loading a model successfully.

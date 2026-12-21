@@ -8,6 +8,10 @@
 
 #include "ggml-backend.h"
 
+#ifdef PROTOTYPE_1_WITH_VULKAN
+#include "vulkan_identity.hpp"
+#endif
+
 namespace hxsd {
 namespace {
 
@@ -117,6 +121,14 @@ std::vector<DeviceInfo> enumerate_devices() {
         info.memory_free = props.memory_free;
         out.push_back(std::move(info));
     }
+#ifdef PROTOTYPE_1_WITH_VULKAN
+    const auto identities = prototype_1::enumerate_windows_vulkan_identities();
+    for (auto& info : out) {
+        if (info.device_id.empty() && info.name.rfind("Vulkan", 0) == 0) {
+            info.device_id = prototype_1::select_unique_bdf(identities, info.description);
+        }
+    }
+#endif
     return out;
 }
 

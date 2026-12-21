@@ -98,6 +98,23 @@ not against the original SpeechBrain PyTorch checkpoint.
   rejected cleanly (`vulkan_unavailable` / `unknown_device`) with no silent
   fallback to CPU. GPU inference has not been run on this host.
 
+## Measured Vulkan verification (2026-12-21)
+
+On a Windows 11 host with an AMD Ryzen 7 9800X3D, an AMD Radeon RX 7900 XTX
+(`0000:03:00.0`), and an NVIDIA GeForce RTX 5060 Ti (`0000:07:00.0`):
+
+- Both GPUs loaded the verified ECAPA model and returned `active_device` equal to
+  the selected Vulkan name; no CPU fallback occurred.
+- Warm embedding time per 3 s clip was about 14–16 ms on each GPU.
+- Cosine similarity against the CPU golden vectors exceeded `0.9999986` on
+  NVIDIA and `0.9999929` on AMD.
+- Same/different-speaker cosine distances remained approximately `0.065` and
+  `0.201`, respectively.
+- AMD lacks `VK_EXT_pci_bus_info` on this host. The helper now resolves its PCI
+  BDF through Vulkan `deviceLUID` and the documented Windows D3DKMT adapter
+  address. Matching is accepted only when the Vulkan device description is
+  unique; ambiguous identical names still fail closed.
+
 ## Wire protocol (`HXVE`, version 1)
 
 12-byte little-endian envelope, distinct from Sortformer (`HXSD`) and speech VAD
@@ -218,18 +235,10 @@ reported as a static `internal_error`.
   never scores cross-family embeddings; persists atomically with rollback on
   write failure; omits display names and raw vectors from `Debug` output.
 
-## Remaining integration gaps
+## Current limitations
 
-- No Vulkan GPU inference was run on this host (no Vulkan ICD installed).
-  The Vulkan module builds cleanly and device/PCI selection is implemented,
-  but target-host GPU validation is still pending.
 - In-flight embedding kernels cannot be preempted cooperatively; hard timeouts
   rely on terminating and respawning the helper process.
-- The helper is not yet wired into `AppCore`'s live pipeline (model download
-  intent, utterance PCM slicing, embedding + STT join, and identity decision);
-  that wiring belongs to the application integration step.
-- Full-workspace `cargo clippy` currently reports errors in unrelated files
-  (`build.rs`, `src/app/mod.rs`, `src/adapters/stt`, `src/adapters/models.rs`)
-  being edited in parallel; `src/adapters/voice_detect` itself has zero Clippy
-  diagnostics and passes the same strict Clippy profile (`all`, `pedantic`,
-  `unwrap_used`, `expect_used`, `panic`, `unsafe_code`) with zero warnings.
+- The D3DKMT fallback covers PCI domain zero. Non-zero domains require native
+  `VK_EXT_pci_bus_info`; unresolved or ambiguous identities are rejected rather
+  than selecting a different GPU.

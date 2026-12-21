@@ -7,6 +7,10 @@
 
 #include "voicedetect_capi.h"
 
+#ifdef PROTOTYPE_1_WITH_VULKAN
+#include "vulkan_identity.hpp"
+#endif
+
 namespace hxve {
 namespace {
 
@@ -105,6 +109,14 @@ std::vector<DeviceInfo> enumerate_devices() {
         }
         out.push_back(std::move(info));
     }
+#ifdef PROTOTYPE_1_WITH_VULKAN
+    const auto identities = prototype_1::enumerate_windows_vulkan_identities();
+    for (auto& info : out) {
+        if (info.device_id.empty() && info.is_gpu) {
+            info.device_id = prototype_1::select_unique_bdf(identities, info.description);
+        }
+    }
+#endif
     return out;
 }
 
