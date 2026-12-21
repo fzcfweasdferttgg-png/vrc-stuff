@@ -220,9 +220,14 @@ impl UtteranceAssembler {
                 end_ms: chunk_end,
             };
             let key = PartitionKey::new(remaining_start, attribution);
-            if self.dispatched_keys.contains(&key) {
-                // Late `is_final = true` confirmation of an already-dispatched
-                // overlap/turn; never emit a duplicate utterance for it.
+            if self
+                .dispatched_keys
+                .iter()
+                .any(|dispatched| dispatched.start_ms == remaining_start)
+            {
+                // Late confirmation or attribution revision of an already
+                // dispatched span; its slot set may have changed, but the audio
+                // start is the same and must not be dispatched twice.
                 if chunk_end >= end_ms {
                     break;
                 }
@@ -233,14 +238,19 @@ impl UtteranceAssembler {
                 .pending
                 .iter_mut()
                 .rev()
-                .take(4)
-                .find(|candidate| !candidate.sealed && candidate.key == key)
+                .find(|candidate| candidate.key.start_ms == remaining_start)
             {
-                if chunk_end > existing.utterance.span.end_ms {
+                // A reply can revise the active-slot set of a still-pending
+                // partition (for example, single speaker -> overlap). There is
+                // only one partition per start in a reply, so update the existing
+                // candidate in place instead of appending a duplicate or leaving
+                // an unsealed stale candidate at the queue head.
+                existing.key = key;
+                if is_final || chunk_end > existing.utterance.span.end_ms {
                     existing.utterance.span.end_ms = chunk_end;
                 }
                 existing.utterance.attribution = attribution.clone();
-                existing.sealed = is_final || chunk_end < end_ms;
+                existing.sealed = existing.sealed || is_final || chunk_end < end_ms;
             } else {
                 let id = UtteranceId(self.next_id);
                 self.next_id = self.next_id.saturating_add(1);
@@ -279,9 +289,10 @@ impl UtteranceAssembler {
                 .map(|next| next.utterance.span.start_ms);
             let cap_reached = current.utterance.span.duration_ms() >= self.max_utterance_ms;
             if let Some(start) = next_start.filter(|&start| {
-                start >= current.utterance.span.start_ms && start < current.utterance.span.end_ms
+                start > current.utterance.span.start_ms && start < current.utterance.span.end_ms
             }) {
-                // A subsequent partition bounds this candidate's right edge.
+                // Only a strictly later partition bounds this candidate's right
+                // edge; equal starts must never collapse a span to zero.
                 if let Some(current) = self.pending.get_mut(index) {
                     current.utterance.span.end_ms = start;
                     current.sealed = true;
@@ -471,6 +482,81 @@ mod tests {
             })
             .collect();
         assert!(attributions[1].is_overlapping());
+    }
+
+    #[test]
+    fn equal_start_revision_preserves_id_and_never_freezes_live_dispatch() {
+        let mut assembler = UtteranceAssembler::new(StreamId(1), 15_000).unwrap();
+        assembler.set_audio_end_ms(13_530);
+        assembler
+            .ingest(vec![event(1, 13_530, 14_000, &[0], false)])
+            .unwrap();
+        assert_eq!(assembler.pending_count(), 1);
+
+        // A later reply broadens the same partition into an overlap. This is a
+        // revision of one candidate, not a second utterance over the same PCM.
+        assembler.set_audio_end_ms(14_000);
+        assembler
+            .ingest(vec![event(1, 13_530, 14_000, &[0, 1], false)])
+            .unwrap();
+        assert_eq!(assembler.pending_count(), 1);
+        assert_eq!(assembler.drain_ready(false), []);
+
+        assembler.set_audio_end_ms(15_000);
+        assembler
+            .ingest(vec![event(1, 14_200, 15_000, &[1], false)])
+            .unwrap();
+        let actions = assembler.drain_ready(false);
+        assert_eq!(ready_ids(&actions), vec![UtteranceId(1)], "{actions:?}");
+        assert!(matches!(
+            &actions[2],
+            AssemblyAction::Ready(ReadyUtterance {
+                id: UtteranceId(1),
+                span,
+                attribution,
+            }) if (*span == TimeSpan::new(13_530, 14_000).unwrap()) && attribution.is_overlapping()
+        ));
+        assert_eq!(assembler.pending_count(), 1);
+        assert_eq!(ready_ids(&assembler.flush()), vec![UtteranceId(2)]);
+    }
+
+    #[test]
+    fn nonfinal_revision_does_not_unseal_final_candidate() {
+        let mut assembler = UtteranceAssembler::new(StreamId(1), 15_000).unwrap();
+        assembler.set_audio_end_ms(300);
+        assembler
+            .ingest(vec![event(1, 0, 300, &[0], true)])
+            .unwrap();
+        assembler
+            .ingest(vec![event(1, 0, 300, &[0, 1], false)])
+            .unwrap();
+
+        let actions = assembler.drain_ready(false);
+        assert_eq!(ready_ids(&actions), vec![UtteranceId(1)], "{actions:?}");
+        assert!(matches!(
+            &actions[2],
+            AssemblyAction::Ready(ReadyUtterance { attribution, .. }) if attribution.is_overlapping()
+        ));
+    }
+
+    #[test]
+    fn dispatched_start_suppresses_late_attribution_revision() {
+        let mut assembler = UtteranceAssembler::new(StreamId(1), 15_000).unwrap();
+        assembler.set_audio_end_ms(1_000);
+        assembler
+            .ingest(vec![event(1, 500, 1_000, &[0], true)])
+            .unwrap();
+        assembler.set_audio_end_ms(1_500);
+        assert_eq!(
+            ready_ids(&assembler.drain_ready(false)),
+            vec![UtteranceId(1)]
+        );
+
+        assembler
+            .ingest(vec![event(1, 500, 1_000, &[0, 1], true)])
+            .unwrap();
+        assert_eq!(assembler.drain_ready(false), []);
+        assert_eq!(assembler.flush(), []);
     }
 
     #[test]

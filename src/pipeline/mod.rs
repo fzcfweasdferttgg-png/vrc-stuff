@@ -470,13 +470,14 @@ impl RunContext {
         self.jobs.cancel_all();
         let drain_deadline = Instant::now() + self.worker_timeout.min(Duration::from_secs(2));
         while !self.jobs.is_idle() && Instant::now() < drain_deadline {
-            let _ = self.process_job_messages();
+            self.drain_job_messages_during_shutdown();
             self.jobs.reap_finished();
             if !self.jobs.is_idle() {
                 thread::sleep(Duration::from_millis(2));
             }
         }
         self.jobs.reap_finished();
+        self.drain_job_messages_during_shutdown();
     }
 
     fn run_loop(&mut self) -> Result<(), PortError> {
@@ -629,11 +630,30 @@ impl RunContext {
         Ok(())
     }
 
-    fn process_job_messages(&mut self) -> Result<(), PortError> {
-        for message in self.jobs.drain() {
-            self.handle_job_message(message)?;
+    fn drain_job_messages_during_shutdown(&mut self) {
+        if self.cancelled.is_cancelled() {
+            // User-requested cancellation deliberately discards late results.
+            // Do not turn that expected discard into a new runtime error.
+            let _ = self.jobs.drain();
+            return;
         }
-        Ok(())
+        if let Err(error) = self.process_job_messages() {
+            let _ = self.emit(PipelineEvent::Error {
+                stream_id: self.stream_id,
+                message: error.to_string(),
+            });
+        }
+    }
+
+    fn process_job_messages(&mut self) -> Result<(), PortError> {
+        let mut first_error = None;
+        for message in self.jobs.drain() {
+            let result = self.handle_job_message(message);
+            if first_error.is_none() {
+                first_error = result.err();
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     fn handle_job_message(&mut self, message: JobMessage) -> Result<(), PortError> {
@@ -734,5 +754,7 @@ impl RunContext {
     }
 }
 
+#[cfg(test)]
+mod jobs_tests;
 #[cfg(test)]
 mod tests;

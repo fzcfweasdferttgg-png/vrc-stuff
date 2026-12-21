@@ -87,6 +87,8 @@ pub struct AppCore {
     model_installs: Vec<ModelRoleInstall>,
     notices: VecDeque<AppNotice>,
     revision: u64,
+    #[cfg(test)]
+    accepted_events: Vec<PipelineEvent>,
 }
 
 impl std::fmt::Debug for AppCore {
@@ -174,6 +176,8 @@ impl AppCore {
             .collect(),
             notices,
             revision: 0,
+            #[cfg(test)]
+            accepted_events: Vec::new(),
         };
         core.refresh_model_install_states();
         core
@@ -489,6 +493,11 @@ impl AppCore {
         self.event_tx.clone()
     }
 
+    #[cfg(test)]
+    pub fn accepted_events_for_test(&self) -> &[PipelineEvent] {
+        &self.accepted_events
+    }
+
     pub fn apply_event(&mut self, event: PipelineEvent) {
         let event_stream = match &event {
             PipelineEvent::Started { stream_id }
@@ -505,6 +514,8 @@ impl AppCore {
         if !self.accepts_event(&event, event_stream) {
             return;
         }
+        #[cfg(test)]
+        self.accepted_events.push(event.clone());
         match event {
             PipelineEvent::Started { stream_id } => {
                 if self.phase == PipelinePhase::Starting {

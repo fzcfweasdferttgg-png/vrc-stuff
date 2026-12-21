@@ -654,6 +654,14 @@ fn full_pipeline_runs_stt_and_embeddings_in_parallel_and_joins_immutably() {
     wait_for_phase(&mut core, PipelinePhase::Idle, Duration::from_secs(5));
 
     let snapshot = core.snapshot();
+    let recorded_events = core.accepted_events_for_test().to_vec();
+    let embedding_call_ids: Vec<u64> = embedder
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.utterance_id.0)
+        .collect();
     assert!(
         snapshot.pipeline.error.is_none(),
         "{:?}",
@@ -666,7 +674,11 @@ fn full_pipeline_runs_stt_and_embeddings_in_parallel_and_joins_immutably() {
     );
 
     let first = &snapshot.utterances[0];
-    assert!(first.joined);
+    assert!(
+        first.joined,
+        "first utterance did not join: {:?}\nevents: {recorded_events:#?}\nembedding calls: {embedding_call_ids:?}",
+        snapshot.utterances
+    );
     assert_eq!((first.span.start_ms, first.span.end_ms), (0, 300));
     assert_eq!(first.source_text, "hello world");
     assert_eq!(
@@ -675,7 +687,11 @@ fn full_pipeline_runs_stt_and_embeddings_in_parallel_and_joins_immutably() {
     );
 
     let overlap = &snapshot.utterances[1];
-    assert!(overlap.joined);
+    assert!(
+        overlap.joined,
+        "overlap utterance did not join: {:?}\nevents: {recorded_events:#?}\nembedding calls: {embedding_call_ids:?}",
+        snapshot.utterances
+    );
     assert!(overlap.overlapping);
     assert_eq!(
         overlap.speaker_label,
@@ -686,7 +702,11 @@ fn full_pipeline_runs_stt_and_embeddings_in_parallel_and_joins_immutably() {
     );
 
     let third = &snapshot.utterances[2];
-    assert!(third.joined);
+    assert!(
+        third.joined,
+        "third utterance did not join: {:?}\nevents: {recorded_events:#?}\nembedding calls: {embedding_call_ids:?}",
+        snapshot.utterances
+    );
     assert_eq!((third.span.start_ms, third.span.end_ms), (600, 900));
     assert_eq!(
         third.speaker_label,

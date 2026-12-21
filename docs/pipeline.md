@@ -116,5 +116,26 @@ Measured on 2026-12-21 on Windows 11 with an AMD Radeon RX 7900 XTX
   Vulkan description and Windows LUID/D3DKMT address. Ambiguous identities fail
   closed; no ordinal-based or CPU fallback is used.
 
+Bounded physical-audio verification used no GUI:
+
+- A webcam microphone on AMD captured real speech and completed a joined STT
+  utterance. The initial short capture smoke reported zero dropped chunks,
+  stream errors, or discontinuities.
+- NVIDIA WASAPI loopback joined two Russian utterances across two speaker slots.
+- A sustained AMD WASAPI loopback run captured 60.238 s of live multi-speaker
+  audio: 18/18 utterances joined, three speaker slots appeared, and four overlap
+  intervals were preserved without identity guessing. Shutdown left no native
+  helper processes.
+- The live loopback exposed and fixed an assembler edge case where partitions
+  with equal start times could collapse to a zero-length utterance or leave a
+  stale candidate blocking later dispatch. Deterministic regressions now prove
+  that a later reply revises the same utterance ID in place, a later partition
+  releases it normally, and late revisions after dispatch do not duplicate PCM.
+- Repeated full-suite runs exposed a drain/reap race where a worker's result could
+  be queued just as its job left `in_flight`, causing a clean stop with an unjoined
+  utterance. Both the idle wait and shutdown epilogue now perform a terminal drain;
+  batch processing inspects every message before returning the first error. A gated
+  regression proves that results from already-reaped workers are still delivered.
+
 No claim of real multi-speaker accuracy is made from one-speaker fixtures or from
 loading a model successfully.

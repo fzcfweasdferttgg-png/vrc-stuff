@@ -166,6 +166,45 @@ rejection), and zero leftover native helper processes. Model paths default to
 `PROTOTYPE_1_ECAPA_GGUF`. Whisper `Q8_0` on an AVX2-only CPU runs slower than
 real time, so allow several minutes.
 
+## 4c. Opt-in bounded live microphone or WASAPI loopback pipeline
+
+`tests/live_audio.rs` runs the complete production pipeline through physical
+microphone or whole-device WASAPI loopback without a GUI. It uses a fresh
+executable-adjacent temporary `var/`, verifies all three exact model artifacts,
+and prints a machine-readable summary with `"synthetic": false`. The capture,
+stop, and worker waits are bounded. After shutdown, only helper PIDs introduced
+after the test's baseline are treated as possible leaks; unrelated processes that
+were already running are not attributed to this run.
+
+Microphone example (PowerShell, explicit AMD Vulkan selection):
+
+```powershell
+$env:PROTOTYPE_1_LIVE_SOURCE = "microphone"
+$env:PROTOTYPE_1_LIVE_VULKAN_PCI = "0000:03:00.0"
+cargo test --locked --test live_audio -- --ignored --nocapture
+```
+
+Loopback example (explicit NVIDIA selection and two-speaker content):
+
+```powershell
+$env:PROTOTYPE_1_LIVE_SOURCE = "loopback"
+$env:PROTOTYPE_1_LIVE_VULKAN_PCI = "0000:07:00.0"
+$env:PROTOTYPE_1_LIVE_MIN_SLOTS = "2"
+cargo test --locked --test live_audio -- --ignored --nocapture
+```
+
+Optional controls: `PROTOTYPE_1_LIVE_DEVICE` (exact friendly name; default
+endpoint otherwise), `PROTOTYPE_1_LIVE_CAPTURE_MS` (1,000–120,000),
+`PROTOTYPE_1_LIVE_MIN_JOINED`, `PROTOTYPE_1_LIVE_MIN_SLOTS`, and
+`PROTOTYPE_1_LIVE_LANGUAGE` (default `auto`). `PROTOTYPE_1_LIVE_MIN_ELAPSED_MS`
+can require a minimum capture duration before early success. The JSON summary
+records both the configured capture limit and actual elapsed time. Setting the
+loopback source in this opt-in test sets explicit in-memory whole-device consent
+for that run and acknowledges self-echo risk; it does not persist consent. Use
+non-private audio. No provider secret or network access is required. On an older
+AVX2-only CPU, Whisper Q8_0 may run slower than real time: increase the capture
+limit or select Vulkan before treating a lack of joined speech as a defect.
+
 ## 5. Bundled font
 
 `assets/fonts/NotoSansCJKkr-Regular.otf` (SIL OFL 1.1) is pinned to

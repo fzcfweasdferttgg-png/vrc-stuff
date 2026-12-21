@@ -242,12 +242,19 @@ impl JobSupervisor {
         deadline: Instant,
         mut on_message: impl FnMut(JobMessage),
     ) -> bool {
-        while !self.in_flight.is_empty() {
+        loop {
             for message in self.drain() {
                 on_message(message);
             }
             self.reap_finished();
             if self.in_flight.is_empty() {
+                // A worker sends before decrementing `remaining`. If that send
+                // lands between the drain above and reap_finished, the job has
+                // just disappeared while its result remains queued. Drain once
+                // more before declaring the supervisor idle.
+                for message in self.drain() {
+                    on_message(message);
+                }
                 return true;
             }
             let now = Instant::now();
@@ -256,7 +263,6 @@ impl JobSupervisor {
             }
             thread::sleep(Duration::from_millis(2).min(deadline.saturating_duration_since(now)));
         }
-        true
     }
 }
 
