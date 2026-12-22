@@ -104,6 +104,8 @@ screenshots, or public reports. Use non-private audio for tests.
   hardware checks, and known harness limitations.
 - [Speaker identity](docs/identity.md) — enrollment, benchmark schemas, similarity
   semantics, and the current measured identity limitations.
+- [Identity integration plan](docs/identity-integration-plan.md) — staged validation
+  of franken_whisper and ReDimNet2+ without changing the core pipeline prematurely.
 - [Sortformer helper](native/sortformer_helper/README.md) — HXSD protocol and
   diarization evidence.
 - [voice-detect helper](native/voice_detect_helper/README.md) — HXVE protocol,
