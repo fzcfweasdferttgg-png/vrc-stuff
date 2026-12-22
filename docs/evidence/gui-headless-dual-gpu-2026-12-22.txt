@@ -1,0 +1,10 @@
+   Compiling prototype-1 v0.0.1-dev (U:\kimi\prototype-1)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.11s
+     Running tests\gui_headless.rs (target\debug\build\prototype-1/7b68e681dcb626df\out\gui_headless-7b68e681dcb626df.exe)
+
+running 3 tests
+test localized_main_and_settings_screenshots_have_no_missing_glyphs_or_clipped_buttons ... error: test failed, to rerun pass `--test gui_headless`
+
+Caused by:
+  process didn't exit successfully: `U:\kimi\prototype-1\target\debug\build\prototype-1/7b68e681dcb626df\out\gui_headless-7b68e681dcb626df.exe --test-threads=1` (exit code: 0xc0000005, STATUS_ACCESS_VIOLATION)
+note: test exited abnormally; to see the full output pass --no-capture to the harness.

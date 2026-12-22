@@ -3,8 +3,9 @@
 ## Purpose
 
 This document defines the real-time data flow for `prototype-1`. It is public
-project documentation and describes required behavior, not a claim that all
-native integrations are complete.
+project documentation and describes both required behavior and the current
+implementation. Host-specific evidence is recorded separately below; it is not a
+claim of universal hardware support or recognition accuracy.
 
 ## Ordered stages
 

@@ -62,9 +62,11 @@ opened. The token is generated once and stored in plaintext in
 `var/config/secrets.json` under `mcp.pipe_token` (never logged or returned by
 any tool).
 
-Start the headless adapter (uses the real composition root, so `start_capture`
-returns `accepted: false` with `error_code: "pipeline-unavailable"` until
-native helpers are integrated):
+Start the headless adapter. It uses the real composition root: `start_capture`
+uses the saved settings and can start the native microphone/WAV/loopback pipeline
+when the exact backend and all three verified models are ready. Missing settings,
+models, devices, consent, or unavailable native helpers return a structured error
+instead of a synthetic running state:
 
 ```bat
 cargo run --locked --bin prototype-1 -- mcp serve
@@ -122,6 +124,15 @@ Run and regenerate PNGs into `tests/snapshots/`:
 ```bat
 cargo test --locked --test gui_headless
 ```
+
+**Known harness limitation:** on the current dual-GPU Windows host, this `wgpu`
+headless harness can terminate with `STATUS_ACCESS_VIOLATION` (`0xc0000005`), even
+with serial test execution. The product GUI uses the separate `glow` renderer.
+This crash is not counted as a passing GUI verification and does not affect the
+non-GUI native model checks below. The previously inspected EN/RU/KO screenshots
+and layout assertions are retained under `tests/snapshots/`. A verbatim serial
+failure capture is retained at
+[`docs/evidence/gui-headless-dual-gpu-2026-12-22.txt`](evidence/gui-headless-dual-gpu-2026-12-22.txt).
 
 ## 4. Opt-in real Sortformer diarization check
 
@@ -238,3 +249,15 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
+
+If the host-specific `gui_headless` crash described above is present, do not hide
+or relabel it. Run the library and non-GUI integration targets separately and
+record the GUI harness failure explicitly:
+
+```bat
+cargo test --locked --lib -- --test-threads=1
+cargo test --locked --test cli_version --test foundation_flow --test mcp_integration --test stt_smoke --test sortformer_real_model --test pipeline_real_model --test live_audio -- --test-threads=1
+cargo test --locked --doc
+```
+
+The live and real-model targets remain opt-in/ignored in this default invocation.
