@@ -1,0 +1,177 @@
+{
+  "schema_version": 1,
+  "synthetic": false,
+  "encoder_family": "voicedetect:ecapa_tdnn:speechbrain/spkrec-ecapa-voxceleb:192",
+  "artifact_sha256": "68046a1fdfb7843f460962db4739fbd381cc5c3ab93d1505e75e2f4c0dc19b8f",
+  "speaker_count": 2,
+  "primary_threshold": 0.85,
+  "min_confident_ms": 500,
+  "thresholds": [
+    {
+      "threshold": 0.7,
+      "metrics": {
+        "total": 6,
+        "correct_matches": 0,
+        "wrong_identities": 1,
+        "false_rejections": 3,
+        "known_total": 4,
+        "known_match_rate": 0.25,
+        "known_accuracy": 0.0,
+        "false_rejection_rate": 0.75,
+        "unknown_total": 1,
+        "false_acceptances": 0,
+        "correct_rejections": 1,
+        "false_acceptance_rate": 0.0,
+        "unknown_rejection_rate": 1.0,
+        "overlap_total": 1,
+        "overlap_preserved": 1,
+        "overlap_misassigned": 0,
+        "overlap_preservation_rate": 1.0
+      }
+    },
+    {
+      "threshold": 0.75,
+      "metrics": {
+        "total": 6,
+        "correct_matches": 0,
+        "wrong_identities": 1,
+        "false_rejections": 3,
+        "known_total": 4,
+        "known_match_rate": 0.25,
+        "known_accuracy": 0.0,
+        "false_rejection_rate": 0.75,
+        "unknown_total": 1,
+        "false_acceptances": 0,
+        "correct_rejections": 1,
+        "false_acceptance_rate": 0.0,
+        "unknown_rejection_rate": 1.0,
+        "overlap_total": 1,
+        "overlap_preserved": 1,
+        "overlap_misassigned": 0,
+        "overlap_preservation_rate": 1.0
+      }
+    },
+    {
+      "threshold": 0.8,
+      "metrics": {
+        "total": 6,
+        "correct_matches": 0,
+        "wrong_identities": 1,
+        "false_rejections": 3,
+        "known_total": 4,
+        "known_match_rate": 0.25,
+        "known_accuracy": 0.0,
+        "false_rejection_rate": 0.75,
+        "unknown_total": 1,
+        "false_acceptances": 0,
+        "correct_rejections": 1,
+        "false_acceptance_rate": 0.0,
+        "unknown_rejection_rate": 1.0,
+        "overlap_total": 1,
+        "overlap_preserved": 1,
+        "overlap_misassigned": 0,
+        "overlap_preservation_rate": 1.0
+      }
+    },
+    {
+      "threshold": 0.85,
+      "metrics": {
+        "total": 6,
+        "correct_matches": 0,
+        "wrong_identities": 0,
+        "false_rejections": 4,
+        "known_total": 4,
+        "known_match_rate": 0.0,
+        "known_accuracy": 0.0,
+        "false_rejection_rate": 1.0,
+        "unknown_total": 1,
+        "false_acceptances": 0,
+        "correct_rejections": 1,
+        "false_acceptance_rate": 0.0,
+        "unknown_rejection_rate": 1.0,
+        "overlap_total": 1,
+        "overlap_preserved": 1,
+        "overlap_misassigned": 0,
+        "overlap_preservation_rate": 1.0
+      }
+    },
+    {
+      "threshold": 0.9,
+      "metrics": {
+        "total": 6,
+        "correct_matches": 0,
+        "wrong_identities": 0,
+        "false_rejections": 4,
+        "known_total": 4,
+        "known_match_rate": 0.0,
+        "known_accuracy": 0.0,
+        "false_rejection_rate": 1.0,
+        "unknown_total": 1,
+        "false_acceptances": 0,
+        "correct_rejections": 1,
+        "false_acceptance_rate": 0.0,
+        "unknown_rejection_rate": 1.0,
+        "overlap_total": 1,
+        "overlap_preserved": 1,
+        "overlap_misassigned": 0,
+        "overlap_preservation_rate": 1.0
+      }
+    }
+  ],
+  "rows": [
+    {
+      "id": "eval-b-early-disjoint",
+      "expected_speaker": "SpeakerB",
+      "duration_ms": 1737,
+      "overlap": false,
+      "outcome": "false-rejection",
+      "best_similarity": 0.64074695,
+      "matched_speaker": null
+    },
+    {
+      "id": "eval-b-later-disjoint",
+      "expected_speaker": "SpeakerB",
+      "duration_ms": 1520,
+      "overlap": false,
+      "outcome": "false-rejection",
+      "best_similarity": 0.51755023,
+      "matched_speaker": null
+    },
+    {
+      "id": "eval-d-mid-disjoint",
+      "expected_speaker": "SpeakerD",
+      "duration_ms": 924,
+      "overlap": false,
+      "outcome": "false-rejection",
+      "best_similarity": 0.6525329,
+      "matched_speaker": null
+    },
+    {
+      "id": "eval-d-later-disjoint",
+      "expected_speaker": "SpeakerD",
+      "duration_ms": 1080,
+      "overlap": false,
+      "outcome": "false-rejection",
+      "best_similarity": 0.8412185,
+      "matched_speaker": null
+    },
+    {
+      "id": "eval-a-unknown-not-enrolled",
+      "expected_speaker": null,
+      "duration_ms": 772,
+      "overlap": false,
+      "outcome": "correct-rejection",
+      "best_similarity": 0.53319967,
+      "matched_speaker": null
+    },
+    {
+      "id": "eval-b-d-overlap-no-single-identity",
+      "expected_speaker": null,
+      "duration_ms": 410,
+      "overlap": true,
+      "outcome": "overlap-preserved",
+      "best_similarity": null,
+      "matched_speaker": null
+    }
+  ]
+}

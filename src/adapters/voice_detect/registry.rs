@@ -13,7 +13,7 @@ use crate::domain::{DomainError, EncoderFamily, IdentityId};
 use crate::ports::VoiceEmbedding;
 use crate::settings::{ModelArtifactSpec, ModelRole};
 
-pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
+pub const REGISTRY_SCHEMA_VERSION: u32 = 2;
 pub const MAX_REGISTERED_SPEAKERS: usize = 128;
 pub const MAX_SAMPLES_PER_SPEAKER: usize = 4;
 pub const MAX_DISPLAY_NAME_LEN: usize = 128;
@@ -80,6 +80,43 @@ impl From<&ModelArtifactSpec> for ArtifactIdentity {
     }
 }
 
+/// Content-and-span provenance for one persisted enrollment sample. The audio
+/// path is deliberately not retained; the full WAV SHA-256 also matches hardlinks
+/// to the same content without exposing a local path in the registry.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EnrollmentSource {
+    pub audio_sha256: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+impl EnrollmentSource {
+    pub fn new(audio_sha256: String, span: crate::domain::TimeSpan) -> Result<Self, RegistryError> {
+        let source = Self {
+            audio_sha256,
+            start_ms: span.start_ms,
+            end_ms: span.end_ms,
+        };
+        source.validate()?;
+        Ok(source)
+    }
+
+    pub fn validate(&self) -> Result<(), RegistryError> {
+        if self.audio_sha256.len() != 64
+            || !self
+                .audio_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            || self.end_ms <= self.start_ms
+        {
+            return Err(RegistryError::InvalidData(
+                "invalid enrollment audio provenance".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeakerEnrollment {
     pub identity_id: IdentityId,
@@ -87,6 +124,7 @@ pub struct SpeakerEnrollment {
     pub encoder_family: EncoderFamily,
     pub artifact: ArtifactIdentity,
     pub embeddings: Vec<Vec<f32>>,
+    pub sources: Vec<EnrollmentSource>,
 }
 
 // Never expose enrolled display names or raw biometric vectors to Debug logs.
@@ -125,6 +163,16 @@ impl SpeakerEnrollment {
                     "all embeddings for one speaker must share a dimension".to_owned(),
                 ));
             }
+        }
+        if self.sources.len() > MAX_SAMPLES_PER_SPEAKER
+            || (!self.sources.is_empty() && self.sources.len() != self.embeddings.len())
+        {
+            return Err(RegistryError::InvalidData(
+                "persisted enrollment sources must match their embeddings".to_owned(),
+            ));
+        }
+        for source in &self.sources {
+            source.validate()?;
         }
         Ok(())
     }
@@ -314,6 +362,23 @@ impl SpeakerRegistry {
         Ok(())
     }
 
+    fn add_provenance(
+        &mut self,
+        identity_id: IdentityId,
+        source: EnrollmentSource,
+    ) -> Result<(), RegistryError> {
+        source.validate()?;
+        let existing = self
+            .speakers
+            .get_mut(&identity_id.0)
+            .ok_or(RegistryError::UnknownIdentity(identity_id))?;
+        if existing.sources.len() >= MAX_SAMPLES_PER_SPEAKER {
+            return Err(RegistryError::TooManySamples);
+        }
+        existing.sources.push(source);
+        Ok(())
+    }
+
     /// Persist-first enrollment: on write failure the in-memory registry is
     /// left unchanged (rollback).
     pub fn enroll_persisted(
@@ -322,12 +387,36 @@ impl SpeakerRegistry {
         display_name: &str,
         artifact: &ModelArtifactSpec,
         embedding: &VoiceEmbedding,
+        source: EnrollmentSource,
     ) -> Result<IdentityId, RegistryError> {
         let mut candidate = self.clone_for_update();
         let id = candidate.enroll(display_name, artifact, embedding)?;
+        candidate.add_provenance(id, source)?;
         candidate.save(path)?;
         *self = candidate;
         Ok(id)
+    }
+
+    /// Persist-first sample addition: on write failure the in-memory registry is
+    /// left unchanged (rollback), exactly as for a new enrollment.
+    pub fn add_sample_persisted(
+        &mut self,
+        path: &Path,
+        identity_id: IdentityId,
+        embedding: &VoiceEmbedding,
+        source: EnrollmentSource,
+    ) -> Result<usize, RegistryError> {
+        let mut candidate = self.clone_for_update();
+        candidate.add_sample(identity_id, embedding)?;
+        candidate.add_provenance(identity_id, source)?;
+        let sample_count = candidate
+            .get(identity_id)
+            .ok_or(RegistryError::UnknownIdentity(identity_id))?
+            .embeddings
+            .len();
+        candidate.save(path)?;
+        *self = candidate;
+        Ok(sample_count)
     }
 
     pub fn remove_persisted(
@@ -391,6 +480,28 @@ impl SpeakerRegistry {
         }
         Ok(best.map(|(matched, _)| matched))
     }
+
+    pub fn has_complete_provenance(&self) -> bool {
+        self.speakers
+            .values()
+            .all(|speaker| speaker.sources.len() == speaker.embeddings.len())
+    }
+
+    /// Whether a content-identical source span overlaps any persisted enrollment.
+    pub fn overlaps_enrollment(&self, source: &EnrollmentSource) -> Result<bool, RegistryError> {
+        source.validate()?;
+        for speaker in self.speakers.values() {
+            for enrolled in &speaker.sources {
+                if enrolled.audio_sha256 == source.audio_sha256
+                    && enrolled.start_ms < source.end_ms
+                    && source.start_ms < enrolled.end_ms
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 // Cosine similarity is bounded in [-1, 1]; narrowing to the f32 embedding
@@ -433,6 +544,7 @@ fn make_enrollment(
         encoder_family: embedding.encoder_family.clone(),
         artifact: ArtifactIdentity::from(artifact),
         embeddings: vec![embedding.vector.clone()],
+        sources: Vec::new(),
     })
 }
 
@@ -469,6 +581,14 @@ mod tests {
         spec
     }
 
+    fn provenance() -> EnrollmentSource {
+        EnrollmentSource::new(
+            "a".repeat(64),
+            crate::domain::TimeSpan::new(0, 1_000).unwrap(),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn enrollment_rejects_cross_family_and_invalid_names() {
         let dir = tempdir().unwrap();
@@ -479,7 +599,13 @@ mod tests {
             vec![1.0, 0.0],
         );
         registry
-            .enroll_persisted(&dir.path().join("registry.json"), "Alice", &artifact, &emb)
+            .enroll_persisted(
+                &dir.path().join("registry.json"),
+                "Alice",
+                &artifact,
+                &emb,
+                provenance(),
+            )
             .unwrap();
         let mut loaded = SpeakerRegistry::load(&dir.path().join("registry.json")).unwrap();
         assert_eq!(loaded.len(), 1);
@@ -562,9 +688,53 @@ mod tests {
         );
         assert!(
             registry
-                .enroll_persisted(&blocked, "Alice", &artifact, &emb)
+                .enroll_persisted(&blocked, "Alice", &artifact, &emb, provenance())
                 .is_err()
         );
         assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn add_sample_persisted_commits_or_rolls_back_atomically() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("speakers.json");
+        let artifact = spec("voicedetect:ecapa_tdnn:speechbrain/spkrec-ecapa-voxceleb:192");
+        let first = embedding(
+            "voicedetect:ecapa_tdnn:speechbrain/spkrec-ecapa-voxceleb:192",
+            vec![1.0, 0.0],
+        );
+        let mut registry = SpeakerRegistry::new();
+        let id = registry
+            .enroll_persisted(&path, "Alice", &artifact, &first, provenance())
+            .unwrap();
+        let second = embedding(
+            "voicedetect:ecapa_tdnn:speechbrain/spkrec-ecapa-voxceleb:192",
+            vec![0.0, 1.0],
+        );
+        assert_eq!(
+            registry
+                .add_sample_persisted(&path, id, &second, provenance())
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            SpeakerRegistry::load(&path)
+                .unwrap()
+                .get(id)
+                .unwrap()
+                .embeddings
+                .len(),
+            2
+        );
+
+        let blocked = dir.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("child"), b"x").unwrap();
+        assert!(
+            registry
+                .add_sample_persisted(&blocked, id, &second, provenance())
+                .is_err()
+        );
+        assert_eq!(registry.get(id).unwrap().embeddings.len(), 2);
     }
 }

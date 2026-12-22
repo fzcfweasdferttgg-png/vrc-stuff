@@ -101,6 +101,8 @@ Example MCP host configuration:
 | `get_check_result` | `{run_id}` | Full `SyntheticCheckReport` (`schema_version: 1`, `synthetic: true`, assertions) |
 | `start_capture` | `{}` | `{schema_version, accepted, pipeline_phase, active_stream, error_code}` |
 | `stop_capture` | `{}` | `{schema_version, accepted, pipeline_phase, active_stream, error_code}` |
+| `enroll_speaker` | `EnrollmentRequest` | Atomic real ECAPA enrollment; `EnrollmentResult` with identity/sample/artifact identity |
+| `evaluate_speakers` | `EvaluationRequest` | Real identity report with known/unknown/overlap metrics by threshold |
 
 All tools publish JSON output schemas and read-only/destructive annotations.
 Unknown scenarios or run IDs return structured tool errors (`is_error: true`
@@ -215,6 +217,26 @@ for that run and acknowledges self-echo risk; it does not persist consent. Use
 non-private audio. No provider secret or network access is required. On an older
 AVX2-only CPU, Whisper Q8_0 may run slower than real time: increase the capture
 limit or select Vulkan before treating a lack of joined speech as a defect.
+
+## 4d. Speaker enrollment and identity accuracy
+
+`SpeakerIdentityService` shares the real ECAPA helper between CLI and MCP. It
+supports atomic enrollment, additional samples for an existing identity, and
+versioned evaluation manifests with known, unknown, and overlap expectations.
+Reports carry `"synthetic": false`, exact artifact identity, per-row outcomes, and
+metrics by threshold. Cosine similarity is not presented as a calibrated
+probability.
+
+See [identity.md](identity.md) for CLI/MCP schemas and the current measured result.
+The small exploratory AMI manifest is [tests/identity/ami-es2004a.json](../tests/identity/ami-es2004a.json);
+its fixture and disjoint-audio rules are documented in
+[tests/identity/README.md](../tests/identity/README.md). Enrollment and evaluation
+audio must not overlap. Unknown speakers, wrong identities, false rejections, and
+overlap preservation are measured explicitly rather than inferred from slot labels.
+
+Current result: the workflow works on AMD and NVIDIA, but the small AMI evaluation
+rejects all four known rows at threshold 0.85 and produces a wrong identity at lower
+thresholds. This is a documented limitation, not a passing accuracy claim.
 
 ## 5. Bundled font
 

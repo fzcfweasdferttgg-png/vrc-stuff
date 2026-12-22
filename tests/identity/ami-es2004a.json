@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "enrollment": [
+    {
+      "id": "enroll-b-early",
+      "speaker": "SpeakerB",
+      "audio_path": "../../var/fixtures/es2004a-10_5-33_6.wav",
+      "start_ms": 444,
+      "end_ms": 2000
+    },
+    {
+      "id": "enroll-b-second-independent",
+      "speaker": "SpeakerB",
+      "audio_path": "../../var/fixtures/es2004a-10_5-33_6.wav",
+      "start_ms": 8222,
+      "end_ms": 9820
+    },
+    {
+      "id": "enroll-d-clean-edge",
+      "speaker": "SpeakerD",
+      "audio_path": "../../var/fixtures/es2004a-10_5-33_6.wav",
+      "start_ms": 18060,
+      "end_ms": 18590
+    }
+  ],
+  "evaluation": [
+    {
+      "id": "eval-b-early-disjoint",
+      "audio_path": "../../var/fixtures/es2004a-10_5-33_6.wav",
+      "expected_speaker": "SpeakerB",
+      "start_ms": 2500,
+      "end_ms": 4237
+    },
+    {
+      "id": "eval-b-later-disjoint",
+      "audio_path": "../../var/fixtures/es2004a-10_5-33_6.wav",
+      "expected_speaker": "SpeakerB",
+      "start_ms": 11852,
+      "end_ms": 13372
+    },
+    {
+      "id": "eval-d-mid-disjoint",
+      "audio_path": "../../var/fixtures/es2004a-10_5-33_6.wav",
+      "expected_speaker": "SpeakerD",
+      "start_ms": 15600,
+      "end_ms": 16524
+    },
+    {
+      "id": "eval-d-later-disjoint",
+      "audio_path": "../../var/fixtures/es2004a-10_5-33_6.wav",
+      "expected_speaker": "SpeakerD",
+      "start_ms": 21900,
+      "end_ms": 22980
+    },
+    {
+      "id": "eval-a-unknown-not-enrolled",
+      "audio_path": "../../var/fixtures/es2004a-10_5-33_6.wav",
+      "expected_speaker": null,
+      "start_ms": 7119,
+      "end_ms": 7891
+    },
+    {
+      "id": "eval-b-d-overlap-no-single-identity",
+      "audio_path": "../../var/fixtures/es2004a-10_5-33_6.wav",
+      "expected_speaker": null,
+      "start_ms": 19360,
+      "end_ms": 19770,
+      "overlap": true
+    }
+  ],
+  "thresholds": [0.70, 0.75, 0.80, 0.85, 0.90],
+  "primary_threshold": 0.85,
+  "min_confident_ms": 500
+}

@@ -25,3 +25,4 @@ pub mod paths;
 pub mod pipeline;
 pub mod ports;
 pub mod settings;
+pub mod speaker_identity;

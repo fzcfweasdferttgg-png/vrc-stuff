@@ -20,8 +20,9 @@ pub use helper::{
     resolve_voice_detect_helper,
 };
 pub use registry::{
-    ArtifactIdentity, MAX_REGISTERED_SPEAKERS, MAX_SAMPLES_PER_SPEAKER, REGISTRY_SCHEMA_VERSION,
-    RegistryError, RegistryMatch, SpeakerEnrollment, SpeakerRegistry,
+    ArtifactIdentity, EnrollmentSource, MAX_DISPLAY_NAME_LEN, MAX_REGISTERED_SPEAKERS,
+    MAX_SAMPLES_PER_SPEAKER, REGISTRY_SCHEMA_VERSION, RegistryError, RegistryMatch,
+    SpeakerEnrollment, SpeakerRegistry,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]

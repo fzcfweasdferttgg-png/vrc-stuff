@@ -73,6 +73,10 @@ build identity to distinguish them.
 - Live translation-provider credentials have not yet been exercised on the target
   host. The HTTP adapters have deterministic tests, but this is not a live provider
   endorsement.
+- **Personal identity accuracy is currently weak on the small AMI evaluation.** At
+  threshold 0.85 all four known-speaker rows were rejected; lowering the threshold
+  produced a wrong identity. The enrollment/evaluation workflow works, but reliable
+  personal recognition is not established. See [docs/identity.md](docs/identity.md).
 - AMD devices lacking `VK_EXT_pci_bus_info` use a Windows LUID/D3DKMT fallback only
   when the Vulkan device description is unique. Ambiguous identities fail closed.
   That fallback currently covers PCI domain zero; non-zero domains require the
@@ -98,6 +102,8 @@ screenshots, or public reports. Use non-private audio for tests.
 - [Setup](docs/setup.md) — requirements, package layout, and first run.
 - [Testing](docs/testing.md) — synthetic CLI/MCP checks, real-model tests, live
   hardware checks, and known harness limitations.
+- [Speaker identity](docs/identity.md) — enrollment, benchmark schemas, similarity
+  semantics, and the current measured identity limitations.
 - [Sortformer helper](native/sortformer_helper/README.md) — HXSD protocol and
   diarization evidence.
 - [voice-detect helper](native/voice_detect_helper/README.md) — HXVE protocol,

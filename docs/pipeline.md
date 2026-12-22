@@ -113,6 +113,10 @@ Measured on 2026-12-21 on Windows 11 with an AMD Radeon RX 7900 XTX
 - Both backends preserved the three Sortformer slots and the 19.36–19.77 s
   overlap, matched the pre-enrolled SpeakerB twice with confidence above 0.80,
   rejected the cross-family decoy, and left no native helper processes.
+  This was an execution/join check, not an independent identity-accuracy result:
+  one of the matched spans was also the enrollment span. The separate disjoint
+  evaluation and its current negative accuracy result are documented in
+  [identity.md](identity.md).
 - AMD devices without `VK_EXT_pci_bus_info` are resolved through their unique
   Vulkan description and Windows LUID/D3DKMT address. Ambiguous identities fail
   closed; no ordinal-based or CPU fallback is used.

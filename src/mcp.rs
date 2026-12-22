@@ -32,6 +32,10 @@ use crate::checks::{
 };
 use crate::ports::CancellationToken as CheckCancellation;
 use crate::settings::{SecretString, SecretsStore};
+use crate::speaker_identity::{
+    EnrollmentRequest, EnrollmentResult, EvaluationReport, EvaluationRequest,
+    SpeakerIdentityService,
+};
 
 pub const MCP_SCHEMA_VERSION: u32 = 1;
 pub const PIPE_TOKEN_SECRET_NAME: &str = "mcp.pipe_token";
@@ -116,6 +120,14 @@ impl McpAppBridge for ChannelBridge {
                 Err(_) => Err(BridgeError::unavailable("application bridge timed out")),
             }
         })
+    }
+}
+
+struct CancelIdentityOnDrop(CheckCancellation);
+
+impl Drop for CancelIdentityOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -214,6 +226,7 @@ pub struct McpCheckServer {
     checks: Arc<Mutex<CheckResultStore>>,
     permits: Arc<Semaphore>,
     shutting_down: Arc<AtomicBool>,
+    identity: Option<Arc<SpeakerIdentityService>>,
 }
 
 impl McpCheckServer {
@@ -224,7 +237,14 @@ impl McpCheckServer {
             checks: Arc::new(Mutex::new(CheckResultStore::default())),
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_CALLS)),
             shutting_down,
+            identity: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_identity_service(mut self, service: SpeakerIdentityService) -> Self {
+        self.identity = Some(Arc::new(service));
+        self
     }
 
     async fn run_tool<T, Fut>(
@@ -259,6 +279,47 @@ impl McpCheckServer {
                 Err(_) => tool_error("failed", "the operation failed"),
             },
         }
+    }
+
+    async fn run_identity_tool<T, F>(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        operation: F,
+    ) -> CallToolResponse
+    where
+        T: Serialize + rmcp::schemars::JsonSchema + Send + 'static,
+        F: FnOnce(
+                Arc<SpeakerIdentityService>,
+                CheckCancellation,
+            ) -> Result<T, crate::adapters::voice_detect::VoiceDetectError>
+            + Send
+            + 'static,
+    {
+        let Some(service) = self.identity.clone() else {
+            return tool_error(
+                "unavailable",
+                "speaker identity service is not attached to this MCP server",
+            );
+        };
+        self.run_tool(ctx, async move {
+            let cancellation = CheckCancellation::new();
+            let guard = CancelIdentityOnDrop(cancellation.clone());
+            let task = tokio::task::spawn_blocking(move || operation(service, cancellation));
+            let result = task.await;
+            drop(guard);
+            match result {
+                Ok(Ok(output)) => Ok(output),
+                Ok(Err(error)) => Err(ErrorOutput {
+                    code: "identity_failed".to_owned(),
+                    message: error.to_string(),
+                }),
+                Err(_) => Err(ErrorOutput {
+                    code: "identity_task_failed".to_owned(),
+                    message: "the identity worker terminated unexpectedly".to_owned(),
+                }),
+            }
+        })
+        .await
     }
 }
 
@@ -424,6 +485,42 @@ impl McpCheckServer {
             })
             .await)
     }
+
+    /// Enroll a named identity from an explicit bounded WAV clip.
+    #[tool(
+        description = "Enroll a speaker using the verified ECAPA model and an explicit WAV clip. Persists atomically; use identity_id for an additional sample. No network or GUI is used.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<EnrollmentResult>(),
+        annotations(title = "Enroll speaker", read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn enroll_speaker(
+        &self,
+        Parameters(request): Parameters<EnrollmentRequest>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpProtocolError> {
+        Ok(self
+            .run_identity_tool(&ctx, move |service, cancellation| {
+                service.enroll_with_cancellation(&request, &cancellation)
+            })
+            .await)
+    }
+
+    /// Evaluate known/unknown/overlapping speakers from a versioned manifest.
+    #[tool(
+        description = "Run the real ECAPA identity benchmark from a versioned JSON manifest. Reports known/unknown/overlap metrics and cosine similarity, not calibrated probabilities. Enrollment and evaluation audio are disjoint.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<EvaluationReport>(),
+        annotations(title = "Evaluate speakers", read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn evaluate_speakers(
+        &self,
+        Parameters(request): Parameters<EvaluationRequest>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpProtocolError> {
+        Ok(self
+            .run_identity_tool(&ctx, move |service, cancellation| {
+                service.evaluate_with_cancellation(&request, &cancellation)
+            })
+            .await)
+    }
 }
 
 impl McpCheckServer {
@@ -505,7 +602,7 @@ impl ServerHandler for McpCheckServer {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(
-            "Local prototype-1 synthetic test adapter. Call list_checks, then run_check and get_check_result. Synthetic checks use deterministic fakes and never prove real multi-speaker accuracy. Never send API keys or provider secrets.",
+            "Local prototype-1 adapter. Call list_checks, then run_check and get_check_result for deterministic synthetic checks. enroll_speaker and evaluate_speakers use real ECAPA embeddings and explicit local WAV/manifest inputs; similarity is not a calibrated probability. Never send API keys or provider secrets.",
         )
     }
 }

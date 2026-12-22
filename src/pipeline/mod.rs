@@ -39,12 +39,12 @@ use crate::settings::{AppSettings, AudioSourceConfig, ModelArtifactSpec};
 use self::admission::{DEFAULT_MAX_IN_FLIGHT, ResourceAdmission};
 use self::assembler::{AssemblyAction, ReadyUtterance, UtteranceAssembler};
 use self::history::PcmHistory;
-use self::identity::{
-    DEFAULT_MIN_CONFIDENT_MS, DEFAULT_MIN_SIMILARITY, IdentityResolution, IdentityResolver,
-};
 use self::jobs::{DispatchPorts, JobMessage, JobSupervisor};
 
 pub use self::admission::AdmissionConfig;
+pub use self::identity::{
+    DEFAULT_MIN_CONFIDENT_MS, DEFAULT_MIN_SIMILARITY, IdentityResolution, IdentityResolver,
+};
 
 /// Upper bound on events emitted per Sortformer push before failing honestly.
 const MAX_BATCH_EVENTS: usize = 256;

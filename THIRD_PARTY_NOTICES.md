@@ -117,6 +117,16 @@ Used for whole-device WASAPI render-endpoint loopback capture
 `src/adapters/audio/wasapi.rs`, adapted from the hex-vrc native capture
 packet pump. No process-specific VRChat capture or CUDA/ONNX payload is used.
 
+## fslock
+
+- Project: https://github.com/brunoczim/fslock
+- Version: 0.2.1
+- License: MIT
+
+Used for a bounded, cancellable cross-process writer lock around speaker-registry
+read/modify/write transactions. Atomic file replacement remains separate from
+writer exclusion.
+
 ## Native helper engines
 
 - `localai-org/voice-detect.cpp` (`cf9e1d5641c710bf7d6fc9642f9b4cf7d2bde9b6`)

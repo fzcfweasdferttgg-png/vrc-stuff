@@ -61,6 +61,10 @@ and warns about speaker/microphone self-echo.
 4. Choose a WAV fixture under `var/fixtures/`, a microphone, or whole-device
    system loopback (requires explicit self-echo consent), then start capture.
 
+For explicit speaker enrollment and identity evaluation through CLI/MCP, see
+[identity.md](identity.md). Temporal speaker slots and personal identity are
+separate claims; current identity-quality limitations are documented there.
+
 ## Building from source
 
 Use Rust 1.91 or newer and the locked dependency graph:

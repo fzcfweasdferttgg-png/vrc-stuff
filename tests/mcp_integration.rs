@@ -104,12 +104,14 @@ fn spawn_server(
         })
         .unwrap();
     let secrets = SecretsStore::load(&paths.secrets_file);
+    let identity = prototype_1::speaker_identity::SpeakerIdentityService::new(paths.clone());
     let mut core = AppCore::new(paths, settings_store, secrets, runtime);
 
     let (bridge, receiver) = ChannelBridge::new(16);
     let shutdown = Arc::new(AtomicBool::new(false));
     let cancel = CancellationToken::new();
-    let server = McpCheckServer::new(Arc::new(bridge), shutdown.clone());
+    let server =
+        McpCheckServer::new(Arc::new(bridge), shutdown.clone()).with_identity_service(identity);
     let pipe_name = pipe_name.to_owned();
     let token = token.to_owned();
     let server_cancel = cancel.clone();
@@ -192,6 +194,33 @@ fn structured(result: &rmcp::model::CallToolResult) -> Value {
     result.structured_content.clone().unwrap()
 }
 
+async fn check_identity_tool_errors(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+) {
+    let enrollment = client
+        .call_tool(
+            CallToolRequestParams::new("enroll_speaker").with_arguments(tool_args(&json!({
+                "display_name": "Test Speaker",
+                "audio_path": "missing.wav"
+            }))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enrollment.is_error, Some(true));
+    assert_eq!(structured(&enrollment)["code"], "identity_failed");
+
+    let evaluation = client
+        .call_tool(
+            CallToolRequestParams::new("evaluate_speakers").with_arguments(tool_args(&json!({
+                "manifest_path": "missing-manifest.json"
+            }))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evaluation.is_error, Some(true));
+    assert_eq!(structured(&evaluation)["code"], "identity_failed");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn official_rmcp_client_exercises_all_tools_over_named_pipe() {
     let pipe = unique_pipe("full");
@@ -204,6 +233,8 @@ async fn official_rmcp_client_exercises_all_tools_over_named_pipe() {
     assert_eq!(
         names,
         BTreeSet::from([
+            "enroll_speaker",
+            "evaluate_speakers",
             "get_check_result",
             "get_status",
             "list_checks",
@@ -286,6 +317,8 @@ async fn official_rmcp_client_exercises_all_tools_over_named_pipe() {
         .unwrap();
     assert_eq!(missing_run.is_error, Some(true));
     assert_eq!(structured(&missing_run)["code"], "unknown_run");
+
+    check_identity_tool_errors(&client).await;
 
     client.cancel().await.unwrap();
     server.stop();

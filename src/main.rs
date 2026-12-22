@@ -1,5 +1,6 @@
 //! Composition root for the `prototype-1` desktop binary and local test CLI.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +20,9 @@ use prototype_1::ports::{
     CancellationToken, ModelCatalogPort, PipelineRuntime, UnavailablePipelineRuntime,
 };
 use prototype_1::settings::{SecretsStore, SettingsStore};
+use prototype_1::speaker_identity::{
+    BackendRequest, EnrollmentRequest, EvaluationRequest, SpeakerIdentityService,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -40,6 +44,7 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Some("check") => run_check_cli(&args[1..]),
+        Some("speakers") => run_speakers_cli(&args[1..]),
         Some("mcp") => run_mcp_cli(&args[1..]),
         Some("--help" | "-h") => {
             print_usage();
@@ -56,6 +61,8 @@ fn print_usage() {
          \x20 prototype-1                              Launch the native GUI\n\
          \x20 prototype-1 --version                    Print version without creating var/\n\
          \x20 prototype-1 check --json [--scenario ID] Run deterministic synthetic checks\n\
+         \x20 prototype-1 speakers enroll ...             Enroll a named speaker from a WAV clip\n\
+         \x20 prototype-1 speakers evaluate ...           Evaluate speaker identity from a manifest\n\
          \x20 prototype-1 mcp serve [--pipe NAME]      Serve the local MCP named-pipe adapter\n\
          \x20 prototype-1 mcp stdio [--pipe NAME]      Bridge stdin/stdout to the MCP named pipe",
         version = env!("CARGO_PKG_VERSION")
@@ -141,6 +148,188 @@ fn run_check_cli(args: &[String]) -> Result<ExitCode, String> {
     })
 }
 
+#[derive(Default)]
+struct IdentityCliOptions {
+    values: BTreeMap<String, String>,
+    flags: BTreeSet<String>,
+}
+
+fn parse_identity_options(args: &[String]) -> Result<IdentityCliOptions, String> {
+    if args.len() > 64 {
+        return Err("too many speaker command arguments".to_owned());
+    }
+    let mut parsed = IdentityCliOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if matches!(arg, "--cpu" | "--use-saved-registry") {
+            if !parsed.flags.insert(arg.to_owned()) {
+                return Err(format!("duplicate speaker option '{arg}'"));
+            }
+            index += 1;
+            continue;
+        }
+        if !matches!(
+            arg,
+            "--name"
+                | "--audio"
+                | "--manifest"
+                | "--start-ms"
+                | "--end-ms"
+                | "--identity-id"
+                | "--vulkan-pci"
+        ) {
+            return Err(format!("unknown speaker option '{arg}'"));
+        }
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| format!("speaker option '{arg}' requires a value"))?;
+        if value.starts_with("--") {
+            return Err(format!(
+                "speaker option '{arg}' requires a value, not another option"
+            ));
+        }
+        if parsed
+            .values
+            .insert(arg.to_owned(), value.clone())
+            .is_some()
+        {
+            return Err(format!("duplicate speaker option '{arg}'"));
+        }
+        index += 2;
+    }
+    Ok(parsed)
+}
+
+fn identity_backend(options: &IdentityCliOptions) -> Result<BackendRequest, String> {
+    let cpu = options.flags.contains("--cpu");
+    let vulkan_pci = options.values.get("--vulkan-pci").cloned();
+    if cpu && vulkan_pci.is_some() {
+        return Err("--cpu cannot be combined with --vulkan-pci".to_owned());
+    }
+    Ok(BackendRequest {
+        backend: cpu.then(|| "cpu".to_owned()),
+        vulkan_pci,
+    })
+}
+
+fn identity_u64(options: &IdentityCliOptions, name: &str) -> Result<Option<u64>, String> {
+    options
+        .values
+        .get(name)
+        .map(|raw| {
+            raw.parse::<u64>()
+                .map_err(|error| format!("{name} must be an unsigned integer: {error}"))
+        })
+        .transpose()
+}
+
+fn ensure_identity_mode_options(mode: &str, options: &IdentityCliOptions) -> Result<(), String> {
+    let (allowed_flags, allowed_values): (&[&str], &[&str]) = match mode {
+        "enroll" => (
+            &["--cpu"],
+            &[
+                "--name",
+                "--audio",
+                "--start-ms",
+                "--end-ms",
+                "--identity-id",
+                "--vulkan-pci",
+            ],
+        ),
+        "evaluate" => (
+            &["--cpu", "--use-saved-registry"],
+            &["--manifest", "--vulkan-pci"],
+        ),
+        _ => return Err("speakers requires enroll or evaluate".to_owned()),
+    };
+    if options
+        .flags
+        .iter()
+        .any(|flag| !allowed_flags.contains(&flag.as_str()))
+        || options
+            .values
+            .keys()
+            .any(|name| !allowed_values.contains(&name.as_str()))
+    {
+        return Err(format!("an option is not valid for speakers {mode}"));
+    }
+    Ok(())
+}
+
+fn print_speakers_usage() {
+    println!(
+        "prototype-1 speakers enroll --name NAME --audio WAV [--start-ms N --end-ms N] [--identity-id N] [--cpu | --vulkan-pci BDF]\n\
+         prototype-1 speakers evaluate --manifest JSON [--use-saved-registry] [--cpu | --vulkan-pci BDF]"
+    );
+}
+
+fn run_speakers_cli(args: &[String]) -> Result<ExitCode, String> {
+    let Some(mode) = args.first().map(String::as_str) else {
+        print_speakers_usage();
+        return Err("speakers requires enroll or evaluate".to_owned());
+    };
+    if matches!(mode, "--help" | "-h") {
+        print_speakers_usage();
+        return Ok(ExitCode::SUCCESS);
+    }
+    let options = parse_identity_options(&args[1..])?;
+    ensure_identity_mode_options(mode, &options)?;
+    let backend = identity_backend(&options)?;
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let service = SpeakerIdentityService::new(paths);
+    match mode {
+        "enroll" => {
+            let display_name = options
+                .values
+                .get("--name")
+                .cloned()
+                .ok_or_else(|| "enroll requires --name".to_owned())?;
+            let audio_path = options
+                .values
+                .get("--audio")
+                .cloned()
+                .ok_or_else(|| "enroll requires --audio".to_owned())?;
+            let request = EnrollmentRequest {
+                display_name,
+                audio_path: audio_path.into(),
+                start_ms: identity_u64(&options, "--start-ms")?,
+                end_ms: identity_u64(&options, "--end-ms")?,
+                identity_id: identity_u64(&options, "--identity-id")?,
+                backend,
+            };
+            let result = service
+                .enroll(&request)
+                .map_err(|error| error.to_string())?;
+            let json = serde_json::to_string_pretty(&result).map_err(|error| error.to_string())?;
+            println!("{json}");
+            Ok(ExitCode::SUCCESS)
+        }
+        "evaluate" => {
+            let manifest_path = options
+                .values
+                .get("--manifest")
+                .cloned()
+                .ok_or_else(|| "evaluate requires --manifest".to_owned())?;
+            let request = EvaluationRequest {
+                manifest_path: manifest_path.into(),
+                use_saved_registry: options.flags.contains("--use-saved-registry"),
+                backend,
+            };
+            let report = service
+                .evaluate(&request)
+                .map_err(|error| error.to_string())?;
+            let json = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
+            println!("{json}");
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => {
+            print_speakers_usage();
+            Err("speakers requires enroll or evaluate".to_owned())
+        }
+    }
+}
+
 fn run_mcp_cli(args: &[String]) -> Result<ExitCode, String> {
     let Some(mode) = args.first().map(String::as_str) else {
         return Err("usage: prototype-1 mcp <serve|stdio> [--pipe <name>]".to_owned());
@@ -192,11 +381,13 @@ fn serve_headless(mut core: AppCore, pipe_name: String, token: String) -> Result
     let shutdown_flag = shutting_down.clone();
     let server_error = Arc::new(std::sync::Mutex::new(None));
     let server_error_flag = server_error.clone();
+    let identity = SpeakerIdentityService::new(core.paths().clone());
     let server_task = std::thread::Builder::new()
         .name("prototype-1-mcp".to_owned())
         .spawn(move || {
             runtime.block_on(async move {
-                let server = McpCheckServer::new(Arc::new(bridge), shutdown_flag.clone());
+                let server = McpCheckServer::new(Arc::new(bridge), shutdown_flag.clone())
+                    .with_identity_service(identity);
                 #[cfg(windows)]
                 let result = prototype_1::mcp::run_named_pipe_server(
                     pipe_name,
